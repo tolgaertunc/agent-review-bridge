@@ -64,6 +64,11 @@ const DAY = 24 * 3600_000;
 const STATUS_RECENT = { ms: 3600_000, count: 5 };
 // free-form peer messages (bridge_send) can ping-pong; links can't
 const PEER_BURST = { count: 60, windowMs: 10 * 60_000 };
+// A Claude turn the bridge handed a message to (woken with it, or read with
+// bridge_receive) counts as still going, until its Stop, for this long after
+// the chat was last active in it (handed one, or answered): a turn the user
+// stopped runs no Stop
+const BUSY_MS = 30 * 60_000;
 // How long the bridge follows a prompt queued for a ChatGPT thread, to tell
 // the waiting side if its turn fails: first checks, then a slower pace, then a
 // deadline. Each read has its own time limit. (Tests scale it down.)
@@ -909,6 +914,20 @@ class BrokerState {
       // the next one waits for it)
       if (m.wokenAt && !m.answeredAt && !m.settledAt && now - m.wokenAt > deadlineMs()) {
         this.fail(m, `it was woken with it and gave no answer within ${Math.round(deadlineMs() / 3600_000)} hours`, { lateOk: true });
+        changed = true;
+        continue;
+      }
+      // A review not picked up within BUSY_MS while that chat isn't listening
+      // or busy (a turn that ended without a Stop: the session closed, or the
+      // user stopped it; or it never opened) is taken back, so a session
+      // opened later isn't woken with a closed review, and whoever waits is
+      // told. A policy, not proof the session is gone: a listener may be
+      // handing it over right now (its ack not taken in yet), so the answer
+      // is still taken (lateOk). (A turn's review waits for its reviewer by
+      // design, with a note of its own: below.)
+      if (!link.everyTurn && m.unheardAt && !m.wokenAt && !m.readAt && now - m.unheardAt > BUSY_MS && !listenerAlive(m.toEndpoint) && !this.busy(m.toEndpoint)) {
+        this.fail(m, `it hasn't picked up the request in ${Math.round(BUSY_MS / 60_000)} minutes (the session may have closed, or its turn was stopped)`, { lateOk: true });
+        this.dropUndelivered(m, "never picked up");
         changed = true;
         continue;
       }
@@ -2074,6 +2093,9 @@ class BrokerState {
     const many = link.group ? this.groupOf(link.group).length : 0;
     const text = many ? `${link.request}\n\nThis review has ${many} reviewers, each asked on its own: the requester goes on only once all of you approve.` : link.request;
     this.post({ from: link.primary.app, toEndpoint: link.advisor, kind: "review-request", linkId: link.id, text });
+    // to a Claude chat: its delivery has a deadline (watchTick), whatever let
+    // it through (listening, busy, or being opened) and whatever happens next
+    if (link.advisor.app === "claude") this.s.messages.at(-1).unheardAt = Date.now();
     this.consulted(link.primary);
     delete link.request;
   }
@@ -2609,9 +2631,21 @@ class BrokerState {
   }
 
   // Can a Claude endpoint be reached now (its listener is up), and can it be
-  // opened (its host id is known)?
+  // opened (its host id is known)? Without a listener it may be busy rather
+  // than closed: still in a turn the bridge handed a message to (see
+  // BUSY_MS). Its Stop arms the listener, so what's sent meanwhile reaches it
+  // when that turn ends.
   op_reach({ endpoint }) {
-    return { listening: !!listenerAlive(endpoint), hostId: this.s.hosts?.[endpoint?.id] ?? null };
+    const listening = !!listenerAlive(endpoint);
+    return { listening, busy: !listening && this.busy(endpoint), hostId: this.s.hosts?.[endpoint?.id] ?? null };
+  }
+
+  // Still in a turn the bridge handed a message to (see BUSY_MS)
+  busy(endpoint) {
+    const ep = this.s.endpoints?.[autoKey(endpoint)];
+    const ended = Math.max(ep?.lastOkAt ?? 0, ep?.lastFailure?.at ?? 0);
+    const now = Date.now();
+    return this.s.messages.some((m) => sameEndpoint(m.toEndpoint, endpoint) && m.wokenAt > ended && now - Math.max(m.wokenAt, m.answeredAt ?? 0) < BUSY_MS);
   }
 
   // Free-form message (bridge_send) to the chat on the other end of this
