@@ -79,9 +79,18 @@ console.log("uninstall: only our entries removed");
 // Windows volume without 8.3 names: the PowerShell call-operator form is
 // written instead, and it runs the hook
 if (process.platform === "win32") {
-  execFileSync(process.execPath, [path.resolve(import.meta.dirname, "install.mjs")], { env: { ...env, AGENT_REVIEW_BRIDGE_NO_SHORT_NAMES: "1" }, encoding: "utf8" });
+  // the form is only needed for a node whose path has a space (as under
+  // Program Files); a runner's own node may have none, so a copy that does is used
+  let node = process.execPath;
+  if (!/\s/.test(node)) {
+    const spaced = path.join(root, "node with space");
+    fs.mkdirSync(spaced);
+    node = path.join(spaced, path.basename(process.execPath));
+    fs.copyFileSync(process.execPath, node);
+  }
+  execFileSync(node, [path.resolve(import.meta.dirname, "install.mjs")], { env: { ...env, AGENT_REVIEW_BRIDGE_NO_SHORT_NAMES: "1" }, encoding: "utf8" });
   const w = flat(read(path.join(codexDir, "hooks.json"))).Stop[0].commandWindows;
-  assert.ok(w.startsWith('& "') && w.includes(process.execPath), `fallback form expected, got: ${w}`);
+  assert.ok(w.startsWith('& "') && w.includes(node), `fallback form expected, got: ${w}`);
   const dataDir = path.join(root, "data");
   execFileSync("powershell.exe", ["-NoProfile", "-Command", `'{"session_id":"fallback-probe"}' | ${w}; exit $LASTEXITCODE`], {
     env: { ...env, AGENT_REVIEW_BRIDGE_DIR: dataDir },
