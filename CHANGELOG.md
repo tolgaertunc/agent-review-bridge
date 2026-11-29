@@ -1,0 +1,45 @@
+# Changelog
+
+There are no tagged releases yet; the history below is by pull request on `main`.
+
+## Unreleased
+
+- The README is rewritten for first-time users; the tools, internals and detailed limits move to [docs/reference.md](docs/reference.md).
+
+## 2026-11-19: every-turn auto mode replaces advisor mode (#25)
+
+Every-turn auto mode replaces advisor mode (`bridge_link`), which reviewed every turn through a link of its own. An advisor link left from an earlier version is closed when the bridge starts, and its chat is told once. Its reviews and answers that the bridge hadn't handed over are never sent. One that already reached its chat, or may have (a send whose outcome the bridge never learned), can't be taken back: it may still be answered, and that answer is refused. Compared with advisor mode:
+
+- You turn it on with auto mode (`every_turn`), not with `bridge_link`.
+- The reviewer can be in either app, as in advisor mode: any chat that joins with a code (from Claude with `reviewer: "join"`). From Claude, an existing ChatGPT chat can also become the reviewer through its `thread_id`.
+- `bridge_send` reaches the reviewer between reviews too, and the reviewer reaches the chat: auto mode pairs them for as long as it is on, though each turn's review is a link of its own.
+- The bridge's own notices (a failed review, a usage limit, a reviewer waiting for your approval) come with the next prompt instead of waking the agent. Advisor mode had none of these three.
+- An approval comes to the agent as one line with the next prompt, so it knows each turn's outcome. Advisor mode kept approvals silent.
+- The same nits, or the same late answer, are noted again when another turn's review brings them: each turn's review is a review of its own. Advisor mode noted an identical one only once.
+- The turn's diff isn't pasted: the reviewer reads it with a command, as in every other review. Advisor mode pasted it.
+
+Also in this period: the end-of-turn check no longer resets on every prompt (#26).
+
+## 2026-11-08: auto mode from either app, reading chats (#19, #23, #24)
+
+- Auto mode runs from ChatGPT too, with a reviewer kept in the other app (#24).
+- The waiting chat is told when a Claude or ChatGPT chat waits for a tool approval (#23).
+- `bridge_read_chat` reads one of the user's chats in the other app, without a review or link (#19).
+
+## 2026-11-06: rename to agent-review-bridge (#18, #20, #21, #22)
+
+- `peer-bridge` is renamed `agent-review-bridge` (#21); the old Claude Desktop cleanup is dropped (#22).
+- The test suite passes on Windows (#18); fixes from a multi-day job in auto mode (#20).
+
+## 2026-11-02: auto mode (#9 to #17)
+
+- Auto mode: the agent asks its reviewer at key moments, with an end-of-turn check (#13).
+- The waiting side is told when the other side can't answer (#14); reviewers stay on track when either side compacts (#17); one path through `bridge_review` (#15); short but complete instructions each time (#16).
+- A new ChatGPT thread's model is checked against the app's own list (#11); a turn's task and diff survive a prompt hook that runs again mid-turn (#12); late findings and loop approvals are kept, Claude is woken with the whole message, `reply_to` (#10).
+- The README is rewritten (#9).
+
+## 2026-10-31: first features (#1 to #8)
+
+- Plan reviews (#5); approve or request changes, and loop until approved (#6); messages shown in ChatGPT chats, reviewer threads reused (#4).
+- One rules file for every agent (#7); asking before reaching a closed app, and opening it once the user agrees (#8).
+- The bundled `codex` and `claude` CLIs are found on macOS (#3); MIT license (#1); working notes moved to `docs/notes` (#2).
