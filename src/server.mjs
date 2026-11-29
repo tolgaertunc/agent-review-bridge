@@ -269,6 +269,40 @@ async function autoOf(endpoint) {
 
 const WAIT = "Wait for the answer, and don't change the files under the review's paths until it arrives.";
 
+// An extra reviewer, besides the main one (bridge_review also, bridge_auto also)
+const EXTRA = z.object({
+  reviewer: z.enum(["openai", "join"]).optional().describe("'openai' a ChatGPT chat the bridge makes; 'join' the chat that joins with a code, in either app"),
+  model: z.string().optional().describe("Model for a ChatGPT chat the bridge makes"),
+  effort: z.string().optional().describe("Reasoning effort for a ChatGPT chat the bridge makes"),
+  thread_id: z.string().optional().describe("An existing ChatGPT chat (not this chat itself)"),
+});
+// as auto mode keeps it: its chat once known, else how to get one (by
+// default as the main reviewer: from Claude a ChatGPT chat, from ChatGPT a code)
+const extraOf = (x) => ({
+  endpoint: x.thread_id ? { app: "openai", id: x.thread_id } : null,
+  joinReviewer: x.thread_id ? false : x.reviewer ? x.reviewer === "join" : JOIN_DEFAULT,
+  model: x.model ?? null,
+  effort: x.effort ?? null,
+});
+
+const STALE_REVIEWERS = "Nothing was sent: auto mode's reviewers changed while this review was being set up. Ask for the review again.";
+
+// What the requester is told about the other reviewers of a review sent to several
+function groupNote(group) {
+  if (!group?.length) return "";
+  const rest = group.slice(1);
+  const named = rest.filter((g) => g.advisor);
+  return (
+    ` It also goes to ${rest.length} more reviewer${rest.length === 1 ? "" : "s"}` +
+    (named.length ? ` (${named.map((g) => `the ${chatName(g.advisor)}, ${g.id}`).join("; ")})` : "") +
+    `: it's approved only once all ${group.length} approve, and their answers arrive together as one result.` +
+    rest
+      .filter((g) => g.joinCode)
+      .map((g) => ` For ${g.id}, ask the user to paste this into the chat that should review (either app): "join the agent-review-bridge link with code ${g.joinCode}".`)
+      .join("")
+  );
+}
+
 function codexTurnCwd(extra) {
   let m = extra?._meta?.["x-codex-turn-metadata"];
   try {
@@ -299,7 +333,9 @@ server.registerTool(
           "(when auto mode takes its reviewer by code, reviewer='join', only reviewer='openai' or thread_id ask for another). "
         : "In auto mode a review without round_of goes to auto mode's reviewer, by default a Claude Code chat; before there is one, the review gives a join code, and the chat that joins stays the reviewer " +
           "(reviewer='join' while there is one asks a reviewer of its own). If auto mode was turned on with a ChatGPT reviewer (reviewer='openai' or thread_id), reviews go to that chat, as from Claude. ") +
-      "reviewer='join' returns a code for an existing chat, which then calls bridge_link_join. The answer arrives as a new turn.",
+      "reviewer='join' returns a code for an existing chat, which then calls bridge_link_join. The answer arrives as a new turn. " +
+      "To have it reviewed by more than one chat (the user wants two approvals, say), name the others in `also`: it is approved only once all approve, and all their answers arrive together; " +
+      "the next round (round_of) goes to all of them, each told what the others said. In auto mode, a review going to auto mode's reviewer goes to auto mode's extra reviewers too, unless `also` is given.",
     inputSchema: {
       request: z.string().describe("What to review and what you want to know"),
       reviewer: z.enum(["openai", "join"]).optional().describe("Where the reviewer runs (not needed with round_of, or in auto mode)"),
@@ -311,6 +347,11 @@ server.registerTool(
       include_diff: z.boolean().optional().describe("Also paste the changes as text; only when the reviewer said it can't read the paths"),
       own_initiative: z.boolean().optional().describe("Auto mode, plan reviews you start by your own choice: once approved, go on without waiting for the user. Leave it out if the user asked for the review or you're not sure"),
       name: z.string().optional().describe("Name for a new reviewer thread"),
+      also: z
+        .array(EXTRA)
+        .max(3)
+        .optional()
+        .describe("More reviewers of this review, besides the main one: approved only once all approve. In auto mode, leave it out to use auto mode's extra reviewers; [] for none"),
       ...OPEN_ARGS,
       thread_id: z
         .string()
@@ -319,10 +360,12 @@ server.registerTool(
     },
     annotations: LOCAL,
   },
-  async ({ request, reviewer, round_of, model, effort, kind, paths, include_diff = false, own_initiative, name, thread_id, open, remember }, extra) => {
+  async ({ request, reviewer, round_of, model, effort, kind, paths, include_diff = false, own_initiative, name, thread_id, also, open, remember }, extra) => {
     const primary = await self(extra);
     if (!primary) return text("Can't tell which chat this is, so the review can't be routed back.");
     if (thread_id && primary.app === "openai" && thread_id === primary.id) return text("Nothing was sent: thread_id names this chat itself, and a chat can't review its own work.");
+    if (also?.some((x) => x.thread_id && primary.app === "openai" && x.thread_id === primary.id)) return text("Nothing was sent: `also` names this chat itself, and a chat can't review its own work.");
+    if (round_of && also) return text("Nothing was sent: a next round goes to the reviewers of the earlier one; leave `also` out.");
     const auto = await autoOf(primary);
     if (!name?.trim()) name = undefined;
     // 1. Where it goes, with no side effects: the earlier round's reviewer,
@@ -378,17 +421,53 @@ server.registerTool(
     if (round) target = round.advisor;
     else if (standing) target = standing;
     else if (reviewer === "openai") target = { app: "openai", id: thread_id ?? null };
+    // the extra reviewers: those named for this review, else, for one that
+    // goes to auto mode's reviewer, auto mode's own (by their place in its list)
+    const toAuto = !!auto && !round && (!!standing || autoJoin || (reviewer === "openai" && !separate && (!thread_id || thread_id === keptThread)));
+    if (also?.length && auto?.everyTurn) return text("Nothing was sent: several reviewers work with the reviews you ask for at the moments that matter, not in auto mode reviewing every turn.");
+    const extras = round ? [] : also ? also.map(extraOf) : toAuto ? (auto.extra ?? []).map((x) => ({ ...x, autoExtra: x.slot })) : [];
     // the round's kind comes from the earlier one; the broker refuses a mismatch
     const plan = round && !kind ? round.plan : kind === "plan";
     // 2. The request, built and size-checked before anything is opened or made
-    const req = reviewRequest({ side: SIDE, request, plan, paths, folder: projectDir(extra), includeDiff: include_diff, auto, previous: round?.previous });
+    // (a next round of several reviewers: one text each, with its own earlier
+    // answers, from one read of the paths)
+    const req = reviewRequest({ side: SIDE, request, plan, paths, folder: projectDir(extra), includeDiff: include_diff, auto, previous: round?.previous, each: round?.group?.map((g) => g.previous) });
     if (req.error) return text(req.error);
-    // 3. The reviewer's app open and able to answer; checked before a round is used up
-    if (target) {
-      const stop = (await reach(target, { open, remember })) ?? (target.app === "openai" ? await chatgptBlocked() : null);
+    const reqs = Object.fromEntries((round?.group ?? []).map((g, i) => [g.roundOf, req.texts[i]]));
+    // 3. The reviewers' apps open and able to answer; checked before a round is used up
+    const targets = [...(round?.group ? round.group.map((g) => g.advisor) : [target]), ...extras.map((x) => x.endpoint ?? (x.joinReviewer ? null : { app: "openai", id: null }))].filter(Boolean);
+    for (const t of targets) {
+      const stop = await reach(t, { open, remember });
+      if (stop) return stop;
+    }
+    if (targets.some((t) => t.app === "openai")) {
+      const stop = await chatgptBlocked();
       if (stop) return stop;
     }
     // 4. Sent
+    if (round?.group) {
+      const r = await call("link_continue", { primary, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, reqPaths: req.reqPaths });
+      return withRules(
+        `Round ${r.round} (${r.group.map((g) => `${g.id}, the ${chatName(g.advisor)}${g.retry ? ", a retry" : ""}`).join("; ")}) sent to all ${r.group.length} reviewers of ${round_of}: ` +
+          `it's approved only once all approve, and their answers arrive together as one result, as a new turn. ${WAIT}`,
+        r,
+      );
+    }
+    // the extra reviewers' ChatGPT chats the bridge makes (auto mode keeps its own)
+    for (const x of extras) {
+      if (x.endpoint || x.joinReviewer) continue;
+      const t = await newThread({ model: x.model ?? undefined, effort: x.effort ?? undefined, name: `${plan ? "Plan review" : "Review"}: ${request.trim().slice(0, 40)}`, seed: REVIEWER_BRIEF });
+      if (t.refused) return text(t.refused);
+      x.endpoint = { app: "openai", id: t.threadId };
+      // auto mode's reviewers changed meanwhile (another place, or another
+      // review filled it first): nothing is sent with a chat made for the old one
+      if (x.autoExtra != null && (await call("auto_extra", { endpoint: primary, slot: x.autoExtra, reviewer: x.endpoint, model: t.model ?? x.model })).stale)
+        return text(STALE_REVIEWERS);
+    }
+    const alsoArg = extras.map((x) => ({ advisor: x.endpoint ?? null, ...(x.autoExtra != null && { autoExtra: x.autoExtra }) }));
+    // with auto mode's extra reviewers, its main reviewer is checked too
+    // when the links are made (another chosen meanwhile: nothing is sent)
+    const guard = toAuto && extras.some((x) => x.autoExtra != null);
     if (round) {
       const r = await call("link_continue", { primary, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths });
       return withRules(
@@ -400,18 +479,20 @@ server.registerTool(
     const noGate = plan && !!own_initiative && !!auto;
     const what = plan ? "Plan review" : "Review";
     if (reviewer === "join") {
-      const r = await call("link_create", { primary, request: req.text, plan, noGate, reqPaths: req.reqPaths, ...(autoJoin && { autoReviewer: true }) });
+      const r = await call("link_create", { primary, request: req.text, plan, noGate, reqPaths: req.reqPaths, also: alsoArg, ...(autoJoin && { autoReviewer: true }), ...(guard && { autoMain: null }) });
+      if (r.stale) return text(STALE_REVIEWERS);
       return withRules(
-        autoJoin
+        (autoJoin
           ? `${what} ${r.id} is waiting for auto mode's reviewer. In the ${SIDE === "claude" ? "chat that should review (either app)" : `${PEER_APP} chat that should review`}, ask it to call bridge_link_join with code ${r.joinCode}. ` +
-              "Tell the user that chat then stays auto mode's reviewer: later reviews go to it without a code."
-          : `${what} ${r.id} is waiting for a reviewer. In the chat that should review (either app), ask it to call bridge_link_join with code ${r.joinCode}.`,
+            "Tell the user that chat then stays auto mode's reviewer: later reviews go to it without a code."
+          : `${what} ${r.id} is waiting for a reviewer. In the chat that should review (either app), ask it to call bridge_link_join with code ${r.joinCode}.`) + groupNote(r.group),
         r,
       );
     }
     if (standing) {
-      const r = await call("link_create", { primary, advisor: standing, request: req.text, plan, noGate, reqPaths: req.reqPaths });
-      return withRules(`${what} ${r.id} sent to auto mode's reviewer, the ${chatName(standing)}. The answer arrives as a new turn when it's ready. ${WAIT}`, { ...r, reviewer: standing });
+      const r = await call("link_create", { primary, advisor: standing, request: req.text, plan, noGate, reqPaths: req.reqPaths, also: alsoArg, ...(guard && { autoMain: standing }) });
+      if (r.stale) return text(STALE_REVIEWERS);
+      return withRules(`${what} ${r.id} sent to auto mode's reviewer, the ${chatName(standing)}.${groupNote(r.group)} The answer arrives as a new turn when it's ready. ${WAIT}`, { ...r, reviewer: standing });
     }
     let threadId = thread_id;
     if (!threadId) {
@@ -419,12 +500,14 @@ server.registerTool(
       if (t.refused) return text(t.refused);
       threadId = t.threadId;
       model = t.model ?? model;
-      if (auto && !separate) await call("auto_reviewer", { endpoint: primary, reviewer: { app: "openai", id: threadId }, model, effort });
+      if (auto && !separate && (await call("auto_reviewer", { endpoint: primary, reviewer: { app: "openai", id: threadId }, model, effort, ...(guard && { vacant: true }) })).stale)
+        return text(STALE_REVIEWERS);
     }
-    const r = await call("link_create", { primary, advisor: { app: "openai", id: threadId }, request: req.text, plan, noGate, reqPaths: req.reqPaths });
+    const r = await call("link_create", { primary, advisor: { app: "openai", id: threadId }, request: req.text, plan, noGate, reqPaths: req.reqPaths, also: alsoArg, ...(guard && { autoMain: { app: "openai", id: threadId } }) });
+    if (r.stale) return text(STALE_REVIEWERS);
     const where = thread_id ? `ChatGPT thread ${threadId}` : `a new ChatGPT thread (${threadId}${model ? `, ${model}` : ""}${effort ? `, effort ${effort}` : ""})`;
     return withRules(
-      `${what} ${r.id} sent to ${where}. The answer arrives as a new turn when it's ready. ${WAIT}` +
+      `${what} ${r.id} sent to ${where}.${groupNote(r.group)} The answer arrives as a new turn when it's ready. ${WAIT}` +
         (auto && !separate && (thread_id ?? null) === keptThread
           ? " Auto mode keeps using this reviewer chat."
           : ` To continue this work in that chat later, pass thread_id ${threadId}; for other work, start a new chat.`),
@@ -497,13 +580,20 @@ server.registerTool(
         .optional()
         .describe("Send every turn to the reviewer on its own, instead of asking at the moments that matter (default: the user's setting, autoReviews in config.json). Can be switched while on"),
       paths: z.array(z.string()).optional().describe("Other folders or files this work will change, besides this chat's folder"),
+      also: z
+        .array(EXTRA)
+        .max(3)
+        .optional()
+        .describe("Extra reviewers, when the user wants more than one approval: each review goes to all of them too, and is approved only once all approve ([] for none). Not with every_turn"),
     },
     annotations: LOCAL,
   },
-  async ({ on, model, effort, thread_id, reviewer, new_reviewer, every_turn, paths = [] }, extra) => {
+  async ({ on, model, effort, thread_id, reviewer, new_reviewer, every_turn, paths = [], also }, extra) => {
     const endpoint = await self(extra);
     if (!endpoint) return text("Can't tell which chat this is.");
     if (reviewer === "join" && thread_id) return text("Nothing changed: reviewer='join' takes the chat that joins with a code, thread_id names one; pass only one of them.");
+    const named = [thread_id, ...(also ?? []).map((x) => x.thread_id)].filter(Boolean);
+    if (new Set(named).size < named.length) return text("Nothing changed: the same chat is named for two of auto mode's reviewer places.");
     if (!on) {
       await call("auto_set", { endpoint, on: false });
       return text("Auto mode is off. Reviews happen only when asked for.");
@@ -524,6 +614,9 @@ server.registerTool(
     // every turn reviewed on its own, or the agent asks at the moments that
     // matter: as this call says, else as it is while on, else the user's setting
     const everyTurn = every_turn ?? (before ? !!before.everyTurn : readConfig().autoReviews === "every-turn");
+    if (everyTurn && (also ?? before?.extra ?? []).length)
+      return text("Nothing changed: extra reviewers work with the reviews you ask for at the moments that matter, not with every turn reviewed on its own. Turn every_turn off, or leave the extra reviewers out (also: []).");
+    if (also?.some((x) => x.thread_id && endpoint.app === "openai" && x.thread_id === endpoint.id)) return text("Nothing changed: `also` names this chat itself, and a chat can't review its own work.");
     const pick = thread_id ? { app: "openai", id: thread_id } : new_reviewer ? null : undefined;
     if (pick && pick.app === endpoint.app && pick.id === endpoint.id) return text("Nothing changed: thread_id names this chat itself, and a chat can't review its own work.");
     const joinReviewer = reviewer === "join" ? true : reviewer === "openai" || thread_id ? false : undefined;
@@ -554,6 +647,7 @@ server.registerTool(
       paths: start,
       everyTurn,
       joinReviewer,
+      ...(also && { extra: also.map(extraOf) }),
       ...(made && { expect: status.autoRev ?? 0 }),
     });
     if (entry.stale)
@@ -571,6 +665,10 @@ server.registerTool(
     }
     return withRules(
       `Auto mode is on${kept ? `, with ${chatName(kept)} as the reviewer` : ""}.${everyTurn ? " Every turn is reviewed on its own." : ""} Tracked: ${Object.keys(entry.paths).join(", ") || "(no folder yet)"}.` +
+        (entry.extra?.length
+          ? ` Extra reviewers: ${entry.extra.map((x) => (x.endpoint ? `the ${chatName(x.endpoint)}` : x.joinReviewer ? "a chat by code (at the first review)" : "a ChatGPT chat made at the first review")).join("; ")}. ` +
+            `Each review goes to all ${entry.extra.length + 1} reviewers and is approved only once all approve; their answers arrive together.`
+          : "") +
         (joinCode
           ? ` It needs a reviewer: ask the user to paste this into ${JOIN_WHERE}: "join the agent-review-bridge link with code ${joinCode}". Until one joins, the reviews of your turns wait.`
           : !kept && joins(entry)
@@ -645,7 +743,7 @@ server.registerTool(
   async (a, extra) => {
     const { request_id, ...rest } = a;
     const r = await call("advise", { endpoint: await self(extra), requestId: request_id, ...rest });
-    const how = { none: "Recorded; nothing sent.", "next prompt": "Will reach the other chat with its next prompt.", now: "Sent; the other chat is being woken." };
+    const how = { none: "Recorded; nothing sent.", "next prompt": "Will reach the other chat with its next prompt.", now: "Sent; the other chat is being woken.", group: "Recorded; it goes to the other chat together with the other reviewers' answers, once they are all in." };
     // the user can't see tool calls, so the answer goes into the chat too
     return withRules(`${how[r.delivered]} The user can't see tool calls: write this as your reply, unchanged:\n\n${r.text}`, r, { first: true });
   },

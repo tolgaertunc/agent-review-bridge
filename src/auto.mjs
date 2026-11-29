@@ -12,24 +12,19 @@ export const autoFor = (state, endpoint) => (endpoint && state?.auto?.[autoKey(e
 // yet (state from before this was a ChatGPT thread id: `thread`)
 export const reviewerOf = (entry) => entry?.reviewer ?? (entry?.thread ? { app: "openai", id: entry.thread } : null);
 
-// Is this chat the reviewer of an auto mode that is on? It stays one between
-// reviews: it keeps listening for the next one, and doesn't read other chats.
-export const standingReviewer = (state, endpoint) =>
-  !!endpoint &&
-  Object.values(state?.auto ?? {}).some((e) => {
-    const r = e?.on && reviewerOf(e);
-    return !!r && r.app === endpoint.app && r.id === endpoint.id;
-  });
+// All the chats an auto mode keeps as its reviewers: its reviewer, then the
+// extra ones it has so far (each review goes to all of them)
+export const reviewersOf = (entry) => [reviewerOf(entry), ...(entry?.extra ?? []).map((x) => x.endpoint)].filter(Boolean);
 
-// Two chats auto mode pairs: one's auto mode, on, keeps the other as its
-// reviewer. The pairing outlives each review (messages can go between them).
-export const pairedIn = (state, a, b) => {
-  const keeps = (x, y) => {
-    const r = x && y && reviewerOf(autoFor(state, x));
-    return !!r && r.app === y.app && r.id === y.id;
-  };
-  return keeps(a, b) || keeps(b, a);
-};
+const keeps = (e, endpoint) => !!e?.on && reviewersOf(e).some((r) => r.app === endpoint.app && r.id === endpoint.id);
+
+// Is this chat a reviewer of an auto mode that is on? It stays one between
+// reviews: it keeps listening for the next one, and doesn't read other chats.
+export const standingReviewer = (state, endpoint) => !!endpoint && Object.values(state?.auto ?? {}).some((e) => keeps(e, endpoint));
+
+// Two chats auto mode pairs: one's auto mode, on, keeps the other as one of
+// its reviewers. The pairing outlives each review (messages can go between them).
+export const pairedIn = (state, a, b) => !!a && !!b && (keeps(autoFor(state, a), b) || keeps(autoFor(state, b), a));
 
 // To the working agent in full when auto mode is turned on and whenever its
 // session starts again (a compaction may have summarised them away)
