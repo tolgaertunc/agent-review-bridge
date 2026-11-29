@@ -253,10 +253,12 @@ export function pathInfo(p) {
   if (!fs.existsSync(dir)) return { path: abs, root, exists: false, git: false };
   if (!inWorkTree(dir)) return { path: abs, root, exists: !!st, git: false, dir };
   const top = git(dir, ["rev-parse", "--show-toplevel"]).trim();
-  // git reports the real path (macOS: /var is /private/var): compare like with like
-  const realDir = fs.realpathSync(dir);
+  // git reports the real path (macOS: /var is /private/var): compare like
+  // with like. The native call also expands Windows short names (RUNNER~1),
+  // which the JavaScript one leaves as they are.
+  const realDir = fs.realpathSync.native(dir);
   const real = st?.isDirectory() ? realDir : path.join(realDir, path.basename(abs));
-  const spec = path.relative(fs.realpathSync(top), real).split(path.sep).join("/") || ".";
+  const spec = path.relative(fs.realpathSync.native(top), real).split(path.sep).join("/") || ".";
   const head = headOrEmpty(top);
   return { path: abs, root, exists: !!st, git: true, dir, top, spec, head };
 }

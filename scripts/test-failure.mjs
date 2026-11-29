@@ -1430,7 +1430,11 @@ async function ownerOver(stateObj, fakeObj, ms = 1500) {
   await end2(C, "turn 0");
   const out = await until(() => reviewsTo2(G)[0], 10000); // out: the rest wait for its answer
   for (let i = 1; i <= 12; i++) await end2(C, `turn ${i}`);
-  const jobs = await until(() => (state().auto[`claude:${C.id}`].jobs ?? []).length === 10 && state().auto[`claude:${C.id}`].jobs, 8000);
+  // (once the last turn is in: the cap already holds at ten on the way there)
+  const jobs = await until(() => {
+    const j = state().auto[`claude:${C.id}`].jobs ?? [];
+    return j.length === 10 && j.at(-1).lastMessage === "turn 12" && j;
+  }, 8000);
   // turn 1 is next in line (held while turn 0's review is out), so turns 2
   // and 3, the oldest after it, went
   assert.deepEqual(jobs.map((j) => j.lastMessage), ["turn 1", "turn 4", "turn 5", "turn 6", "turn 7", "turn 8", "turn 9", "turn 10", "turn 11", "turn 12"]);

@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { findCodexCli } from "../src/platform.mjs";
+import { findCodexCli, findClaudeCli } from "../src/platform.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-doctor-"));
 const env = {
@@ -29,9 +29,12 @@ function doctor() {
 }
 
 // nothing installed
+// without the Claude Code CLI (a CI runner) the registration can't be checked
+const claudeCli = findClaudeCli();
 let d = doctor();
 assert.equal(d.code, 1);
-assert.equal(d.get("Claude Code", "MCP server").status, "fail");
+if (claudeCli) assert.equal(d.get("Claude Code", "MCP server").status, "fail");
+else assert.equal(d.get("Claude Code", "CLI").status, "warn");
 assert.equal(d.get("Claude Code", "Stop hook (stop)").status, "fail");
 assert.equal(d.get("ChatGPT Desktop", "MCP server").status, "fail");
 assert.equal(d.get("Broker", "owner").status, "warn");
@@ -48,7 +51,7 @@ console.log(`doctor 1 nothing installed: ${d.report.fails} problems reported, ex
 // present but untrusted in this fresh CODEX_HOME, which doctor must flag
 execFileSync(process.execPath, [path.resolve(import.meta.dirname, "install.mjs")], { env, stdio: "ignore" });
 d = doctor();
-for (const n of ["MCP server", "tool permission", "Stop hook (stop)", "Stop hook (listen)", "StopFailure hook (stopfail)", "SessionStart hook (listen)", "SessionStart hook (start)", "UserPromptSubmit hook (prompt)", "Notification hook (permission)"])
+for (const n of [...(claudeCli ? ["MCP server"] : []), "tool permission", "Stop hook (stop)", "Stop hook (listen)", "StopFailure hook (stopfail)", "SessionStart hook (listen)", "SessionStart hook (start)", "UserPromptSubmit hook (prompt)", "Notification hook (permission)"])
   assert.equal(d.get("Claude Code", n).status, "ok", `Claude Code ${n}: ${d.get("Claude Code", n).detail}`);
 assert.equal(d.get("ChatGPT Desktop", "MCP server").status, "ok");
 assert.equal(d.get("ChatGPT Desktop", "tool approval").status, "ok");
