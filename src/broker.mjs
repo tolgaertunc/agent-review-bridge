@@ -903,6 +903,20 @@ class BrokerState {
         changed = true;
         continue;
       }
+      // A review not picked up within BUSY_MS while that chat isn't listening
+      // or busy (a turn that ended without a Stop: the session closed, or the
+      // user stopped it; or it never opened) is taken back, so a session
+      // opened later isn't woken with a closed review, and whoever waits is
+      // told. A policy, not proof the session is gone: a listener may be
+      // handing it over right now (its ack not taken in yet), so the answer
+      // is still taken (lateOk). (A turn's review waits for its reviewer by
+      // design, with a note of its own: below.)
+      if (!link.everyTurn && m.unheardAt && !m.wokenAt && !m.readAt && now - m.unheardAt > BUSY_MS && !listenerAlive(m.toEndpoint) && !this.busy(m.toEndpoint)) {
+        this.fail(m, `it hasn't picked up the request in ${Math.round(BUSY_MS / 60_000)} minutes (the session may have closed, or its turn was stopped)`, { lateOk: true });
+        this.dropUndelivered(m, "never picked up");
+        changed = true;
+        continue;
+      }
       // a turn review that waits on a Claude reviewer that isn't listening:
       // told once, as a note (it may only be busy with a long review)
       if (!link.everyTurn || m.readAt || m.unheardTold) continue;
@@ -1875,6 +1889,9 @@ class BrokerState {
   sendReviewRequest(link) {
     if (!link.request || !link.advisor) return;
     this.post({ from: link.primary.app, toEndpoint: link.advisor, kind: "review-request", linkId: link.id, text: link.request });
+    // to a Claude chat: its delivery has a deadline (watchTick), whatever let
+    // it through (listening, busy, or being opened) and whatever happens next
+    if (link.advisor.app === "claude") this.s.messages.at(-1).unheardAt = Date.now();
     this.consulted(link.primary);
     delete link.request;
   }
@@ -2334,13 +2351,15 @@ class BrokerState {
   // when that turn ends.
   op_reach({ endpoint }) {
     const listening = !!listenerAlive(endpoint);
+    return { listening, busy: !listening && this.busy(endpoint), hostId: this.s.hosts?.[endpoint?.id] ?? null };
+  }
+
+  // Still in a turn the bridge handed a message to (see BUSY_MS)
+  busy(endpoint) {
     const ep = this.s.endpoints?.[autoKey(endpoint)];
     const ended = Math.max(ep?.lastOkAt ?? 0, ep?.lastFailure?.at ?? 0);
     const now = Date.now();
-    const busy =
-      !listening &&
-      this.s.messages.some((m) => sameEndpoint(m.toEndpoint, endpoint) && m.wokenAt > ended && now - Math.max(m.wokenAt, m.answeredAt ?? 0) < BUSY_MS);
-    return { listening, busy, hostId: this.s.hosts?.[endpoint?.id] ?? null };
+    return this.s.messages.some((m) => sameEndpoint(m.toEndpoint, endpoint) && m.wokenAt > ended && now - Math.max(m.wokenAt, m.answeredAt ?? 0) < BUSY_MS);
   }
 
   // Free-form message (bridge_send) to the chat on the other end of this

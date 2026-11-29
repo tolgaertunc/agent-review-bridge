@@ -68,12 +68,13 @@ async function self(extra) {
 // Before a call that reaches the other side: if it's closed, nothing is sent
 // unless the user agreed (open=true, or openClosedApps "always"); then it is
 // opened first. A Claude chat still busy with a turn the bridge handed a
-// message to is open: what's sent reaches it when that turn ends. Returns a
-// tool result to stop with, or null to go on.
+// message to is open: what's sent reaches it when that turn ends (busy is a
+// guess: with open=true it is opened all the same, if the bridge knows how).
+// Returns a tool result to stop with, or null to go on.
 async function reach(target, { open, remember }) {
   if (open && remember) writeConfig({ openClosedApps: "always" });
   if (!target) return null;
-  const isOpen = target.app === "openai" ? chatgptRunning() === true : await call("reach", { endpoint: target }).then((r) => r.listening || r.busy);
+  const isOpen = target.app === "openai" ? chatgptRunning() === true : await call("reach", { endpoint: target }).then((r) => r.listening || (r.busy && (!open || !r.hostId)));
   if (isOpen) return null;
   const what = target.app === "openai" ? "ChatGPT Desktop" : `the Claude Code session ${target.id}`;
   if (!open && readConfig().openClosedApps !== "always")
