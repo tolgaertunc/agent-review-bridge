@@ -103,7 +103,14 @@ if (process.platform === "win32") {
   runProbe();
   fs.writeFileSync(path.join(dataDir, "debug-hooks"), "");
   runProbe();
-  assert.match(fs.readFileSync(path.join(dataDir, "hooks.jsonl"), "utf8"), /"session_id":"fallback-probe"/, "fallback command must reach the hook");
+  const log = fs.readFileSync(path.join(dataDir, "hooks.jsonl"), "utf8");
+  if (!/"session_id":"fallback-probe"/.test(log)) {
+    // what a node started the same way reads on its stdin, to say why
+    const echo = path.join(root, "echo.mjs");
+    fs.writeFileSync(echo, 'let d = ""; for await (const c of process.stdin) d += c; console.log(JSON.stringify({ text: d, codes: [...d.slice(0, 4)].map((ch) => ch.charCodeAt(0)) }));');
+    const seen = execFileSync("powershell.exe", ["-NoProfile", "-Command", `Get-Content -Raw -LiteralPath '${probe}' | & "${node}" "${echo}"; exit $LASTEXITCODE`], { encoding: "utf8" });
+    assert.fail(`fallback command must reach the hook. Hook log: ${log.trim()}. A node started the same way read: ${seen.trim()}`);
+  }
   install("--uninstall");
   console.log("no 8.3 names: PowerShell call-operator fallback written and runs the hook");
 }
