@@ -6,7 +6,7 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-link-"));
 Object.assign(process.env, { AGENT_REVIEW_BRIDGE_DIR: dir, AGENT_REVIEW_BRIDGE_PORT: "7498", AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"), AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1" });
@@ -1539,6 +1539,251 @@ console.log("25 host ids: only Claude Desktop's local_… ids, only for Claude c
   assert.deepEqual(await reach(), { listening: true, busy: false, hostId: null });
   fs.rmSync(listener);
   console.log("45 a Claude chat without a listener is busy, not closed, from being handed a message in a turn until that turn ends (Stop or an error), for at most 30 minutes after it was last active");
+}
+
+// 46. a review sent to several reviewers: approved, and its paths with it,
+// only once all approve; one result with all the answers; the next round
+// goes to all of them, each told what the others said; a reviewer that
+// stops reviewing is told as no answer; the requester's own unlink tells
+// nothing; auto mode's extra reviewer by code is kept; not with every turn
+{
+  const P = { app: "claude", id: "claude-group" };
+  const R1 = { app: "openai", id: "gpt-group-1" };
+  const R2 = { app: "claude", id: "claude-group-reviewer" };
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "arb-group-"));
+  const requestOf = (linkId) => state().messages.find((m) => m.linkId === linkId && m.kind === "review-request");
+  const resultsOf = (to, linkId) => state().messages.filter((m) => sameTo(m.toEndpoint, to) && m.kind === "review-result" && m.linkId === linkId);
+  await call("auto_set", { endpoint: P, on: true, reviewer: R1, extra: [{ endpoint: R2 }], paths: [{ path: work, fp: "start", head: null }] });
+  const a = await call("link_create", { primary: P, advisor: R1, request: "Review it.", reqPaths: [{ path: work, fp: "v1", head: null }], also: [{ advisor: R2 }] });
+  assert.deepEqual(a.group.map((g) => g.id), [a.id, a.group[1].id]);
+  assert.match(requestOf(a.group[1].id).text, /This review has 2 reviewers/);
+  await call("advise", { endpoint: R1, requestId: requestOf(a.id).id, decision: "approved" });
+  assert.equal(resultsOf(P, a.id).length, 0, "nothing until all have answered");
+  assert.equal(state().auto[`claude:${P.id}`].paths[work].approved, "start", "one approval approves nothing");
+  const r2 = await call("advise", { endpoint: R2, requestId: requestOf(a.group[1].id).id, decision: "approved", note: "Fine by me." });
+  assert.equal(r2.delivered, "group");
+  const [res] = resultsOf(P, a.id);
+  assert.equal(res.decision, "approved");
+  assert.match(res.text, /All 2 reviewers approved/);
+  assert.match(res.text, /Fine by me\./);
+  assert.equal(state().auto[`claude:${P.id}`].paths[work].approved, "v1", "all approved: approved");
+  assert.match(nextStep(res), /confirm the files are still as you submitted them/);
+  // auto mode has two reviewers: an approval from fewer, or from others, approves nothing
+  const solo = await call("link_create", { primary: P, advisor: R1, request: "Only you.", reqPaths: [{ path: work, fp: "v2", head: null }] });
+  await call("advise", { endpoint: R1, requestId: requestOf(solo.id).id, decision: "approved" });
+  assert.match(resultsOf(P, solo.id)[0].text, /This approval doesn't count/);
+  assert.match(nextStep(resultsOf(P, solo.id)[0]), /This approval doesn't count/);
+  // nor a plan: no go-ahead for one the agent consulted on by itself
+  const plan = await call("link_create", { primary: P, advisor: R1, request: "Plan.", plan: true, noGate: true });
+  await call("advise", { endpoint: R1, requestId: requestOf(plan.id).id, decision: "approved" });
+  const planRes = resultsOf(P, plan.id)[0];
+  assert.doesNotMatch(nextStep(planRes), /go on/);
+  // as kept, for a listener of an older version that doesn't know `short`:
+  // the warning comes first, and no go-ahead is in the message
+  assert.ok(planRes.text.startsWith("This approval doesn't count"));
+  assert.equal(planRes.noGate, undefined);
+  assert.doesNotMatch(nextStep({ ...planRes, short: undefined }), /go on/);
+  // one chat can't take two places
+  await assert.rejects(call("auto_set", { endpoint: P, on: true, extra: [{ endpoint: R1 }] }), /two of auto mode's reviewer places/);
+  // the answers all survive a long first one; what must be seen comes first
+  const long = await call("link_create", { primary: P, advisor: R1, request: "Long.", also: [{ advisor: R2 }] });
+  await call("advise", { endpoint: R1, requestId: requestOf(long.id).id, decision: "approved", note: "x".repeat(39_000) });
+  await call("advise", { endpoint: R2, requestId: requestOf(long.group[1].id).id, decision: "changes_requested", blocking: [{ title: "SECOND-BLOCKER" }] });
+  const longRes = resultsOf(P, long.id)[0];
+  assert.match(longRes.text, /cut to fit/);
+  assert.match(longRes.text, /SECOND-BLOCKER/);
+  assert.equal((await call("receive", { side: "claude", endpoint: P, id: longRes.id })).messages[0].group, true, "receive keeps what the instruction needs");
+  const R4 = { app: "openai", id: "gpt-group-other" };
+  const other = await call("link_create", { primary: P, advisor: R1, request: "With another.", reqPaths: [{ path: work, fp: "v3", head: null }], also: [{ advisor: R4 }] });
+  await call("advise", { endpoint: R1, requestId: requestOf(other.id).id, decision: "approved" });
+  await call("advise", { endpoint: R4, requestId: requestOf(other.group[1].id).id, decision: "approved" });
+  assert.equal(resultsOf(P, other.id)[0].decision, "approved");
+  assert.equal(state().auto[`claude:${P.id}`].paths[work].approved, "v1", "neither a single reviewer nor a group without auto mode's own approves");
+  // a path that changed while the request was put together is named, and not approved
+  const drift = await call("link_create", { primary: P, advisor: R1, request: "Drift.", reqPaths: [{ path: work, fp: null, head: null }], also: [{ advisor: R2 }] });
+  await call("advise", { endpoint: R1, requestId: requestOf(drift.id).id, decision: "approved" });
+  await call("advise", { endpoint: R2, requestId: requestOf(drift.group[1].id).id, decision: "approved" });
+  assert.match(resultsOf(P, drift.id)[0].text, new RegExp(`Not verified .*${work.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
+  assert.equal(state().auto[`claude:${P.id}`].paths[work].approved, "v1");
+
+  // the other direction too: a ChatGPT chat with a Claude and a ChatGPT reviewer
+  const Q = { app: "openai", id: "gpt-group-primary" };
+  const b = await call("link_create", { primary: Q, advisor: R2, request: "Review this.", also: [{ advisor: R1 }] });
+  const [b1, b2] = b.group.map((g) => g.id);
+  await call("advise", { endpoint: R2, requestId: requestOf(b1).id, decision: "changes_requested", blocking: [{ title: "Off by one" }] });
+  await call("advise", { endpoint: R1, requestId: requestOf(b2).id, decision: "approved", note: "Looks right." });
+  const [bres] = resultsOf(Q, b1);
+  assert.equal(bres.decision, "changes_requested");
+  assert.match(bres.text, /Off by one/);
+  assert.match(bres.text, /Looks right\./);
+  assert.match(nextStep(bres), new RegExp(`round_of="${b1}"`));
+  await assert.rejects(call("round_info", { primary: Q, roundOf: b2 }), /continue L/);
+  const info = await call("round_info", { primary: Q, roundOf: b1 });
+  assert.equal(info.round, 2);
+  assert.equal(info.group.length, 2);
+  assert.match(info.group[0].previous.others[0].text, /Looks right\./, "the first is told what the second said");
+  assert.match(info.group[1].previous.others[0].text, /Off by one/, "and the second what the first said");
+  await assert.rejects(call("link_continue", { primary: Q, roundOf: b1, requests: { [b1]: "Fixed." } }), /each reviewer/);
+  const c = await call("link_continue", { primary: Q, roundOf: b1, requests: { [b1]: "Fixed it.", [b2]: "Fixed it." } });
+  assert.equal(c.group.length, 2);
+  assert.ok(c.group.every((g) => g.round === 2));
+  assert.match(requestOf(c.group[1].id).text, /Round 2 of review .* 2 reviewers/);
+  await assert.rejects(call("link_continue", { primary: Q, roundOf: b1, requests: { [b1]: "x", [b2]: "x" } }), /already continued/);
+
+  // a reviewer that stops reviewing: no answer from it, nothing approved
+  await call("advise", { endpoint: R1, requestId: requestOf(c.group[1].id).id, decision: "approved" });
+  await call("link_close", { endpoint: R2 });
+  const [cres] = resultsOf(Q, c.id);
+  assert.equal(cres.decision, "failed");
+  assert.match(cres.text, /not every reviewer answered/);
+  assert.match(cres.text, /stopped reviewing/);
+  assert.match(nextStep(cres), new RegExp(`round_of="${c.id}"`));
+  assert.equal(state().auto[`claude:${P.id}`].extra[0].endpoint, null, "it isn't auto mode's extra reviewer any more");
+
+  // the requester stopping its own review: nothing to tell it
+  const d = await call("link_create", { primary: Q, advisor: R1, request: "Again.", also: [{ advisor: R2 }] });
+  await call("link_close", { endpoint: Q });
+  assert.equal(resultsOf(Q, d.id).length, 0);
+  await assert.rejects(call("round_info", { primary: Q, roundOf: d.id }), /closed/);
+  await assert.rejects(call("link_create", { primary: Q, advisor: R1, request: "x", also: [{ advisor: R1 }] }), /named twice/);
+
+  // auto mode's extra reviewer by code: the chat that joins stays it; the
+  // same chat can't take two places of one review
+  const R3 = { app: "claude", id: "claude-group-joiner" };
+  await call("auto_set", { endpoint: P, on: true, extra: [{ joinReviewer: true }] });
+  const slot = state().auto[`claude:${P.id}`].extra[0].slot;
+  const e = await call("link_create", { primary: P, advisor: R1, request: "Review.", also: [{ advisor: null, autoExtra: slot }] });
+  const code = e.group[1].joinCode;
+  assert.ok(code);
+  await assert.rejects(call("link_join", { code, endpoint: R1 }), /already reviews this/);
+  const j = await call("link_join", { code, endpoint: R3 });
+  assert.equal(j.group, e.id);
+  assert.deepEqual(state().auto[`claude:${P.id}`].extra[0].endpoint, R3);
+  // paired: the extra reviewer can message the chat it reviews
+  assert.ok(sameTo((await call("send_target", { endpoint: R3 })).to, P));
+  await call("link_close", { endpoint: P });
+  // a code for a place replaced since binds nothing; a lead and an unrelated
+  // chat don't stand in for a place not filled yet
+  await call("auto_set", { endpoint: P, on: true, extra: [{ joinReviewer: true }] });
+  const oldSlot = state().auto[`claude:${P.id}`].extra[0].slot;
+  const f = await call("link_create", { primary: P, advisor: R1, request: "Old code.", also: [{ advisor: null, autoExtra: oldSlot }] });
+  await call("auto_set", { endpoint: P, on: true, extra: [{ joinReviewer: true }] });
+  await call("link_join", { code: f.group[1].joinCode, endpoint: R3 });
+  assert.equal(state().auto[`claude:${P.id}`].extra[0].endpoint, null, "the old code didn't take the new place");
+  await call("advise", { endpoint: R1, requestId: requestOf(f.id).id, decision: "approved" });
+  await call("advise", { endpoint: R3, requestId: requestOf(f.group[1].id).id, decision: "approved" });
+  assert.equal(resultsOf(P, f.id)[0].short, true, "its approval doesn't count");
+  assert.equal((await call("auto_extra", { endpoint: P, slot: oldSlot, reviewer: R4 })).stale, true, "nor a chat made for the old place");
+  assert.equal((await call("auto_reviewer", { endpoint: P, reviewer: R4, vacant: true })).stale, true, "a main reviewer chosen meanwhile stays");
+  assert.ok(sameTo(state().auto[`claude:${P.id}`].reviewer, R1));
+  await call("link_close", { endpoint: P });
+  // two first reviews waiting for the main reviewer's code: the one whose
+  // code is joined goes on, the other ends as a whole
+  await call("auto_set", { endpoint: P, on: false });
+  await call("auto_set", { endpoint: P, on: true, joinReviewer: true, extra: [{ endpoint: R2 }] });
+  const g1 = await call("link_create", { primary: P, request: "First try.", autoReviewer: true, also: [{ advisor: R2 }] });
+  const g2 = await call("link_create", { primary: P, request: "Second try.", autoReviewer: true, also: [{ advisor: R2 }] });
+  await call("advise", { endpoint: R2, requestId: requestOf(g1.group[1].id).id, decision: "approved" });
+  const R5 = { app: "claude", id: "claude-group-main" };
+  await call("link_join", { code: g2.joinCode, endpoint: R5 });
+  assert.equal(state().links[g1.id].groupDone, true, "the superseded review ended");
+  assert.ok(g1.group.every((g) => !state().links[g.id].active));
+  await assert.rejects(call("auto_set", { endpoint: P, on: true, everyTurn: true }), /extra reviewers/);
+  await call("link_close", { endpoint: P });
+  await call("auto_set", { endpoint: P, on: false });
+  fs.rmSync(work, { recursive: true, force: true });
+  console.log("46 several reviewers: approved only once all approve, one result; the next round to all, each told the others' answers; a reviewer leaving is no answer; extras by code kept");
+}
+
+// 47. a review with several reviewers whose member record is gone (pruned):
+// it counts as no answer, so the rest can't approve without it
+{
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-roster-"));
+  try {
+    const P = { app: "claude", id: "claude-roster" };
+    const R1 = { app: "openai", id: "gpt-roster" };
+    const old = Date.now() - 60_000;
+    fs.writeFileSync(
+      path.join(d, "state.json"),
+      JSON.stringify({
+        seq: 10, linkSeq: 2, auto: {}, notes: [],
+        messages: [{ id: "m1", from: "claude", to: "openai", toEndpoint: R1, kind: "review-request", linkId: "L1", text: "Review it.", ts: old, readAt: old, dispatch: { state: "sent", at: old } }],
+        links: { L1: { id: "L1", mode: "review", active: true, createdAt: old, primary: P, advisor: R1, advisories: [], round: 1, group: "L1", members: ["L1", "L2"] } },
+      }),
+    );
+    const script = `const b = await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)});
+      await b.call("advise", { endpoint: ${JSON.stringify(R1)}, requestId: "m1", decision: "approved" });
+      process.exit(0);`;
+    execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: "7471" }, encoding: "utf8", timeout: 20_000 });
+    const st = JSON.parse(fs.readFileSync(path.join(d, "state.json"), "utf8"));
+    const res = st.messages.find((m) => m.kind === "review-result" && m.linkId === "L1");
+    assert.equal(res.decision, "failed");
+    assert.match(res.text, /no longer keeps its record/);
+    // a lead that answered over a week ago is kept while another member still waits
+    const week = Date.now() - 8 * 24 * 3600_000;
+    fs.writeFileSync(
+      path.join(d, "state.json"),
+      JSON.stringify({
+        seq: 10, linkSeq: 2, auto: {}, notes: [], messages: [],
+        links: {
+          L1: { id: "L1", mode: "review", active: false, closedAt: week, decision: "approved", createdAt: week, primary: P, advisor: R1, advisories: [{ at: week, decision: "approved", text: "[APPROVED]" }], round: 1, group: "L1", members: ["L1", "L2"] },
+          L2: { id: "L2", mode: "review", active: true, createdAt: week, primary: P, advisor: null, joinCode: "abc123", advisories: [], round: 1, group: "L1", request: "Review it." },
+        },
+      }),
+    );
+    const R2 = { app: "openai", id: "gpt-roster-2" };
+    const script2 = `const b = await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)});
+      await b.call("link_join", { code: "abc123", endpoint: ${JSON.stringify(R2)} });
+      const st = JSON.parse((await import("node:fs")).readFileSync(${JSON.stringify(path.join(d, "state.json"))}, "utf8"));
+      const req = st.messages.find((m) => m.linkId === "L2" && m.kind === "review-request");
+      await b.call("advise", { endpoint: ${JSON.stringify(R2)}, requestId: req.id, decision: "approved" });
+      process.exit(0);`;
+    execFileSync(process.execPath, ["--input-type=module", "-e", script2], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: "7471" }, encoding: "utf8", timeout: 20_000 });
+    const st2 = JSON.parse(fs.readFileSync(path.join(d, "state.json"), "utf8"));
+    assert.equal(st2.messages.find((m) => m.kind === "review-result" && m.linkId === "L1")?.decision, "approved", "settled with the kept lead");
+    // kept state naming one chat in two places: its approval counts for nothing
+    const since = Date.now() - 60_000;
+    fs.writeFileSync(
+      path.join(d, "state.json"),
+      JSON.stringify({
+        seq: 10, linkSeq: 1, notes: [],
+        auto: { [`claude:${P.id}`]: { on: true, since, paths: { "/nowhere": { approved: "a", base: null } }, turns: 0, reviewer: R1, extra: [{ slot: "x1", endpoint: R1 }], generation: 0 } },
+        messages: [{ id: "m1", from: "claude", to: "openai", toEndpoint: R1, kind: "review-request", linkId: "L1", text: "Review it.", ts: old, readAt: old, dispatch: { state: "sent", at: old } }],
+        links: { L1: { id: "L1", mode: "review", active: true, createdAt: old, primary: P, advisor: R1, advisories: [], round: 1, autoSince: since, reqPaths: [{ path: "/nowhere", fp: "b", head: null }] } },
+      }),
+    );
+    execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: "7471" }, encoding: "utf8", timeout: 20_000 });
+    const st3 = JSON.parse(fs.readFileSync(path.join(d, "state.json"), "utf8"));
+    assert.equal(st3.messages.find((m) => m.kind === "review-result")?.short, true);
+    assert.equal(st3.auto[`claude:${P.id}`].paths["/nowhere"].approved, "a", "nothing approved");
+  } finally {
+    fs.rmSync(d, { recursive: true, force: true });
+  }
+  console.log("47 a group member whose record is gone counts as no answer; an answered lead is kept while another member waits");
+}
+
+// 48. a save between reading a path for the request and its fingerprint
+// leaves that path unverified: its approval approves nothing
+{
+  const { describePath } = await import("../src/request.mjs");
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-fresh-"));
+  try {
+    const g = (...a) => execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { stdio: "ignore" });
+    g("init", "-q");
+    fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+    g("add", ".");
+    g("commit", "-q", "-m", "init");
+    fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+    const auto = { paths: {} };
+    const steady = describePath(repo, { auto, includeDiff: true, diffRoom: 10_000 });
+    assert.ok(steady.reqPath.fp, "unchanged while read: verified");
+    const saved = describePath(repo, { auto, includeDiff: true, diffRoom: 10_000, afterRead: () => fs.writeFileSync(path.join(repo, "a.txt"), "three\n") });
+    assert.match(saved.section.diff, /\+two/, "the pasted diff is the earlier content");
+    assert.equal(saved.reqPath.fp, null, "saved in between: unverified");
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+  console.log("48 a save between the pasted diff and the fingerprint leaves the path unverified");
 }
 
 console.log("\nhooks log:\n" + fs.readFileSync(path.join(dir, "hooks.jsonl"), "utf8"));

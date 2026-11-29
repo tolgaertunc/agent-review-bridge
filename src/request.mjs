@@ -31,12 +31,15 @@ export const PLAN_GUIDE =
 // shows the changes. In auto mode a path is compared from the commit it was
 // last approved on (or entered on), and its content at this moment is
 // recorded, so an approval covers exactly what was asked about.
-export function reviewRequest({ side, request, plan, paths, folder, includeDiff, auto, previous }) {
+// (`each`: the next round of a review with several reviewers: one text per
+// reviewer, each with its own earlier answers, from one read of the paths)
+export function reviewRequest({ side, request, plan, paths, folder, includeDiff, auto, previous, each }) {
   const { list, focus } = reviewPaths({ paths, plan, folder, auto });
   return buildRequest({
     title: plan ? `Plan review requested by ${side}:` : `Review requested by ${side}:`,
     request: request.trim(),
     previous,
+    each,
     plan,
     auto,
     list,
@@ -115,21 +118,23 @@ const turnPaths = (tracked, folder) => (Object.keys(tracked).length ? Object.key
 // then where the changes are. It has to fit one message: pasted diffs go
 // first, then the file lists; scope lines, commands, roles and the earlier
 // answer are never cut. If it still doesn't fit, it is refused.
-function buildRequest({ title, request, previous, plan, auto, roles = [], turn, list, focus = [], includeDiff, intro, tooBig }) {
+function buildRequest({ title, request, previous, each, plan, auto, roles = [], turn, list, focus = [], includeDiff, intro, tooBig }) {
   // pasted diffs share the room a message has
   const diffRoom = Math.floor(MAX_DIFF / Math.max(1, list.length));
   const described = list.map((p) => describePath(p, { auto, includeDiff, diffRoom }));
   const sections = described.map((d) => d.section);
   const reqPaths = described.map((d) => d.reqPath).filter(Boolean);
-  const compose = ({ diffs, lists }) =>
+  const compose = (previous, { diffs, lists }) =>
     [title, request, REVIEWER_ROLE, ...roles, earlier(previous), plan && PLAN_GUIDE, auto && AUTO_REVIEWER, turn, whereText(sections, { focus, lists, diffs, intro })]
       .filter(Boolean)
       .join("\n\n");
-  const text = [compose({ diffs: true, lists: true }), compose({ diffs: false, lists: true }), compose({ diffs: false, lists: false })].find(
-    (t) => t.length <= REQUEST_ROOM,
-  );
-  if (!text) return { error: tooBig(list.length) };
-  return { text, reqPaths };
+  // the first layout that fits; with several reviewers, the first that fits
+  // all of them, so each is shown the same
+  const layouts = [{ diffs: true, lists: true }, { diffs: false, lists: true }, { diffs: false, lists: false }];
+  const all = each ?? [previous];
+  const texts = layouts.map((l) => all.map((p) => compose(p, l))).find((ts) => ts.every((t) => t.length <= REQUEST_ROOM));
+  if (!texts) return { error: tooBig(list.length) };
+  return each ? { texts, reqPaths } : { text: texts[0], reqPaths };
 }
 
 // A turn's own changes, from its start to its end: what changed, and the
@@ -186,14 +191,23 @@ export function reviewPaths({ paths, plan, folder, auto }) {
 
 // One path's part of the request, and in auto mode what its approval would
 // cover: its content now and its commit
-export function describePath(p, { auto, includeDiff, diffRoom }) {
+// (`afterRead`: tests only, runs between reading the path and its last fingerprint)
+export function describePath(p, { auto, includeDiff, diffRoom, afterRead }) {
   let info;
   try {
     info = pathInfo(p);
   } catch {
     info = { path: p, exists: false, git: false };
   }
-  const covers = (head) => auto && { path: info.path, fp: fingerprint(info.path, { fresh: true }).hash ?? null, head };
+  // its content before and after what the reviewer is shown is read: a save
+  // in between leaves it unverified, so an approval of it approves nothing
+  const fp0 = auto ? (fingerprint(info.path, { fresh: true }).hash ?? null) : null;
+  const covers = (head) => {
+    if (!auto) return false;
+    afterRead?.();
+    const fp = fingerprint(info.path, { fresh: true }).hash ?? null;
+    return { path: info.path, fp: fp && fp === fp0 ? fp : null, head };
+  };
   if (!info.git)
     return {
       section: {
@@ -217,7 +231,8 @@ export function describePath(p, { auto, includeDiff, diffRoom }) {
   try {
     summary = reviewSummary(info, base);
   } catch {
-    return { section: { head: `${info.path}: git couldn't list the changes here; read the files the request names directly.` } };
+    // still named, unverified, so an approval of it approves nothing
+    return { section: { head: `${info.path}: git couldn't list the changes here; read the files the request names directly.` }, reqPath: auto && { path: info.path, fp: null, head: info.head } };
   }
   return {
     section: {
@@ -236,13 +251,17 @@ export function describePath(p, { auto, includeDiff, diffRoom }) {
 export const EARLIER_ROOM = 3_000;
 export function earlier(previous) {
   if (!previous) return null;
-  if (previous.none) return "No earlier answer in this review.";
-  if (previous.missing) return "The bridge no longer keeps the earlier answers in this review; if you can't see them, say so.";
-  const cut = previous.text.length > EARLIER_ROOM;
-  return (
-    `Your answer to the previous round (${previous.linkId}):\n` +
-    (cut
-      ? `${previous.text.slice(0, EARLIER_ROOM)}\n… (cut here: the rest isn't shown. Don't assume points you can't see were resolved; ask the requester if you need them.)`
-      : previous.text)
-  );
+  const cut = (text, room) =>
+    text.length > room ? `${text.slice(0, room)}\n… (cut here: the rest isn't shown. Don't assume points you can't see were resolved; ask the requester if you need them.)` : text;
+  const own = previous.none
+    ? "No earlier answer in this review."
+    : previous.missing
+      ? "The bridge no longer keeps the earlier answers in this review; if you can't see them, say so."
+      : `Your answer to the previous round (${previous.linkId}):\n${cut(previous.text, EARLIER_ROOM)}`;
+  // a review with several reviewers: what the others said last round
+  const others = previous.others?.length
+    ? "The other reviewers' answers to the previous round (the requester got all of them; say where you agree or disagree, but judge the work yourself):\n\n" +
+      previous.others.map((o) => `${o.who}:\n${cut(o.text, Math.floor(EARLIER_ROOM / 2))}`).join("\n\n")
+    : null;
+  return [own, others].filter(Boolean).join("\n\n");
 }
