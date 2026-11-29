@@ -92,13 +92,17 @@ if (process.platform === "win32") {
   const w = flat(read(path.join(codexDir, "hooks.json"))).Stop[0].commandWindows;
   assert.ok(w.startsWith('& "') && w.includes(node), `fallback form expected, got: ${w}`);
   const dataDir = path.join(root, "data");
-  execFileSync("powershell.exe", ["-NoProfile", "-Command", `'{"session_id":"fallback-probe"}' | ${w}; exit $LASTEXITCODE`], {
-    env: { ...env, AGENT_REVIEW_BRIDGE_DIR: dataDir },
-  });
+  // the hook input comes from a file: JSON's double quotes don't survive
+  // being passed to powershell.exe on its command line
+  const probe = path.join(root, "probe.json");
+  fs.writeFileSync(probe, '{"session_id":"fallback-probe"}');
+  const runProbe = () =>
+    execFileSync("powershell.exe", ["-NoProfile", "-Command", `Get-Content -Raw -LiteralPath '${probe}' | ${w}; exit $LASTEXITCODE`], {
+      env: { ...env, AGENT_REVIEW_BRIDGE_DIR: dataDir },
+    });
+  runProbe();
   fs.writeFileSync(path.join(dataDir, "debug-hooks"), "");
-  execFileSync("powershell.exe", ["-NoProfile", "-Command", `'{"session_id":"fallback-probe"}' | ${w}; exit $LASTEXITCODE`], {
-    env: { ...env, AGENT_REVIEW_BRIDGE_DIR: dataDir },
-  });
+  runProbe();
   assert.match(fs.readFileSync(path.join(dataDir, "hooks.jsonl"), "utf8"), /"session_id":"fallback-probe"/, "fallback command must reach the hook");
   install("--uninstall");
   console.log("no 8.3 names: PowerShell call-operator fallback written and runs the hook");
