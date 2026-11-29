@@ -202,6 +202,9 @@ const READ_OPS = new Set(["status", "ping", "report", "read_chat_allowed", "reac
 // bridge's own state, never a decision taken from an older one (whether a
 // chat may be read, where a message goes)
 const WAIT_OPS = new Set(["status", "ping", "report"]);
+// what a receive changes on a message (its own marks, and a notice it takes
+// back): put back as it was when its save keeps nothing
+const RECEIVE_MARKS = ["readAt", "wokenAt", "dropped", "dispatch"];
 const CANT_WRITE = "The bridge can't write its state right now (another program has its files open), so nothing was done. Try again in a moment.";
 const CANT_READ =
   "The bridge can't read its saved state right now (another program has its files open, or it has no access to them), so nothing was done. Try again in a moment; bridge_status shows which file.";
@@ -306,6 +309,12 @@ export function nextStep(m) {
   }
   if (m.kind === "waiting" && m.maybe) return "Tell the user, in their language, that the other chat may be waiting for their approval in ChatGPT Desktop, and to check it. Don't ask again.";
   if (m.kind === "waiting") return "Tell the user, in their language, that the other chat is waiting for their approval there. Don't ask again: the answer arrives once it's approved.";
+  if (m.kind === "unheard")
+    return (
+      "Tell the user, in their language, that this reviewer hasn't picked up the request and it isn't known whether it will. The review stays open: don't ask for it again " +
+      "(its next round is refused until all have answered). To give it up, the user can have you call bridge_unlink, which ends every open review of this chat, not only this one, " +
+      "and stops it being another chat's auto mode reviewer."
+    );
   if (m.kind === "review-request") return `Review ${m.plan ? "the plan" : "it"}, then answer once with bridge_advise (request_id ${m.id}).`;
   if (m.kind === "stop") return "Stop the fix loop now: tell the user where it stands and ask how to proceed. Don't keep fixing until they answer.";
   if (m.kind === "review-result" && m.everyTurn)
@@ -329,6 +338,10 @@ export function nextStep(m) {
   }
   return `It is a message, not a review request: if it needs a reply, send one with bridge_send and reply_to "${m.id}" (not bridge_advise).`;
 }
+
+// Several reviewers for one review: not in auto mode reviewing every turn
+// (a review of a turn has one reviewer)
+export const NO_GROUP_EVERY_TURN = "several reviewers work with the reviews you ask for at the moments that matter, not in auto mode reviewing every turn";
 
 // Heads an approval that answers an earlier [CHANGES REQUESTED] (auto mode
 // reviewing every turn)
@@ -382,6 +395,7 @@ export function inlineText(m) {
     stop: `Stop the fix loop: ${m.id}`,
     failed: `No answer is coming to ${m.about}: ${m.id}`,
     waiting: m.maybe ? `The answer to ${m.about} may wait for the user's approval: ${m.id}` : `The answer to ${m.about} waits for the user's approval: ${m.id}`,
+    unheard: `${m.about} hasn't reached its reviewer: ${m.id}`,
   }[m.kind] ?? `Message ${m.id}`;
   // a message through auto mode's pairing has no link
   return [`${LABEL[m.from] ?? m.from.toUpperCase()}: ${title} (${m.linkId ? `link ${m.linkId}` : "auto mode"})`, m.text, `${AGENT_LINE} ${nextStep(m)}`].join("\n\n");
@@ -530,6 +544,30 @@ class BrokerState {
     return changed;
   }
 
+  // A review with several reviewers that can't settle on its own: every
+  // part of it closed without settling it (one whose request is gone, see
+  // watchTick, or whose record is no longer kept: it stands for no answer),
+  // or its first link, which keeps the roster, no longer kept: its open
+  // parts are closed too and the requester is told (nothing is made up for
+  // the missing ones), so nothing waits on it for good. At adopt (before
+  // anything is taken in or sent) and each watchTick. True if it changed any.
+  recoverGroups() {
+    let changed = false;
+    for (const l of Object.values(this.s.links)) {
+      if (!l.group) continue;
+      const lead = this.s.links[l.group];
+      if (lead === l && !l.groupDone && !this.groupOf(l.id).some((x) => x.active)) {
+        this.settleGroup(l.id);
+        changed = true;
+      } else if (!lead && l.active) {
+        this.closeGroup(l.group, "the review's record is gone");
+        this.note(l.primary, `lost:${l.group}`, `Review ${l.group} can no longer be finished (its record is gone); ask again if it's still needed.`);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   // A message not handed to its chat yet is never sent: one for a ChatGPT
   // thread is taken out of delivery, one for a Claude session counts as read,
   // so its listener never wakes it. One that reached its chat (handed to the
@@ -542,6 +580,13 @@ class BrokerState {
     m.dropped = why;
     if (m.watch) m.watch.done = true;
     return true;
+  }
+
+  // A notice that a group's request hasn't reached its reviewer (see
+  // watchTick) that no longer holds (the request was taken or answered, or
+  // the review ended): taken back if not delivered yet (one that was can't be)
+  dropUnheard(which, why) {
+    for (const w of this.s.messages) if (w.kind === "unheard" && which(w)) this.dropUndelivered(w, why);
   }
 
   // Bounded state: read messages and delivered notes go after a day, anything
@@ -667,9 +712,11 @@ class BrokerState {
     this.load(img);
     if (pending && !newer) this.dropPending();
     else if (pending) this.save();
-    // the state is this process's now: what advisor mode left is retired
+    // the state is this process's now: what advisor mode left is retired,
+    // and reviews with several reviewers are recovered (see recoverGroups),
     // before anything else can send or read it
-    if (this.retireAdvisor()) this.save();
+    const retired = this.retireAdvisor();
+    if (this.recoverGroups() || retired) this.save();
     return "adopted";
   }
 
@@ -694,8 +741,9 @@ class BrokerState {
     if (!outboxFile && this.unsaved && !this.unsaved.durable && this.save() === false) throw new Error(CANT_WRITE);
     // a receive whose save keeps nothing is undone and refused: what it took
     // stays unread, here and in state.json, so it's neither lost nor handed
-    // over twice (a Claude listener reads state.json)
-    const before = op === "receive" && { messages: this.s.messages.slice(), marks: this.s.messages.map((m) => [m, m.readAt, m.wokenAt]) };
+    // over twice (a Claude listener reads state.json); what it took back
+    // (dropUnheard) is put back too
+    const before = op === "receive" && { messages: this.s.messages.slice(), marks: this.s.messages.map((m) => [m, RECEIVE_MARKS.map((k) => m[k]), m.watch?.done]) };
     const result = fn.call(this, a);
     // saved with the change it made, so an owner that dies before removing
     // the file doesn't apply it twice after a takeover
@@ -707,11 +755,13 @@ class BrokerState {
     if (saved === true) this.dispatch();
     else if (saved === false && before) {
       this.s.messages = before.messages;
-      for (const [m, readAt, wokenAt] of before.marks) {
-        if (readAt === undefined) delete m.readAt;
-        else m.readAt = readAt;
-        if (wokenAt === undefined) delete m.wokenAt;
-        else m.wokenAt = wokenAt;
+      for (const [m, values, watchDone] of before.marks) {
+        RECEIVE_MARKS.forEach((k, i) => {
+          if (values[i] === undefined) delete m[k];
+          else m[k] = values[i];
+        });
+        if (m.watch && watchDone === undefined) delete m.watch.done;
+        else if (m.watch) m.watch.done = watchDone;
       }
       logEvent({ op: "receive-undone" });
       throw new Error(CANT_WRITE);
@@ -895,6 +945,12 @@ class BrokerState {
       Object.assign(l, { active: false, closedAt: now, decision: "failed" });
       delete l.turn;
       logEvent({ op: "review_lost", link: l.id });
+      changed = true;
+      // one reviewer of several: told with the others' answers (below)
+      if (l.group) {
+        l.failWhy = "its request is gone";
+        continue;
+      }
       this.note(
         l.primary,
         `lost:${l.id}`,
@@ -902,8 +958,8 @@ class BrokerState {
           ? `Review ${l.id} of one of your turns can no longer be answered (its request is gone); the next review covers its changes.`
           : `Review ${l.id} can no longer be answered (its request is gone); ask again if it's still needed.`,
       );
-      changed = true;
     }
+    if (this.recoverGroups()) changed = true;
     for (const m of this.s.messages) {
       const link = this.s.links[m.linkId];
       if (!link?.active || m.kind !== "review-request" || m.toEndpoint?.app !== "claude") continue;
@@ -926,6 +982,21 @@ class BrokerState {
       // is still taken (lateOk). (A turn's review waits for its reviewer by
       // design, with a note of its own: below.)
       if (!link.everyTurn && m.unheardAt && !m.wokenAt && !m.readAt && now - m.unheardAt > BUSY_MS && !listenerAlive(m.toEndpoint) && !this.busy(m.toEndpoint)) {
+        // One reviewer of several: not taken back (a group takes no late
+        // answer, and a listener may be handing it over right now): the
+        // request stays deliverable, the review open, and the requester is
+        // woken once to tell the user
+        if (link.group) {
+          if (!m.unheardWarned) {
+            m.unheardWarned = now;
+            const text =
+              `The Claude Code session ${m.toEndpoint.id}, one of the reviewers of ${link.group}, hasn't picked up its request ${m.id} in ${Math.round(BUSY_MS / 60_000)} minutes, ` +
+              `and isn't listening (the session may have closed, or its turn was stopped). Review ${link.group} stays open: the request reaches that session once it's open in Claude Desktop, and all the answers still arrive together.`;
+            this.post({ from: "bridge", toEndpoint: link.primary, kind: "unheard", linkId: link.group, text, about: m.id });
+            changed = true;
+          }
+          continue;
+        }
         this.fail(m, `it hasn't picked up the request in ${Math.round(BUSY_MS / 60_000)} minutes (the session may have closed, or its turn was stopped)`, { lateOk: true });
         this.dropUndelivered(m, "never picked up");
         changed = true;
@@ -1887,7 +1958,7 @@ class BrokerState {
     // rather than taken for a review with nothing to send
     if (mode !== undefined && mode !== "review") throw new Error(`there is no "${mode}" link any more (advisor mode was removed): restart this app to load the update`);
     if (typeof request !== "string" || !request.trim()) throw new Error("a review needs its request");
-    if (also.length && (everyTurn || this.everyTurn(primary))) throw new Error("several reviewers work with the reviews asked at the moments that matter, not in auto mode reviewing every turn");
+    if (also.length && (everyTurn || this.everyTurn(primary))) throw new Error(NO_GROUP_EVERY_TURN);
     const named = [advisor, ...also.map((x) => x.advisor)].filter(Boolean);
     if (named.some((e) => sameEndpoint(e, primary))) throw new Error("a chat can't review itself");
     if (named.some((e, i) => named.findIndex((o) => sameEndpoint(o, e)) !== i)) throw new Error("the same chat is named twice as a reviewer");
@@ -1986,6 +2057,7 @@ class BrokerState {
         delete l.request;
         for (const m of this.s.messages) if (m.linkId === l.id && m.kind === "review-request") this.dropUndelivered(m, why);
       }
+    this.dropUnheard((w) => w.linkId === gid, why);
     if (this.s.links[gid]) Object.assign(this.s.links[gid], { groupDone: true, groupDecision: "closed" });
   }
 
@@ -2006,6 +2078,7 @@ class BrokerState {
     const all = members.map((l) => l.decision);
     const decision = all.every((d) => d === "approved") ? "approved" : all.includes("changes_requested") ? "changes_requested" : "failed";
     Object.assign(lead, { groupDone: true, groupDecision: decision });
+    this.dropUnheard((w) => w.linkId === gid, "the review ended");
     const short = decision === "approved" && this.rosterShort(lead);
     if (decision === "approved" && !lead.plan && !short) this.approvePaths(lead);
     const n = members.length;
@@ -2195,6 +2268,7 @@ class BrokerState {
   continueGroup(prev, { primary, requests = {}, threadId, reqPaths }) {
     const members = this.groupOf(prev.id);
     if (threadId) throw new Error(`${prev.id} has several reviewers; continue it without thread_id`);
+    if (this.everyTurn(primary)) throw new Error(`${NO_GROUP_EVERY_TURN}: to continue ${prev.id}, switch auto mode back to key moments first`);
     if (members.some((l) => typeof requests[l.id] !== "string" || !requests[l.id].trim())) throw new Error(`each reviewer of ${prev.id} needs its request`);
     const next = members.map((l) => ({ l, ...this.nextRound(l) }));
     const round = Math.max(...next.map((x) => x.round));
@@ -2249,7 +2323,11 @@ class BrokerState {
         }
         // what it closed is taken back: a request not handed to the reviewer
         // yet is never sent (one that was can't be; its answer is refused)
-        for (const m of this.s.messages) if (m.linkId === l.id && m.kind === "review-request") this.dropUndelivered(m, "the review was closed");
+        for (const m of this.s.messages)
+          if (m.linkId === l.id && m.kind === "review-request") {
+            this.dropUndelivered(m, "the review was closed");
+            this.dropUnheard((w) => w.about === m.id, "the review was closed");
+          }
         // the reviewer left a turn's review: that turn goes back in line, as
         // it was (no try used up), for the reviewer auto mode gets next. The
         // working chat stopping its own review cancels it.
@@ -2417,6 +2495,7 @@ class BrokerState {
       if (ids?.includes(m.id)) {
         m.wakes = (m.wakes ?? 0) + 1;
         m.readAt ??= when;
+        this.dropUnheard((w) => w.about === m.id, "picked up");
         m.wokenAt = Math.max(m.wokenAt ?? 0, when);
         // the end of the turn it woke was taken in first: settled now
         const ended = this.s.endpoints?.[autoKey(m.toEndpoint)]?.lastOkAt;
@@ -2504,6 +2583,7 @@ class BrokerState {
   // delivered yet, would only contradict it
   answered(id) {
     for (const w of this.s.messages) if (w.kind === "waiting" && w.about === id && !w.readAt) w.readAt = Date.now();
+    this.dropUnheard((w) => w.about === id, "answered");
     this.dropWaitingNote(id); // the note form, for a plain message (keyed by its id)
   }
 
@@ -2681,6 +2761,7 @@ class BrokerState {
     if (id && !out.length) throw new Error(`no message ${id} for this chat`);
     for (const m of out) {
       m.readAt ??= now;
+      this.dropUnheard((w) => w.about === m.id, "picked up");
       // handed to a Claude turn by this call: settled or failed with that turn
       if (side === "claude") m.wokenAt = Math.max(m.wokenAt ?? 0, now);
     }

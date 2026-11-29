@@ -15,7 +15,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import fs from "node:fs";
 import path from "node:path";
-import { call, keepOwner, SIDES, HOST_ID, nextStep, chatName } from "./broker.mjs";
+import { call, keepOwner, SIDES, HOST_ID, nextStep, chatName, NO_GROUP_EVERY_TURN } from "./broker.mjs";
 import { reviewRequest } from "./request.mjs";
 import { identify, endpointOf } from "./caller.mjs";
 import { pathInfo, fingerprint } from "./git.mjs";
@@ -387,8 +387,12 @@ server.registerTool(
     const keptThread = kept?.app === "openai" ? kept.id : null;
     let standing = null; // this review goes to auto mode's reviewer
     let autoJoin = false; // the chat that joins becomes auto mode's reviewer
-    if (round_of) round = await call("round_info", { primary, roundOf: round_of });
-    else {
+    if (round_of) {
+      round = await call("round_info", { primary, roundOf: round_of });
+      // refused before anything is opened (the broker refuses it too)
+      if (round.group && thread_id) return text(`Nothing was sent: ${round_of} has several reviewers, and its next round goes to all of them. Continue it without thread_id.`);
+      if (round.group && auto?.everyTurn) return text(`Nothing was sent: ${NO_GROUP_EVERY_TURN}: to continue ${round_of}, switch auto mode back to key moments first.`);
+    } else {
       // auto mode's reviewer isn't a ChatGPT thread (a chat that joined with a
       // code, in either app): a review goes to it unless another reviewer is
       // asked for; while there is none and auto mode takes one by code (from
@@ -433,7 +437,7 @@ server.registerTool(
     // the extra reviewers: those named for this review, else, for one that
     // goes to auto mode's reviewer, auto mode's own (by their place in its list)
     const toAuto = !!auto && !round && (!!standing || autoJoin || (reviewer === "openai" && !separate && (!thread_id || thread_id === keptThread)));
-    if (also?.length && auto?.everyTurn) return text("Nothing was sent: several reviewers work with the reviews you ask for at the moments that matter, not in auto mode reviewing every turn.");
+    if (also?.length && auto?.everyTurn) return text(`Nothing was sent: ${NO_GROUP_EVERY_TURN}.`);
     const extras = round ? [] : also ? also.map(extraOf) : toAuto ? (auto.extra ?? []).map((x) => ({ ...x, autoExtra: x.slot })) : [];
     // the round's kind comes from the earlier one; the broker refuses a mismatch
     const plan = round && !kind ? round.plan : kind === "plan";
@@ -456,7 +460,7 @@ server.registerTool(
     const busy = await busyNote(target);
     // 4. Sent
     if (round?.group) {
-      const r = await call("link_continue", { primary, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, reqPaths: req.reqPaths });
+      const r = await call("link_continue", { primary, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths });
       return withRules(
         `Round ${r.round} (${r.group.map((g) => `${g.id}, the ${chatName(g.advisor)}${g.retry ? ", a retry" : ""}`).join("; ")}) sent to all ${r.group.length} reviewers of ${round_of}: ` +
           `it's approved only once all approve, and their answers arrive together as one result, as a new turn. ${WAIT}`,
