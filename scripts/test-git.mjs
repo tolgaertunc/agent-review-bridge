@@ -107,7 +107,7 @@ const shown = (d, base, end) => runPosix(snapshotCommand(d, base, end));
   assert.match(sum.command, /':\(glob,exclude\)\*\*\/\.env\*'/);
   const file = pathInfo(path.join(r.d, "src", "app.js"));
   assert.equal(file.spec, "src/app.js");
-  assert.equal(fs.realpathSync(file.top), fs.realpathSync(r.d));
+  assert.equal(fs.realpathSync.native(file.top), fs.realpathSync.native(r.d));
   const shown = runPosix(reviewSummary(file, file.head).command);
   assert.match(shown, /^\+2$/m);
   assert.doesNotMatch(shown, /new\.js|TOPSECRET/);
