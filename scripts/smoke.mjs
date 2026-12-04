@@ -72,6 +72,15 @@ async function receiveUntil(c, meta, re) {
   }
   throw new Error(`no message matching ${re}`);
 }
+// a Claude chat's turn end (its Stop hook's turn_ok), once the bridge took it in
+async function turnEnded(sessionId) {
+  for (let i = 0; i < 40; i++) {
+    const s = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+    if (s.endpoints?.[`claude:${sessionId}`]?.lastOkAt) return;
+    await sleep(100);
+  }
+  throw new Error(`${sessionId}'s turn end wasn't taken in`);
+}
 
 const claude = await connect("claude", { CLAUDE_CODE_SESSION_ID: SESSION, CLAUDE_PROJECT_DIR: repo });
 const openai = await connect("openai");
@@ -406,8 +415,17 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   const st = JSON.parse(textOf(await call(openai, "bridge_status", {}, meta))).auto;
   assert.deepEqual(st.reviewer, { app: "claude", id: "claude-auto-reviewer" });
   assert.ok(Object.values(st.paths)[0].approved, "the approval recorded the content");
-  // the next review goes to it; while it isn't listening, nothing is sent
-  // unless the user agrees to open it, which Claude Desktop does by its id
+  // the next review goes to it. Right after its answer it is still in that
+  // turn (no Stop yet): busy, not closed, so the review is sent and waits for
+  // that turn's end; nothing is opened
+  const busy = await call(openai, "bridge_review", { request: "Goal: trim fields. Step: busy." }, meta);
+  assert.match(textOf(busy), /^Review L\d+ sent to auto mode's reviewer, the Claude Code session claude-auto-reviewer\. That chat is still busy with a turn: it gets this when that turn ends\./);
+  assert.ok(!events().some((e) => e.op === "report" && e.event === "opened" && e.data.target.id === "claude-auto-reviewer"), "nothing opened for a busy chat");
+  await call(reviewer, "bridge_advise", { request_id: idIn(await receiveUntil(reviewer, undefined, /Step: busy/)), decision: "approved" });
+  // once its turn ended (Stop) and it isn't listening, nothing is sent unless
+  // the user agrees to open it, which Claude Desktop does by its id
+  await runHook("claude", "stop", { session_id: "claude-auto-reviewer", last_assistant_message: "Approved." });
+  await turnEnded("claude-auto-reviewer");
   const closed = await openai.callTool({ name: "bridge_review", arguments: { request: "Goal: trim fields. Step: next." }, _meta: meta });
   assert.match(textOf(closed), /^Nothing was sent: the Claude Code session claude-auto-reviewer isn't open/);
   const next = await call(openai, "bridge_review", { request: "Goal: trim fields. Step: next.", open: true }, meta);
@@ -441,7 +459,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   fs.rmSync(path.join(dir, "listeners", "claude-claude-auto-reviewer.json"), { force: true });
   await second.close();
   await reviewer.close();
-  console.log("5e3 auto mode from ChatGPT: the first review's Claude chat stays the reviewer; later reviews and rounds go to it (opened by its Claude Desktop id when closed); an explicit join gets one of its own; new_reviewer drops it and keeps the approvals");
+  console.log("5e3 auto mode from ChatGPT: the first review's Claude chat stays the reviewer; later reviews and rounds go to it (waiting for the end of a turn it's busy with; opened by its Claude Desktop id when closed); an explicit join gets one of its own; new_reviewer drops it and keeps the approvals");
 }
 
 // 5e4. auto mode reviewing every turn, from the tools: on the Claude side the
@@ -937,6 +955,65 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   assert.equal(stateNow(), state, "reading changes no bridge state");
   assert.equal((await call(claude, "bridge_status")).content[0].text.match(/"id": "L\d+"/g)?.length, links, "and makes no link");
   console.log("5i bridge_read_chat over MCP: each side reads only the other app; a list when ambiguous, where it looked when nothing matches, the caller's folder, cursors checked, reviewers refused; no state change");
+}
+
+// 5j. several reviewers over MCP, from ChatGPT: auto mode with an extra
+// reviewer makes both ChatGPT chats at the first review and keeps them; the
+// answers come back as one result; the next round goes to both, each with
+// what the other said
+{
+  const ME = asGpt("gpt-group-smoke");
+  const threadsFile = path.join(dir, "fake-threads.json");
+  const made = () => (fs.existsSync(threadsFile) ? JSON.parse(fs.readFileSync(threadsFile, "utf8")) : []);
+  const before = made().length;
+  const on = textOf(await call(openai, "bridge_auto", { on: true, reviewer: "openai", also: [{ reviewer: "openai", effort: "low" }], paths: [repo], every_turn: false }, ME));
+  assert.match(on, /Extra reviewers: a ChatGPT chat made at the first review/);
+  const everyRefused = textOf(await call(openai, "bridge_auto", { on: true, every_turn: true }, ME));
+  assert.match(everyRefused, /Nothing changed: extra reviewers/);
+  const r = await call(openai, "bridge_review", { request: "Check the parser.", paths: [repo] }, ME);
+  assert.match(textOf(r), /It also goes to 1 more reviewer .*approved only once all 2 approve/);
+  const group = r.structuredContent.group;
+  assert.equal(group.length, 2);
+  assert.equal(made().length, before + 2, "both reviewer chats made");
+  const [t1, t2] = group.map((g) => g.advisor.id);
+  const idIn = (t) => t.match(/Review request (m\d+)/)[1];
+  const q1 = idIn(await deliveredTo(t1, new RegExp(`link ${group[0].id}\\)`)));
+  const q2 = idIn(await deliveredTo(t2, new RegExp(`link ${group[1].id}\\)`)));
+  await call(openai, "bridge_advise", { request_id: q1, decision: "approved", note: "Parser is fine." }, asGpt(t1));
+  const a2 = textOf(await call(openai, "bridge_advise", { request_id: q2, decision: "changes_requested", blocking: [{ title: "Trim the fields" }] }, asGpt(t2)));
+  assert.match(a2, /together with the other reviewers' answers/);
+  const res = await deliveredTo(ME.threadId, /Not approved: changes were requested/);
+  assert.match(res, /Parser is fine\./);
+  assert.match(res, /Trim the fields/);
+  const round = textOf(await call(openai, "bridge_review", { round_of: group[0].id, request: "Trimmed the fields." }, ME));
+  assert.match(round, /sent to all 2 reviewers/);
+  const toFirst = await deliveredTo(t1, /The other reviewers' answers to the previous round/);
+  assert.match(toFirst, /Trim the fields/);
+  assert.match(toFirst, /Your answer to the previous round/);
+  await call(openai, "bridge_unlink", {}, ME);
+  // a new review goes to the same two chats: none made
+  const again = await call(openai, "bridge_review", { request: "One more look.", paths: [repo] }, ME);
+  assert.deepEqual(again.structuredContent.group.map((g) => g.advisor.id), [t1, t2]);
+  assert.equal(made().length, before + 2);
+  await call(openai, "bridge_unlink", {}, ME);
+  // the extra replaced while the main reviewer's chat is being made: nothing
+  // is sent to the chat that was replaced
+  await call(openai, "bridge_auto", { on: true, new_reviewer: true }, ME);
+  fs.writeFileSync(path.join(dir, "fake-thread-delay"), "1500");
+  const racing = openai.callTool({ name: "bridge_review", arguments: { request: "Race.", paths: [repo], kind: "plan" }, _meta: ME });
+  await sleep(500);
+  await call(openai, "bridge_auto", { on: true, also: [{ reviewer: "openai", effort: "low" }] }, ME);
+  assert.match(textOf(await racing), /Nothing was sent: auto mode's reviewers changed/);
+  assert.equal(JSON.parse(textOf(await call(openai, "bridge_status", {}, ME))).links.filter((l) => l.active).length, 0, "no review was opened");
+  // and the mirror: the main reviewer replaced while the extra's chat is made
+  fs.writeFileSync(path.join(dir, "fake-thread-delay"), "1500");
+  const racing2 = openai.callTool({ name: "bridge_review", arguments: { request: "Race again.", paths: [repo] }, _meta: ME });
+  await sleep(500);
+  await call(openai, "bridge_auto", { on: true, thread_id: "gpt-other-main" }, ME);
+  assert.match(textOf(await racing2), /Nothing was sent: auto mode's reviewers changed/);
+  assert.equal(JSON.parse(textOf(await call(openai, "bridge_status", {}, ME))).links.filter((l) => l.active).length, 0, "no review was opened");
+  await call(openai, "bridge_auto", { on: false }, ME);
+  console.log("5j several reviewers over MCP: auto mode's extra ChatGPT reviewer made once and kept; one result with both answers; the next round to both, each told the other's");
 }
 
 // 6. status from the ChatGPT side knows its own chat; unlink ends reviews

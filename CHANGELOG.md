@@ -6,6 +6,12 @@ There are no tagged releases yet; the history below is by pull request on `main`
 
 - The README is rewritten for first-time users; the tools, internals and detailed limits move to [docs/reference.md](docs/reference.md).
 
+## 2026-11-30: several reviewers and busy Claude sessions (#27, #31)
+
+- A review can have up to three extra reviewers, in either app. Their answers arrive together, and all must approve; subsequent rounds go to all of them. Auto mode can keep the extra reviewers for reviews at key moments, but not for every-turn reviews (#31).
+- Incomplete groups recover without waiting forever. An unheard Claude group request stays open with a warning rather than failing during a possible handoff; stale warnings are withdrawn and refused receives restore their delivery marks (#31).
+- A Claude chat still in a turn the bridge handed it a message in counts as busy rather than closed, for up to 30 minutes after its last bridge activity. Explicit open requests still open a known Desktop session. For reviews the agent asks for, an undelivered single-reviewer request is withdrawn after 30 minutes when the session is neither listening nor busy, and the requester is told (#27).
+
 ## 2026-11-19: every-turn auto mode replaces advisor mode (#25)
 
 Every-turn auto mode replaces advisor mode (`bridge_link`), which reviewed every turn through a link of its own. An advisor link left from an earlier version is closed when the bridge starts, and its chat is told once. Its reviews and answers that the bridge hadn't handed over are never sent. One that already reached its chat, or may have (a send whose outcome the bridge never learned), can't be taken back: it may still be answered, and that answer is refused. Compared with advisor mode:

@@ -80,6 +80,7 @@ At user level, so it covers every project:
 
 - *"…with gpt-6.1-sol, high effort."* Picks the model and effort of a new Codex reviewer chat (checked against the models your ChatGPT Desktop offers).
 - *"Use the same Codex chat as last time."* The review continues there, with its earlier context.
+- *"Auto mode, and I want two approvals: GPT and another Claude chat."* Keeps several reviewers; the work is approved only once all approve (see [Several reviewers](#several-reviewers)).
 - *"Read my Codex chat 'Release checklist'."* Reads a chat of the other app on this computer, by its name; no review needed.
 - *"Stop the reviews."* Turns auto mode off and closes any review still open. A review not handed to the reviewer yet is never sent.
 - **Join codes:** from Codex, or to use a chat you already have as the reviewer, ask for a join code and paste it into the chat that should review: *"join the agent-review-bridge link with code 3fa9c1"*. The reviewer can also be another chat of the same app, for a second model or a fresh context.
@@ -103,7 +104,7 @@ Nits (optional, don't block approval):
 ```
 
 - **Always a clear decision:** an approval with must-fix items, or a rejection without any, is refused. Nits never block approval.
-- **The reviewer reads the changes itself:** the request says what to review and what deviated from the plan, and gives a short status and a read-only `git diff` command for each folder or file (git or not). Nothing is pasted unless the reviewer says it can't read them.
+- **The reviewer reads the changes itself:** the request says what to review and what deviated from the plan. For git paths it gives a short status and a read-only `git diff` command; for paths outside git it lists files for the reviewer to read directly. Nothing is pasted unless the reviewer says it can't read them.
 - **The fix loop:** after `[CHANGES REQUESTED]` the agent is told to fix what holds up, say why when a finding is wrong, and ask for the next round, which goes to the same reviewer with its previous answer. After 20 rounds without approval the loop stops and the agent asks you (`AGENT_REVIEW_BRIDGE_MAX_ROUNDS`).
 - **Plan reviews:** the reviewer's `[APPROVED]` is not your approval; the agent waits for your go-ahead.
 
@@ -111,7 +112,7 @@ Nits (optional, don't block approval):
 
 For working with a second model throughout a task, without reviewing every small step. Turn it on in a chat (*"work with Codex on this"*, or `bridge_auto`) and the agent asks for reviews itself: before settling a direction, when the direction changes, when a step is done and before committing it, when stuck, before anything hard to undo, and before saying the work is done.
 
-- **One reviewer chat for the whole task,** so it remembers what was agreed. From Claude, the bridge makes it at the first review. From Codex, the first review gives a join code for the Claude chat that should review.
+- **One reviewer chat for the whole task,** so it remembers what was agreed. From Claude, the bridge makes a Codex chat at the first review. From Codex, the default is a join code for the chat that should review; you can also ask the bridge to make a Codex reviewer chat.
 - **The end-of-turn check:** if the agent tries to end a turn with changes its reviewer hasn't approved, the check pauses it once for those changes and asks it to request a review or explain why it's stopping.
 - **A channel between the two chats** for questions between reviews; a message from the reviewer wakes a Claude chat.
 - Say "auto mode off" to stop; turning it on again starts fresh, with a new reviewer chat.
@@ -120,7 +121,7 @@ For working with a second model throughout a task, without reviewing every small
 <summary><b>Auto mode in detail</b></summary>
 
 - **The standing instruction** is given in full when auto mode is turned on and again after a compaction, and in short with each prompt. Small edits and questions go into the next review.
-- **The reviewer chat:** from Claude it is a Codex chat the bridge makes at the first review, or one you name. From Codex the bridge can't make a Claude chat, so the first review gives a join code to paste into the Claude chat that should review; that chat stays the reviewer. Either app can take the code, so the reviewer can also be another chat of the same app. If the reviewer chat is gone or you want another, say so: the next review gets a new one, and what was approved stays.
+- **The reviewer chat:** from Claude it is a Codex chat the bridge makes at the first review, or one you name. From Codex the default is a join code, because the bridge can't make a Claude chat. Either app can take the code, so the reviewer can also be another chat of the same app. From either app, `reviewer: "openai"` makes a Codex reviewer with your choice of `model` and `effort`, or `thread_id` picks an existing one. If the reviewer chat is gone or you want another, say so: the next review gets a new one, and what was approved stays.
 - **The reviewer watches the direction too:** besides the code, it says when the plan or scope looks wrong.
 - **The end-of-turn check** never pauses while a review is waiting, nor twice for the same changes. It backs up the instruction; it isn't a lock.
 - **A gentle reminder** comes after five of your messages without a review.
@@ -130,6 +131,12 @@ For working with a second model throughout a task, without reviewing every small
 - **The channel** (`bridge_send`): a Claude chat in auto mode listens between turns, so its reviewer's answer, or a message the reviewer starts, wakes it; a Claude reviewer listens the same way.
 
 </details>
+
+### Several reviewers
+
+For critical work you can ask for more than one approval: *"auto mode, with a second reviewer"*, or for a single review *"have this reviewed by two ChatGPT chats, gpt-6-astra and gpt-6.1-sol"*. Auto mode keeps up to three extra reviewers besides its own (`bridge_auto` with `also`); each one is a ChatGPT chat the bridge makes at the first review (or one you name with `thread_id`), or the chat that joins with a code, in either app. A one-off review names them the same way (`bridge_review` with `also`).
+
+Every review then goes to all of them, each on its own. It is approved, and its paths with it, only once all of them approve: one approval never lets the work go on. Their answers arrive together, as one result, once the last one is in. The next round (`round_of`) goes to all of them again, since the work changed, and each one is told what the others said, so it can agree or push back. A reviewer that can't answer, or stops reviewing, counts as no answer: nothing is approved, and the agent can ask all of them again once. While auto mode has extra reviewers, only an approval from all of them counts: the agent can still consult one chat on its own, but that answer approves nothing. An approval covers the files as they were when the review was asked: a path that changed while the request was being put together is named as not verified and isn't approved, and the agent checks the files are unchanged before it relies on the approval. A change made and undone while the reviewers read the files can escape them, as with one reviewer: the agent is told not to change the reviewed files until the answers arrive. Extra reviewers work with the reviews the agent asks for at the moments that matter; not yet with [every turn](#every-turn) reviewed on its own.
 
 ### Every turn
 
@@ -164,12 +171,16 @@ The file (up to 8,000 characters) reaches every chat that is linked or has just 
 
 If your agent starts something with the other side and it is closed (ChatGPT Desktop isn't running, or the Claude Code session isn't open), nothing is sent: the agent asks you whether to open it, and if you agree, the bridge opens ChatGPT Desktop, or that exact Claude Code session in Claude Desktop, and sends. Say "always" and it won't ask again (`"openClosedApps": "always"` in `config.json`).
 
+A Claude Code session that is only busy isn't closed: still in a turn the bridge handed it a message in (say, a reviewer finishing up right after its answer), it gets what's sent when that turn ends, without asking you.
+
+For a review the agent asks for, if the Claude reviewer hasn't picked up its request after 30 minutes and is neither listening nor still considered busy, you're told. A single-reviewer request is taken back; with several reviewers the group stays open and you get a warning. You can open the reviewer or cancel with `bridge_unlink`, which closes that chat's other open reviews too. Auto mode's every-turn reviews wait for their reviewer instead.
+
 Messages the bridge sends on its own don't ask. A message for a closed Claude session waits until you open it. Auto mode's review of a turn waits while ChatGPT is closed and goes once it's open (or, with `"openClosedApps": "always"`, opens it). The bridge's other messages to Codex start ChatGPT Desktop with its wake link.
 
 ## Privacy and safety
 
 - **What is sent:** the agent's review request (or, when every turn is reviewed, your message for that turn and the agent's final answer), and whatever the reviewer reads from your folders. It goes to the reviewer's vendor. `include_diff` also pastes the changes into the request, for a reviewer that can't read the paths.
-- **Secret files are left out of what the bridge generates:** file lists, diffs and commands leave out `.env*`, keys and certificates, `*secret*`, `*credential*`, `.netrc`, `.npmrc`, and folders such as `secrets/`, `.ssh/`, `.aws/`, by name and content; the reviewer is told not to open them. This goes by path only: a secret inside another file, in the agent's request, in your messages or in an agent's answer is sent as it is.
+- **Secret paths are filtered by name:** file lists, diffs and commands exclude paths matching patterns such as `.env*`, key and certificate extensions, `*secret*`, `*credential*`, `.netrc`, `.npmrc`, and folders such as `secrets/`, `.ssh/`, `.aws/`; the reviewer is told not to open them. In git folders these patterns are case-sensitive, so names such as `.ENV` or `ID_RSA` can still be included. Outside git the matching ignores case. This is no content scan: a secret inside another file, in the agent's request, in your messages or in an agent's answer is sent as it is.
 - **The other agent can't give orders:** its messages are marked as agent messages, not user instructions, and can't authorize anything.
 - **Reviewer chats the bridge creates in Codex run read-only.** A chat that joins with a code keeps its own permissions; it is told not to act on the project.
 - **Reading a chat sends it to the reader's vendor.** Agents are told to read only a chat you asked for, and chats that review for another chat can't read chats (`"readChatsInReviewers": "allow"` in `config.json` changes that).
