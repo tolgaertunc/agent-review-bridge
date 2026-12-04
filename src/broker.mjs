@@ -19,7 +19,7 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dataDir, openUrl, claudeSessionUrl, chatgptRunningAsync } from "./platform.mjs";
-import { autoKey, reviewerOf, standingReviewer, pairedIn } from "./auto.mjs";
+import { autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { readConfig } from "./config.mjs";
 import { MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
 import { minimalTurnRequest } from "./request.mjs";
@@ -40,7 +40,7 @@ const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 23);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 24);
 
 export const SIDES = ["claude", "openai"];
 // Claude Desktop's session ids, as claude://code/continue?session= accepts them
@@ -64,6 +64,11 @@ const DAY = 24 * 3600_000;
 const STATUS_RECENT = { ms: 3600_000, count: 5 };
 // free-form peer messages (bridge_send) can ping-pong; links can't
 const PEER_BURST = { count: 60, windowMs: 10 * 60_000 };
+// A Claude turn the bridge handed a message to (woken with it, or read with
+// bridge_receive) counts as still going, until its Stop, for this long after
+// the chat was last active in it (handed one, or answered): a turn the user
+// stopped runs no Stop
+const BUSY_MS = 30 * 60_000;
 // How long the bridge follows a prompt queued for a ChatGPT thread, to tell
 // the waiting side if its turn fails: first checks, then a slower pace, then a
 // deadline. Each read has its own time limit. (Tests scale it down.)
@@ -197,6 +202,9 @@ const READ_OPS = new Set(["status", "ping", "report", "read_chat_allowed", "reac
 // bridge's own state, never a decision taken from an older one (whether a
 // chat may be read, where a message goes)
 const WAIT_OPS = new Set(["status", "ping", "report"]);
+// what a receive changes on a message (its own marks, and a notice it takes
+// back): put back as it was when its save keeps nothing
+const RECEIVE_MARKS = ["readAt", "wokenAt", "dropped", "dispatch"];
 const CANT_WRITE = "The bridge can't write its state right now (another program has its files open), so nothing was done. Try again in a moment.";
 const CANT_READ =
   "The bridge can't read its saved state right now (another program has its files open, or it has no access to them), so nothing was done. Try again in a moment; bridge_status shows which file.";
@@ -301,16 +309,27 @@ export function nextStep(m) {
   }
   if (m.kind === "waiting" && m.maybe) return "Tell the user, in their language, that the other chat may be waiting for their approval in ChatGPT Desktop, and to check it. Don't ask again.";
   if (m.kind === "waiting") return "Tell the user, in their language, that the other chat is waiting for their approval there. Don't ask again: the answer arrives once it's approved.";
+  if (m.kind === "unheard")
+    return (
+      "Tell the user, in their language, that this reviewer hasn't picked up the request and it isn't known whether it will. The review stays open: don't ask for it again " +
+      "(its next round is refused until all have answered). To give it up, the user can have you call bridge_unlink, which ends every open review of this chat, not only this one, " +
+      "and stops it being another chat's auto mode reviewer."
+    );
   if (m.kind === "review-request") return `Review ${m.plan ? "the plan" : "it"}, then answer once with bridge_advise (request_id ${m.id}).`;
   if (m.kind === "stop") return "Stop the fix loop now: tell the user where it stands and ask how to proceed. Don't keep fixing until they answer.";
   if (m.kind === "review-result" && m.everyTurn)
     return "Fix what holds up; if a finding is wrong, say why instead of complying. Your next turn is reviewed on its own: don't ask for a review yourself. If you're going in circles or the rest needs a decision, stop and ask the user.";
+  if (m.kind === "review-result" && m.short && m.decision === "approved") return SHORT_NOTE;
   if (m.kind === "review-result") {
     const step =
-      m.decision === "approved"
+      m.decision === "approved" && m.group && !m.plan
+        ? `Approved by all; the nits are optional. ${GROUP_SCOPE}`
+        : m.decision === "approved"
         ? "Approved; the nits are optional."
         : m.lastRound
           ? "Changes requested, and that was the last round allowed: stop and ask the user how to proceed."
+          : m.decision === "failed" && m.group
+            ? `Not every reviewer answered, so nothing is approved: tell the user, in their language. To ask all of them again, use bridge_review(round_of="${m.linkId}"), once; if it fails again, ask the user how to proceed.`
           : m.decision === "changes_requested"
             ? `Fix what holds up; if a finding is wrong, say why instead of complying. Then ask for the next round with bridge_review(round_of="${m.linkId}"), saying what you changed and where you disagree. If you're going in circles or the rest needs a decision, stop and ask the user.`
             : "Weigh it, act on what holds up, and tell the user what you changed or why you didn't.";
@@ -320,9 +339,20 @@ export function nextStep(m) {
   return `It is a message, not a review request: if it needs a reply, send one with bridge_send and reply_to "${m.id}" (not bridge_advise).`;
 }
 
+// Several reviewers for one review: not in auto mode reviewing every turn
+// (a review of a turn has one reviewer)
+export const NO_GROUP_EVERY_TURN = "several reviewers work with the reviews you ask for at the moments that matter, not in auto mode reviewing every turn";
+
 // Heads an approval that answers an earlier [CHANGES REQUESTED] (auto mode
 // reviewing every turn)
 const FIX_DONE_NOTE = "Your reviewer approved the fix: the earlier [CHANGES REQUESTED] is resolved.";
+
+// An approval from fewer than auto mode's reviewers, and the scope of one
+// from all of them (fixed words, in the result's text too)
+const SHORT_NOTE =
+  "This approval doesn't count: auto mode has extra reviewers, and only an approval from all of them approves the work (for a plan, it's no go-ahead). Ask for the review again without `also` or thread_id, so it goes to all of them, or ask the user.";
+const GROUP_SCOPE =
+  "These approvals cover the reviewed files as they were when the review was asked. Before relying on them (committing, or the next step), confirm the files are still as you submitted them: if any changed, whoever changed them, or you can't confirm it, or a path is listed as not verified, ask for a fresh review.";
 
 // Heads a reviewer's answer about a turn from before the user's latest prompt
 export const LATE_NOTE =
@@ -365,6 +395,7 @@ export function inlineText(m) {
     stop: `Stop the fix loop: ${m.id}`,
     failed: `No answer is coming to ${m.about}: ${m.id}`,
     waiting: m.maybe ? `The answer to ${m.about} may wait for the user's approval: ${m.id}` : `The answer to ${m.about} waits for the user's approval: ${m.id}`,
+    unheard: `${m.about} hasn't reached its reviewer: ${m.id}`,
   }[m.kind] ?? `Message ${m.id}`;
   // a message through auto mode's pairing has no link
   return [`${LABEL[m.from] ?? m.from.toUpperCase()}: ${title} (${m.linkId ? `link ${m.linkId}` : "auto mode"})`, m.text, `${AGENT_LINE} ${nextStep(m)}`].join("\n\n");
@@ -513,6 +544,30 @@ class BrokerState {
     return changed;
   }
 
+  // A review with several reviewers that can't settle on its own: every
+  // part of it closed without settling it (one whose request is gone, see
+  // watchTick, or whose record is no longer kept: it stands for no answer),
+  // or its first link, which keeps the roster, no longer kept: its open
+  // parts are closed too and the requester is told (nothing is made up for
+  // the missing ones), so nothing waits on it for good. At adopt (before
+  // anything is taken in or sent) and each watchTick. True if it changed any.
+  recoverGroups() {
+    let changed = false;
+    for (const l of Object.values(this.s.links)) {
+      if (!l.group) continue;
+      const lead = this.s.links[l.group];
+      if (lead === l && !l.groupDone && !this.groupOf(l.id).some((x) => x.active)) {
+        this.settleGroup(l.id);
+        changed = true;
+      } else if (!lead && l.active) {
+        this.closeGroup(l.group, "the review's record is gone");
+        this.note(l.primary, `lost:${l.group}`, `Review ${l.group} can no longer be finished (its record is gone); ask again if it's still needed.`);
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
   // A message not handed to its chat yet is never sent: one for a ChatGPT
   // thread is taken out of delivery, one for a Claude session counts as read,
   // so its listener never wakes it. One that reached its chat (handed to the
@@ -525,6 +580,13 @@ class BrokerState {
     m.dropped = why;
     if (m.watch) m.watch.done = true;
     return true;
+  }
+
+  // A notice that a group's request hasn't reached its reviewer (see
+  // watchTick) that no longer holds (the request was taken or answered, or
+  // the review ended): taken back if not delivered yet (one that was can't be)
+  dropUnheard(which, why) {
+    for (const w of this.s.messages) if (w.kind === "unheard" && which(w)) this.dropUndelivered(w, why);
   }
 
   // Bounded state: read messages and delivered notes go after a day, anything
@@ -544,7 +606,9 @@ class BrokerState {
     s.notes = s.notes.filter((n) => !(n.deliveredAt && now - n.deliveredAt > DAY) && now - n.at < 7 * DAY);
     for (const [k, e] of Object.entries(s.endpoints ?? {})) if (now - Math.max(e.lastOkAt ?? 0, e.lastFailure?.at ?? 0) > 7 * DAY) delete s.endpoints[k];
     for (const [id, l] of Object.entries(s.links)) {
-      if (!l.active && now - (l.closedAt ?? l.createdAt) > 7 * DAY) delete s.links[id];
+      // (a review with several reviewers is kept whole until it settles)
+      const open = l.group && s.links[l.group] && !s.links[l.group].groupDone;
+      if (!l.active && !open && now - (l.closedAt ?? l.createdAt) > 7 * DAY) delete s.links[id];
       else l.advisories = (l.advisories ?? []).slice(-50);
     }
   }
@@ -648,9 +712,11 @@ class BrokerState {
     this.load(img);
     if (pending && !newer) this.dropPending();
     else if (pending) this.save();
-    // the state is this process's now: what advisor mode left is retired
+    // the state is this process's now: what advisor mode left is retired,
+    // and reviews with several reviewers are recovered (see recoverGroups),
     // before anything else can send or read it
-    if (this.retireAdvisor()) this.save();
+    const retired = this.retireAdvisor();
+    if (this.recoverGroups() || retired) this.save();
     return "adopted";
   }
 
@@ -675,8 +741,9 @@ class BrokerState {
     if (!outboxFile && this.unsaved && !this.unsaved.durable && this.save() === false) throw new Error(CANT_WRITE);
     // a receive whose save keeps nothing is undone and refused: what it took
     // stays unread, here and in state.json, so it's neither lost nor handed
-    // over twice (a Claude listener reads state.json)
-    const before = op === "receive" && { messages: this.s.messages.slice(), marks: this.s.messages.map((m) => [m, m.readAt, m.wokenAt]) };
+    // over twice (a Claude listener reads state.json); what it took back
+    // (dropUnheard) is put back too
+    const before = op === "receive" && { messages: this.s.messages.slice(), marks: this.s.messages.map((m) => [m, RECEIVE_MARKS.map((k) => m[k]), m.watch?.done]) };
     const result = fn.call(this, a);
     // saved with the change it made, so an owner that dies before removing
     // the file doesn't apply it twice after a takeover
@@ -688,11 +755,13 @@ class BrokerState {
     if (saved === true) this.dispatch();
     else if (saved === false && before) {
       this.s.messages = before.messages;
-      for (const [m, readAt, wokenAt] of before.marks) {
-        if (readAt === undefined) delete m.readAt;
-        else m.readAt = readAt;
-        if (wokenAt === undefined) delete m.wokenAt;
-        else m.wokenAt = wokenAt;
+      for (const [m, values, watchDone] of before.marks) {
+        RECEIVE_MARKS.forEach((k, i) => {
+          if (values[i] === undefined) delete m[k];
+          else m[k] = values[i];
+        });
+        if (m.watch && watchDone === undefined) delete m.watch.done;
+        else if (m.watch) m.watch.done = watchDone;
       }
       logEvent({ op: "receive-undone" });
       throw new Error(CANT_WRITE);
@@ -876,6 +945,12 @@ class BrokerState {
       Object.assign(l, { active: false, closedAt: now, decision: "failed" });
       delete l.turn;
       logEvent({ op: "review_lost", link: l.id });
+      changed = true;
+      // one reviewer of several: told with the others' answers (below)
+      if (l.group) {
+        l.failWhy = "its request is gone";
+        continue;
+      }
       this.note(
         l.primary,
         `lost:${l.id}`,
@@ -883,8 +958,8 @@ class BrokerState {
           ? `Review ${l.id} of one of your turns can no longer be answered (its request is gone); the next review covers its changes.`
           : `Review ${l.id} can no longer be answered (its request is gone); ask again if it's still needed.`,
       );
-      changed = true;
     }
+    if (this.recoverGroups()) changed = true;
     for (const m of this.s.messages) {
       const link = this.s.links[m.linkId];
       if (!link?.active || m.kind !== "review-request" || m.toEndpoint?.app !== "claude") continue;
@@ -895,6 +970,35 @@ class BrokerState {
       // the next one waits for it)
       if (m.wokenAt && !m.answeredAt && !m.settledAt && now - m.wokenAt > deadlineMs()) {
         this.fail(m, `it was woken with it and gave no answer within ${Math.round(deadlineMs() / 3600_000)} hours`, { lateOk: true });
+        changed = true;
+        continue;
+      }
+      // A review not picked up within BUSY_MS while that chat isn't listening
+      // or busy (a turn that ended without a Stop: the session closed, or the
+      // user stopped it; or it never opened) is taken back, so a session
+      // opened later isn't woken with a closed review, and whoever waits is
+      // told. A policy, not proof the session is gone: a listener may be
+      // handing it over right now (its ack not taken in yet), so the answer
+      // is still taken (lateOk). (A turn's review waits for its reviewer by
+      // design, with a note of its own: below.)
+      if (!link.everyTurn && m.unheardAt && !m.wokenAt && !m.readAt && now - m.unheardAt > BUSY_MS && !listenerAlive(m.toEndpoint) && !this.busy(m.toEndpoint)) {
+        // One reviewer of several: not taken back (a group takes no late
+        // answer, and a listener may be handing it over right now): the
+        // request stays deliverable, the review open, and the requester is
+        // woken once to tell the user
+        if (link.group) {
+          if (!m.unheardWarned) {
+            m.unheardWarned = now;
+            const text =
+              `The Claude Code session ${m.toEndpoint.id}, one of the reviewers of ${link.group}, hasn't picked up its request ${m.id} in ${Math.round(BUSY_MS / 60_000)} minutes, ` +
+              `and isn't listening (the session may have closed, or its turn was stopped). Review ${link.group} stays open: the request reaches that session once it's open in Claude Desktop, and all the answers still arrive together.`;
+            this.post({ from: "bridge", toEndpoint: link.primary, kind: "unheard", linkId: link.group, text, about: m.id });
+            changed = true;
+          }
+          continue;
+        }
+        this.fail(m, `it hasn't picked up the request in ${Math.round(BUSY_MS / 60_000)} minutes (the session may have closed, or its turn was stopped)`, { lateOk: true });
+        this.dropUndelivered(m, "never picked up");
         changed = true;
         continue;
       }
@@ -1012,12 +1116,20 @@ class BrokerState {
     let to = m.fromEndpoint;
     if (m.kind === "review-request") {
       Object.assign(link, { active: false, closedAt: Date.now(), decision: "failed" });
-      if (lateOk) link.lateOk = true;
+      // one reviewer of several: told with the others' answers, and a late
+      // answer isn't taken (the requester asks all of them again)
+      if (lateOk && !link.group) link.lateOk = true;
       to = link.primary;
     }
     m.failure = { at: Date.now(), why };
     if (m.watch) m.watch.done = true;
     if (!to) return;
+    if (m.kind === "review-request" && link.group) {
+      link.failWhy = why;
+      this.settleGroup(link.group);
+      logEvent({ op: "failed", id: m.id, why, group: link.group });
+      return;
+    }
     const who = m.toEndpoint.app === "openai" ? `The ChatGPT chat ${m.toEndpoint.id}` : `The Claude Code session ${m.toEndpoint.id}`;
     const what = m.kind === "review-request" ? "review result" : "reply";
     const text = `${who} can't answer ${m.id}: ${why}. No ${what} was received.`;
@@ -1178,11 +1290,21 @@ class BrokerState {
   // path enters when auto mode is turned on (the chat's folder, as it is then)
   // or when a review names it.
 
-  op_auto_set({ endpoint, on, reviewer, model, effort, paths, everyTurn, joinReviewer, expect }) {
+  op_auto_set({ endpoint, on, reviewer, model, effort, paths, everyTurn, joinReviewer, extra, expect }) {
     if (!endpoint?.app || !endpoint?.id) throw new Error("this chat is unknown");
     const key = autoKey(endpoint);
     // made from a setting read before: refused if it changed since
     if (expect !== undefined && (this.s.autoRev?.[key] ?? 0) !== expect) return { stale: true };
+    const prevOn = this.s.auto?.[key]?.on ? this.s.auto[key] : null;
+    // shortcut: a turn's review has one reviewer; extra reviewers are for the
+    // reviews the agent asks for, until runJobs sends a turn to several
+    if (on && (everyTurn ?? prevOn?.everyTurn) && (extra ?? prevOn?.extra ?? []).length)
+      throw new Error("extra reviewers work with the reviews the agent asks for, not with every turn reviewed on its own");
+    // one chat can't take two of its reviewer places
+    if (on) {
+      const all = [reviewer !== undefined ? reviewer : reviewerOf(prevOn), ...(extra ?? prevOn?.extra ?? []).map((x) => x.endpoint)].filter(Boolean);
+      if (all.some((e, i) => all.findIndex((o) => sameEndpoint(o, e)) !== i)) throw new Error("the same chat can't take two of auto mode's reviewer places");
+    }
     this.bumpAuto(key);
     if (!on) {
       // turns still waiting for their review go with it, and the reviews of
@@ -1208,6 +1330,7 @@ class BrokerState {
     if (!prev?.on)
       for (const l of Object.values(this.s.links))
         if (l.active && l.autoReviewer && !l.advisor && sameEndpoint(l.primary, endpoint)) {
+          if (l.group) this.closeGroup(l.group, "auto mode was turned on again");
           Object.assign(l, { active: false, closedAt: Date.now() });
           delete l.request;
           if (!l.bind)
@@ -1229,6 +1352,12 @@ class BrokerState {
     // its reviewer is the chat that joins with a code, in either app, instead
     // of a ChatGPT chat the bridge makes (from Claude; from ChatGPT it always is)
     if (joinReviewer !== undefined) entry.joinReviewer = !!joinReviewer;
+    // the extra reviewers each review also goes to (a review is approved only
+    // once all approve): a chat named, or one made or joined at the first review
+    if (extra !== undefined)
+      // each place gets its own id: a code or a chat made for a place that
+      // was replaced since can't take the new one
+      entry.extra = extra.map((x) => ({ slot: `x${++this.s.seq}`, endpoint: x.endpoint ?? null, joinReviewer: !!x.joinReviewer, model: x.model ?? null, effort: x.effort ?? null }));
     // paths named when turning it on start from their state at that moment
     for (const p of paths ?? []) entry.paths[p.path] ??= { approved: p.fp, base: p.head ?? null };
     this.s.auto = { ...(this.s.auto ?? {}), [key]: entry };
@@ -1237,14 +1366,28 @@ class BrokerState {
 
   // the reviewer chat auto mode keeps using, once the bridge has made it, and
   // the model and effort it was made with if auto mode wasn't given them
-  op_auto_reviewer({ endpoint, reviewer, model, effort }) {
+  // (`vacant`: only into a place still without a chat, as when the review
+  // that made it started: one chosen meanwhile stays)
+  op_auto_reviewer({ endpoint, reviewer, model, effort, vacant }) {
     const entry = this.s.auto?.[autoKey(endpoint)];
     if (!entry?.on) return { ok: true };
+    if (vacant && reviewerOf(entry)) return { ok: true, stale: true };
     entry.reviewer = reviewer;
     this.bumpAuto(autoKey(endpoint));
     this.unpark(entry);
     if (model && entry.model == null) entry.model = model;
     if (effort && entry.effort == null) entry.effort = effort;
+    return { ok: true };
+  }
+
+  // the same for one of its extra reviewers (by its place's id): not for a
+  // place replaced meanwhile, or one that has its chat already
+  op_auto_extra({ endpoint, slot, reviewer, model }) {
+    const x = this.s.auto?.[autoKey(endpoint)]?.on ? this.s.auto[autoKey(endpoint)].extra?.find((e) => e.slot === slot) : null;
+    if (!x || x.endpoint) return { ok: true, stale: true };
+    x.endpoint = reviewer;
+    if (model && x.model == null) x.model = model;
+    this.bumpAuto(autoKey(endpoint));
     return { ok: true };
   }
 
@@ -1676,7 +1819,10 @@ class BrokerState {
         l.createdAt >= job.startedAt &&
         l.createdAt <= job.at &&
         l.reqPaths?.length &&
-        ((l.active && l.advisor) || ["approved", "changes_requested"].includes(l.decision)),
+        // a review with several reviewers counts as a whole, by its first link
+        (l.group
+          ? l.group === l.id && (!l.groupDone || ["approved", "changes_requested"].includes(l.groupDecision))
+          : (l.active && l.advisor) || ["approved", "changes_requested"].includes(l.decision)),
     );
     return ends.every(([p, fp]) => fp && own.some((l) => l.reqPaths.some((q) => q.path === p && q.fp === fp)));
   }
@@ -1806,12 +1952,34 @@ class BrokerState {
   // One review: one request, one answer, then the link closes (a later round
   // is a link of its own). The reviewer (`advisor`) is bound now (a chat the
   // bridge knows or created) or later via code.
-  op_link_create({ primary, advisor, name, request, plan, noGate, reqPaths, autoReviewer, everyTurn, mode }) {
+  op_link_create({ primary, advisor, name, request, plan, noGate, reqPaths, autoReviewer, everyTurn, mode, also = [], autoMain }) {
     if (!primary?.app || !primary?.id) throw new Error("primary endpoint unknown (caller identity missing)");
     // the shapes of advisor mode (bridge_link: a mode, no request), refused
     // rather than taken for a review with nothing to send
     if (mode !== undefined && mode !== "review") throw new Error(`there is no "${mode}" link any more (advisor mode was removed): restart this app to load the update`);
     if (typeof request !== "string" || !request.trim()) throw new Error("a review needs its request");
+    if (also.length && (everyTurn || this.everyTurn(primary))) throw new Error(NO_GROUP_EVERY_TURN);
+    const named = [advisor, ...also.map((x) => x.advisor)].filter(Boolean);
+    if (named.some((e) => sameEndpoint(e, primary))) throw new Error("a chat can't review itself");
+    if (named.some((e, i) => named.findIndex((o) => sameEndpoint(o, e)) !== i)) throw new Error("the same chat is named twice as a reviewer");
+    // auto mode's extra reviewers as the review was set up: still its places,
+    // with the same chats, or nothing is sent (they changed meanwhile)
+    const places = also.filter((x) => typeof x.autoExtra === "string");
+    // and its main reviewer, as the review was set up (null: none yet)
+    if (autoMain !== undefined) {
+      const entry = this.s.auto?.[autoKey(primary)];
+      const main = entry?.on ? reviewerOf(entry) : undefined;
+      if (main === undefined || (autoMain ? !sameEndpoint(main, autoMain) : !!main)) return { stale: true };
+    }
+    if (places.length) {
+      const entry = this.s.auto?.[autoKey(primary)];
+      const now = entry?.on ? entry.extra ?? [] : [];
+      const same = places.length === now.length && places.every((x) => {
+        const slot = now.find((e) => e.slot === x.autoExtra);
+        return slot && (x.advisor ? sameEndpoint(slot.endpoint, x.advisor) : !slot.endpoint);
+      });
+      if (!same) return { stale: true };
+    }
     const id = "L" + ++this.s.linkSeq;
     const link = { id, mode: "review", name: name ?? null, active: true, createdAt: Date.now(), primary, advisor: advisor ?? null, advisories: [], round: 1 };
     if (!advisor) link.joinCode = crypto.randomBytes(3).toString("hex");
@@ -1828,11 +1996,122 @@ class BrokerState {
     const entry = this.everyTurn(primary);
     if (everyTurn && entry) Object.assign(link, { everyTurn: true, generation: entry.generation ?? 0 }, !reqPaths?.length && { bind: true });
     this.s.links[id] = link;
+    // more reviewers of the same request: a link each, all in this one's
+    // group, answered together (see settleGroup). One with no chat yet gets a
+    // code; auto mode keeps the chat that joins with it as that extra reviewer.
+    const members = [link];
+    if (also.length) link.group = id;
+    for (const x of also) {
+      const m = { ...link, id: "L" + ++this.s.linkSeq, advisor: x.advisor ?? null, advisories: [], request };
+      delete m.joinCode;
+      delete m.autoReviewer;
+      if (!x.advisor) m.joinCode = crypto.randomBytes(3).toString("hex");
+      if (!x.advisor && typeof x.autoExtra === "string" && link.autoSince != null) m.autoExtra = x.autoExtra;
+      this.s.links[m.id] = m;
+      members.push(m);
+    }
+    // the group's roster is kept on its first link: a member whose record is
+    // gone still counts, as no answer
+    if (also.length) link.members = members.map((m) => m.id);
     // a plan's paths are context: a plan approval approves no content
     if (!plan) this.registerPaths(primary, reqPaths);
-    logEvent({ op: "link_create", id, primary, advisor: advisor ?? null });
-    if (advisor) this.sendReviewRequest(link);
-    return { id, joinCode: link.joinCode ?? null };
+    logEvent({ op: "link_create", id, primary, advisor: advisor ?? null, ...(also.length && { group: link.members }) });
+    for (const m of members) if (m.advisor) this.sendReviewRequest(m);
+    return {
+      id,
+      joinCode: link.joinCode ?? null,
+      ...(also.length && { group: members.map((m) => ({ id: m.id, advisor: m.advisor, joinCode: m.joinCode ?? null })) }),
+    };
+  }
+
+  // the links of a review sent to several reviewers, in order (from the
+  // roster its first link keeps; one no longer kept stands for no answer)
+  groupOf(gid) {
+    const ids = this.s.links[gid]?.members;
+    if (!ids) return Object.values(this.s.links).filter((l) => l.group === gid);
+    return ids.map((id) => this.s.links[id] ?? { id, group: gid, active: false, advisor: null, advisories: [], decision: "failed", failWhy: "the bridge no longer keeps its record" });
+  }
+
+  // Auto mode with extra reviewers: an approval counts (approves its paths,
+  // or lets a plan go on) only if it comes from every one of them, each
+  // place bound to its own chat. A review asked of fewer is still answered,
+  // but approves nothing.
+  rosterShort(link) {
+    const entry = this.s.auto?.[autoKey(link.primary)];
+    if (!entry?.on || link.autoSince !== entry.since || !entry.extra?.length) return false;
+    const advisors = (link.group ? this.groupOf(link.group) : [link]).map((l) => l.advisor);
+    const need = [reviewerOf(entry), ...entry.extra.map((x) => x.endpoint)];
+    // (one chat in two places never counts twice: then nothing counts)
+    const distinct = need.every((r, i) => r && need.findIndex((o) => sameEndpoint(o, r)) === i);
+    return !distinct || !need.every((r) => advisors.some((a) => sameEndpoint(a, r)));
+  }
+
+  // A review sent to several reviewers that is no longer needed (a later one
+  // took its place): every part of it ends, nothing not yet handed over is
+  // sent, and no answer to it is taken
+  closeGroup(gid, why) {
+    if (!gid) return;
+    for (const l of this.groupOf(gid))
+      if (l.active) {
+        Object.assign(l, { active: false, closedAt: Date.now(), decision: "closed" });
+        delete l.request;
+        for (const m of this.s.messages) if (m.linkId === l.id && m.kind === "review-request") this.dropUndelivered(m, why);
+      }
+    this.dropUnheard((w) => w.linkId === gid, why);
+    if (this.s.links[gid]) Object.assign(this.s.links[gid], { groupDone: true, groupDecision: "closed" });
+  }
+
+  // What one reviewer of a group said, for the requester and the others
+  groupAnswer(l) {
+    if (l.decision === "approved" || l.decision === "changes_requested") return l.advisories.at(-1)?.text ?? `[${l.decision.toUpperCase()}]`;
+    if (l.decision === "failed") return `No answer: ${l.failWhy ?? "it couldn't answer"}.`;
+    return l.advisor ? "No answer: it stopped reviewing before it answered." : "No answer: no chat joined with its code.";
+  }
+
+  // Once every reviewer of a group has answered (or couldn't, or stopped):
+  // one result for the requester with all their answers. It is approved,
+  // and its paths with it, only if every one of them approved.
+  settleGroup(gid) {
+    const lead = this.s.links[gid];
+    const members = this.groupOf(gid);
+    if (!lead || lead.groupDone || members.some((l) => l.active)) return;
+    const all = members.map((l) => l.decision);
+    const decision = all.every((d) => d === "approved") ? "approved" : all.includes("changes_requested") ? "changes_requested" : "failed";
+    Object.assign(lead, { groupDone: true, groupDecision: decision });
+    this.dropUnheard((w) => w.linkId === gid, "the review ended");
+    const short = decision === "approved" && this.rosterShort(lead);
+    if (decision === "approved" && !lead.plan && !short) this.approvePaths(lead);
+    const n = members.length;
+    const head =
+      decision === "approved"
+        ? `All ${n} reviewers approved.`
+        : decision === "changes_requested"
+          ? `Not approved: changes were requested (it's approved only once all ${n} reviewers approve).`
+          : `Not approved: not every reviewer answered (it's approved only once all ${n} reviewers approve).`;
+    // in auto mode, paths that changed while the request was put together
+    // (or couldn't be read): what the reviewers saw isn't known to be them
+    const unverified = lead.autoSince != null ? (lead.reqPaths ?? []).filter((p) => !p.fp).map((p) => p.path) : [];
+    // what must survive comes first, in the text itself too (a listener of
+    // an older version renders its own instructions); each answer gets an
+    // equal share of the room left, cut with where to read the rest
+    const top = [
+      head,
+      short && SHORT_NOTE,
+      unverified.length && `Not verified (they changed while the review was being asked, or couldn't be read): ${unverified.join(", ")}.`,
+      decision === "approved" && !lead.plan && GROUP_SCOPE,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    const share = Math.floor((MAX_TEXT - top.length - 400 * n) / n);
+    const answers = members.map((l, i) => {
+      const who = l.advisor ? `the ${chatName(l.advisor)}` : "a chat by code";
+      const a = this.groupAnswer(l);
+      return `Reviewer ${i + 1} of ${n}, ${who} (${l.id}):\n${a.length > share ? `${a.slice(0, share)}\n… (cut to fit: the rest of this answer is in ${who} itself)` : a}`;
+    });
+    const text = [top, ...answers].join("\n\n");
+    const lastRound = decision === "changes_requested" && Math.max(...members.map((l) => l.round ?? 1)) >= MAX_ROUNDS();
+    this.post({ from: "bridge", toEndpoint: lead.primary, kind: "review-result", linkId: gid, text, decision, lastRound, group: true, short });
+    logEvent({ op: "group_settled", id: gid, decision });
   }
 
   op_link_join({ code, endpoint }) {
@@ -1841,13 +2120,14 @@ class BrokerState {
     // any chat but the requester itself, in either app (auto mode's reviewer
     // too: a second Claude Code chat can review a Claude Code chat)
     if (sameEndpoint(link.primary, endpoint)) throw new Error("a chat can't review itself");
+    if (link.group && this.groupOf(link.group).some((l) => sameEndpoint(l.advisor, endpoint))) throw new Error("this chat already reviews this, as another of its reviewers");
     link.advisor = endpoint;
     delete link.joinCode;
     // the requester's auto mode keeps this chat as its reviewer: only for the
     // review auto mode itself sent out for one, in the same auto session, and
     // only while it has none
     const auto = this.s.auto?.[autoKey(link.primary)];
-    const adopted = link.mode === "review" && !!link.autoReviewer && link.autoSince === this.autoSession(link.primary) && !reviewerOf(auto);
+    const adopted = link.mode === "review" && !!link.autoReviewer && link.autoSince === this.autoSession(link.primary) && !reviewerOf(auto) && !reviewersOf(auto).some((r) => sameEndpoint(r, endpoint));
     if (adopted) {
       auto.reviewer = endpoint;
       this.bumpAuto(autoKey(link.primary));
@@ -1855,21 +2135,40 @@ class BrokerState {
       // codes from earlier tries at that first review aren't needed any more
       for (const l of Object.values(this.s.links))
         if (l !== link && l.active && l.autoReviewer && !l.advisor && sameEndpoint(l.primary, link.primary)) {
+          // (one with several reviewers ends as a whole)
+          if (l.group) this.closeGroup(l.group, "a later review took its place");
           Object.assign(l, { active: false, closedAt: Date.now() });
           delete l.request; // never sent
         }
       // turns that waited for a reviewer go now
       setImmediate(() => this.runJobs());
     }
-    logEvent({ op: "link_join", id: link.id, advisor: endpoint, ...(adopted && { autoReviewer: true }) });
+    // the code of one of auto mode's extra reviewers, at the first review:
+    // the chat that joins stays that extra reviewer
+    const extra = link.autoExtra != null && link.autoSince === this.autoSession(link.primary) ? auto?.extra?.find((x) => x.slot === link.autoExtra) : null;
+    const adoptedExtra = !!extra && !extra.endpoint && !reviewersOf(auto).some((r) => sameEndpoint(r, endpoint));
+    if (adoptedExtra) {
+      extra.endpoint = endpoint;
+      this.bumpAuto(autoKey(link.primary));
+      // codes for the same extra reviewer from earlier reviews aren't needed
+      // any more: those reviews end as a whole, untold (later ones went out since)
+      for (const l of Object.values(this.s.links))
+        if (l !== link && l.active && l.autoExtra === link.autoExtra && !l.advisor && sameEndpoint(l.primary, link.primary) && l.group !== link.group) this.closeGroup(l.group, "a later review took its place");
+    }
+    logEvent({ op: "link_join", id: link.id, advisor: endpoint, ...(adopted && { autoReviewer: true }), ...(adoptedExtra && { autoExtra: link.autoExtra }) });
     this.sendReviewRequest(link);
-    return { id: link.id, mode: link.mode, primary: link.primary, ...(link.plan && { plan: true }), ...(adopted && { autoReviewer: true }) };
+    return { id: link.id, mode: link.mode, primary: link.primary, ...(link.plan && { plan: true }), ...((adopted || adoptedExtra) && { autoReviewer: true }), ...(link.group && { group: link.group }) };
   }
 
   // a link's one request, once its reviewer is known
   sendReviewRequest(link) {
     if (!link.request || !link.advisor) return;
-    this.post({ from: link.primary.app, toEndpoint: link.advisor, kind: "review-request", linkId: link.id, text: link.request });
+    const many = link.group ? this.groupOf(link.group).length : 0;
+    const text = many ? `${link.request}\n\nThis review has ${many} reviewers, each asked on its own: the requester goes on only once all of you approve.` : link.request;
+    this.post({ from: link.primary.app, toEndpoint: link.advisor, kind: "review-request", linkId: link.id, text });
+    // to a Claude chat: its delivery has a deadline (watchTick), whatever let
+    // it through (listening, busy, or being opened) and whatever happens next
+    if (link.advisor.app === "claude") this.s.messages.at(-1).unheardAt = Date.now();
     this.consulted(link.primary);
     delete link.request;
   }
@@ -1878,6 +2177,17 @@ class BrokerState {
   roundToContinue(primary, linkId) {
     const prev = this.s.links[linkId];
     if (!prev || prev.mode !== "review" || !sameEndpoint(prev.primary, primary)) throw new Error(`${linkId} is not a review this chat asked for`);
+    // a review sent to several reviewers goes on as a whole, from its first link
+    if (prev.group) {
+      if (prev.group !== prev.id) throw new Error(`${linkId} is one reviewer's part of review ${prev.group}: continue ${prev.group}`);
+      if (!prev.groupDone) throw new Error(`${linkId} is still waiting for its answers`);
+      if (prev.groupDecision === "approved") throw new Error(`${linkId} was approved; there is nothing to re-review`);
+      if (!["changes_requested", "failed"].includes(prev.groupDecision)) throw new Error(`${linkId} was closed, so it can't be continued`);
+      if (prev.continuedBy) throw new Error(`${linkId} was already continued by ${prev.continuedBy}`);
+      const lost = this.groupOf(prev.id).find((l) => !l.advisor);
+      if (lost) throw new Error(`${lost.id} has no reviewer (no chat joined with its code, or the bridge no longer keeps it): ask for a new review instead`);
+      return prev;
+    }
     if (prev.active) throw new Error(`${linkId} is still waiting for its answer`);
     if (prev.decision === "approved") throw new Error(`${linkId} was approved; there is nothing to re-review`);
     // a review that got no answer can be asked again, as a retry of its round
@@ -1909,15 +2219,27 @@ class BrokerState {
   // What the requester needs to build the next round's request
   op_round_info({ primary, roundOf }) {
     const prev = this.roundToContinue(primary, roundOf);
+    if (prev.group) {
+      const members = this.groupOf(prev.id);
+      // each reviewer gets its own last answer, and what the others said
+      const group = members.map((l) => ({
+        roundOf: l.id,
+        advisor: l.advisor,
+        ...this.nextRound(l),
+        previous: { ...this.lastAnswer(l), others: members.filter((o) => o !== l).map((o) => ({ who: `the ${chatName(o.advisor)}`, text: this.groupAnswer(o) })) },
+      }));
+      return { plan: !!prev.plan, retry: group.every((g) => g.retry), round: Math.max(...group.map((g) => g.round)), advisor: prev.advisor, previous: group[0].previous, group };
+    }
     return { plan: !!prev.plan, ...this.nextRound(prev), advisor: prev.advisor, previous: this.lastAnswer(prev) };
   }
 
   // The next round of a review: same reviewer, same kind, round + 1 (a retry
   // keeps the round). One continuation per round (checked and set in this one
   // op), and none past the emergency cap.
-  op_link_continue({ primary, roundOf, request, plan, threadId, reqPaths }) {
+  op_link_continue({ primary, roundOf, request, plan, threadId, reqPaths, requests }) {
     const prev = this.roundToContinue(primary, roundOf);
     if (plan !== undefined && !!plan !== !!prev.plan) throw new Error(`${roundOf} was a ${prev.plan ? "plan" : "code"} review; continue it as one`);
+    if (prev.group) return this.continueGroup(prev, { primary, requests, threadId, reqPaths });
     if (threadId && !(prev.advisor.app === "openai" && prev.advisor.id === threadId)) throw new Error(`${roundOf} was reviewed in another chat; continue it there`);
     const { retry, round } = this.nextRound(prev);
     if (round > MAX_ROUNDS()) throw new Error(`${round - 1} rounds without approval: stop and ask the user how to proceed`);
@@ -1940,6 +2262,42 @@ class BrokerState {
     return { id, round, advisor: prev.advisor, plan: !!prev.plan, ...(retry && { retry: true }) };
   }
 
+  // The next round of a review sent to several reviewers: every one of them
+  // again (the work changed since, or one didn't answer), each with its own
+  // request (its own last answer and the others' in it), as a new group
+  continueGroup(prev, { primary, requests = {}, threadId, reqPaths }) {
+    const members = this.groupOf(prev.id);
+    if (threadId) throw new Error(`${prev.id} has several reviewers; continue it without thread_id`);
+    if (this.everyTurn(primary)) throw new Error(`${NO_GROUP_EVERY_TURN}: to continue ${prev.id}, switch auto mode back to key moments first`);
+    if (members.some((l) => typeof requests[l.id] !== "string" || !requests[l.id].trim())) throw new Error(`each reviewer of ${prev.id} needs its request`);
+    const next = members.map((l) => ({ l, ...this.nextRound(l) }));
+    const round = Math.max(...next.map((x) => x.round));
+    if (round > MAX_ROUNDS()) throw new Error(`${round - 1} rounds without approval: stop and ask the user how to proceed`);
+    const n = members.length;
+    const links = next.map(({ l, retry, round }) => {
+      const id = "L" + ++this.s.linkSeq;
+      l.continuedBy = id;
+      const heading = retry
+        ? `Retry of round ${round} of review ${this.firstRound(l).id}: your previous attempt (${l.id}) got no answer.`
+        : `Round ${round} of review ${l.id} (it has ${n} reviewers, and is approved only once all approve; the requester changed the work since the last round). Answer each point the requester disagrees with: accept it or hold, and say why.`;
+      const link = { id, mode: "review", name: l.name ?? null, active: true, createdAt: Date.now(), primary, advisor: l.advisor, advisories: [], round, roundOf: l.id };
+      if (prev.plan) link.plan = true;
+      if (prev.noGate) link.noGate = true;
+      if (retry) link.retry = true;
+      if (reqPaths?.length) link.reqPaths = reqPaths;
+      link.autoSince = this.autoSession(primary);
+      link.request = `${heading}\n\n${requests[l.id]}`;
+      return link;
+    });
+    const gid = links[0].id;
+    for (const link of links) this.s.links[link.id] = Object.assign(link, { group: gid });
+    links[0].members = links.map((l) => l.id);
+    if (!prev.plan) this.registerPaths(primary, reqPaths);
+    logEvent({ op: "link_continue", id: gid, roundOf: prev.id, round, group: links.map((l) => l.id) });
+    for (const link of links) this.sendReviewRequest(link);
+    return { id: gid, round, advisor: links[0].advisor, plan: !!prev.plan, group: links.map((l) => ({ id: l.id, advisor: l.advisor, round: l.round, ...(l.retry && { retry: true }) })) };
+  }
+
   // the first link of a chain of rounds (as far as it is still kept)
   firstRound(link) {
     let l = link;
@@ -1950,14 +2308,26 @@ class BrokerState {
   op_link_close({ endpoint, linkId }) {
     const closed = [];
     const requeued = [];
+    // reviews sent to several reviewers: one a reviewer left is told with the
+    // others' answers; one the requester itself stopped isn't told at all
+    const groups = new Set();
+    const stopped = new Set();
     for (const l of Object.values(this.s.links)) {
       if (!l.active) continue;
       if (linkId ? l.id === linkId : sameEndpoint(l.primary, endpoint) || sameEndpoint(l.advisor, endpoint)) {
         Object.assign(l, { active: false, closedAt: Date.now() });
         closed.push(l.id);
+        if (l.group) {
+          l.decision ??= "closed";
+          (!linkId && sameEndpoint(l.primary, endpoint) ? stopped : groups).add(l.group);
+        }
         // what it closed is taken back: a request not handed to the reviewer
         // yet is never sent (one that was can't be; its answer is refused)
-        for (const m of this.s.messages) if (m.linkId === l.id && m.kind === "review-request") this.dropUndelivered(m, "the review was closed");
+        for (const m of this.s.messages)
+          if (m.linkId === l.id && m.kind === "review-request") {
+            this.dropUndelivered(m, "the review was closed");
+            this.dropUnheard((w) => w.about === m.id, "the review was closed");
+          }
         // the reviewer left a turn's review: that turn goes back in line, as
         // it was (no try used up), for the reviewer auto mode gets next. The
         // working chat stopping its own review cancels it.
@@ -1985,7 +2355,16 @@ class BrokerState {
           this.unpark(e); // set-aside turns wait for the next reviewer
           released.push(key);
         }
+        // one of its extra reviewers: the next review gets a new one in its place
+        for (const x of (e?.on && e.extra) || [])
+          if (sameEndpoint(x.endpoint, endpoint)) {
+            x.endpoint = null;
+            this.bumpAuto(key);
+            if (!released.includes(key)) released.push(key);
+          }
       }
+    for (const g of stopped) if (this.s.links[g]) Object.assign(this.s.links[g], { groupDone: true, groupDecision: "closed" });
+    for (const g of groups) if (!stopped.has(g)) this.settleGroup(g);
     // the chats left without a reviewer are told how to get one at once
     if (requeued.length) setImmediate(() => this.runJobs());
     logEvent({ op: "link_close", closed, ...(released.length && { released }), ...(requeued.length && { requeued }) });
@@ -2068,10 +2447,17 @@ class BrokerState {
       renderAnswer({ decision, note: withoutCitations(note), blocking, nits });
     link.advisories.push({ at: Date.now(), decision, text });
     if (link.everyTurn) return this.everyTurnAnswer(link, endpoint, { decision, text, nits });
+    if (link.group) {
+      Object.assign(link, { active: false, closedAt: Date.now(), decision });
+      this.settleGroup(link.group);
+      return { delivered: "group", text };
+    }
     const lastRound = decision === "changes_requested" && (link.round ?? 1) >= MAX_ROUNDS();
     Object.assign(link, { active: false, closedAt: Date.now(), decision });
-    if (decision === "approved" && !link.plan) this.approvePaths(link);
-    const r = this.post({ from: endpoint.app, toEndpoint: link.primary, kind: "review-result", linkId: link.id, text, decision, lastRound });
+    const short = decision === "approved" && this.rosterShort(link);
+    if (decision === "approved" && !link.plan && !short) this.approvePaths(link);
+    const shown = short ? `${SHORT_NOTE}\n\n${text}` : text;
+    const r = this.post({ from: endpoint.app, toEndpoint: link.primary, kind: "review-result", linkId: link.id, text: shown, decision, lastRound, short });
     return { delivered: "now", text, ...r };
   }
 
@@ -2109,6 +2495,7 @@ class BrokerState {
       if (ids?.includes(m.id)) {
         m.wakes = (m.wakes ?? 0) + 1;
         m.readAt ??= when;
+        this.dropUnheard((w) => w.about === m.id, "picked up");
         m.wokenAt = Math.max(m.wokenAt ?? 0, when);
         // the end of the turn it woke was taken in first: settled now
         const ended = this.s.endpoints?.[autoKey(m.toEndpoint)]?.lastOkAt;
@@ -2196,6 +2583,7 @@ class BrokerState {
   // delivered yet, would only contradict it
   answered(id) {
     for (const w of this.s.messages) if (w.kind === "waiting" && w.about === id && !w.readAt) w.readAt = Date.now();
+    this.dropUnheard((w) => w.about === id, "answered");
     this.dropWaitingNote(id); // the note form, for a plain message (keyed by its id)
   }
 
@@ -2220,13 +2608,13 @@ class BrokerState {
     logEvent({ op: "waiting", id: m.id, maybe: true });
   }
 
-  post({ from, toEndpoint, kind, linkId, text, decision, lastRound, about, retry, auto, retried, maybe, everyTurn }) {
+  post({ from, toEndpoint, kind, linkId, text, decision, lastRound, about, retry, auto, retried, maybe, everyTurn, group, short }) {
     const msg = { id: "m" + ++this.s.seq, from, to: toEndpoint.app, toEndpoint, kind, linkId, text: text.slice(0, MAX_TEXT), ts: Date.now(), readAt: null };
     // a review's request and result say whether it is a plan, and whether
     // its plan waits for the user, as its link decided (each message is
     // rendered on its own later, by the hooks too)
     const link = ["review-request", "review-result"].includes(kind) ? this.s.links[linkId] : null;
-    Object.assign(msg, link?.plan && { plan: true }, link?.plan && link.noGate && { noGate: true }, decision && { decision }, lastRound && { lastRound: true }, about && { about }, retry && { retry }, auto && { auto: true }, retried && { retried: true }, maybe && { maybe: true }, everyTurn && { everyTurn: true });
+    Object.assign(msg, link?.plan && { plan: true }, link?.plan && link.noGate && !short && { noGate: true }, decision && { decision }, lastRound && { lastRound: true }, about && { about }, retry && { retry }, auto && { auto: true }, retried && { retried: true }, maybe && { maybe: true }, everyTurn && { everyTurn: true }, group && { group: true }, short && { short: true });
     this.s.messages.push(msg);
     logEvent({ op: "send", id: msg.id, from, to: toEndpoint, kind, linkId, len: msg.text.length });
     return { id: msg.id };
@@ -2241,7 +2629,7 @@ class BrokerState {
   // The chats whose auto mode, on, keeps this chat as its reviewer
   reviewedBy(endpoint) {
     return Object.entries(this.s.auto ?? {})
-      .filter(([, e]) => e?.on && sameEndpoint(reviewerOf(e), endpoint))
+      .filter(([, e]) => e?.on && reviewersOf(e).some((r) => sameEndpoint(r, endpoint)))
       .map(([key]) => ({ app: key.slice(0, key.indexOf(":")), id: key.slice(key.indexOf(":") + 1) }));
   }
 
@@ -2323,9 +2711,21 @@ class BrokerState {
   }
 
   // Can a Claude endpoint be reached now (its listener is up), and can it be
-  // opened (its host id is known)?
+  // opened (its host id is known)? Without a listener it may be busy rather
+  // than closed: still in a turn the bridge handed a message to (see
+  // BUSY_MS). Its Stop arms the listener, so what's sent meanwhile reaches it
+  // when that turn ends.
   op_reach({ endpoint }) {
-    return { listening: !!listenerAlive(endpoint), hostId: this.s.hosts?.[endpoint?.id] ?? null };
+    const listening = !!listenerAlive(endpoint);
+    return { listening, busy: !listening && this.busy(endpoint), hostId: this.s.hosts?.[endpoint?.id] ?? null };
+  }
+
+  // Still in a turn the bridge handed a message to (see BUSY_MS)
+  busy(endpoint) {
+    const ep = this.s.endpoints?.[autoKey(endpoint)];
+    const ended = Math.max(ep?.lastOkAt ?? 0, ep?.lastFailure?.at ?? 0);
+    const now = Date.now();
+    return this.s.messages.some((m) => sameEndpoint(m.toEndpoint, endpoint) && m.wokenAt > ended && now - Math.max(m.wokenAt, m.answeredAt ?? 0) < BUSY_MS);
   }
 
   // Free-form message (bridge_send) to the chat on the other end of this
@@ -2361,13 +2761,14 @@ class BrokerState {
     if (id && !out.length) throw new Error(`no message ${id} for this chat`);
     for (const m of out) {
       m.readAt ??= now;
+      this.dropUnheard((w) => w.about === m.id, "picked up");
       // handed to a Claude turn by this call: settled or failed with that turn
       if (side === "claude") m.wokenAt = Math.max(m.wokenAt ?? 0, now);
     }
     logEvent({ op: "receive", side, endpoint, ids: out.map((m) => m.id) });
     // everything nextStep reads goes along, so the instruction is the same as in a wake
     return {
-      messages: out.map(({ id, from, kind, linkId, text, ts, plan, noGate, decision, lastRound, about, retry, auto, retried, maybe, everyTurn }) => ({
+      messages: out.map(({ id, from, kind, linkId, text, ts, plan, noGate, decision, lastRound, about, retry, auto, retried, maybe, everyTurn, group, short }) => ({
         id,
         from,
         kind,
@@ -2384,6 +2785,8 @@ class BrokerState {
         retried,
         maybe,
         everyTurn,
+        group,
+        short,
       })),
     };
   }

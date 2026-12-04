@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { shellArg } from "../src/git.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-install-"));
 const claudeDir = path.join(root, "claude");
@@ -96,8 +97,9 @@ if (process.platform === "win32") {
   // being passed to powershell.exe on its command line
   const probe = path.join(root, "probe.json");
   fs.writeFileSync(probe, '{"session_id":"fallback-probe"}');
+  const readProbe = `Get-Content -Raw -LiteralPath ${shellArg(probe, "powershell")}`;
   const runProbe = () =>
-    execFileSync("powershell.exe", ["-NoProfile", "-Command", `Get-Content -Raw -LiteralPath '${probe}' | ${w}; exit $LASTEXITCODE`], {
+    execFileSync("powershell.exe", ["-NoProfile", "-Command", `${readProbe} | ${w}; exit $LASTEXITCODE`], {
       env: { ...env, AGENT_REVIEW_BRIDGE_DIR: dataDir },
     });
   runProbe();
@@ -108,7 +110,7 @@ if (process.platform === "win32") {
     // what a node started the same way reads on its stdin, to say why
     const echo = path.join(root, "echo.mjs");
     fs.writeFileSync(echo, 'let d = ""; for await (const c of process.stdin) d += c; console.log(JSON.stringify({ text: d, codes: [...d.slice(0, 4)].map((ch) => ch.charCodeAt(0)) }));');
-    const seen = execFileSync("powershell.exe", ["-NoProfile", "-Command", `Get-Content -Raw -LiteralPath '${probe}' | & "${node}" "${echo}"; exit $LASTEXITCODE`], { encoding: "utf8" });
+    const seen = execFileSync("powershell.exe", ["-NoProfile", "-Command", `${readProbe} | & ${shellArg(node, "powershell")} ${shellArg(echo, "powershell")}; exit $LASTEXITCODE`], { encoding: "utf8" });
     assert.fail(`fallback command must reach the hook. Hook log: ${log.trim()}. A node started the same way read: ${seen.trim()}`);
   }
   install("--uninstall");
