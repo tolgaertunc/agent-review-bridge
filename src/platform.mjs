@@ -80,6 +80,13 @@ export function findClaudeCli() {
   return onPath("claude") ?? (bundled && newestIn(bundled, 2, file)) ?? process.env.CLAUDE_CODE_EXECPATH ?? null;
 }
 
+// Google's Antigravity CLI, for Gemini reviewers (see headless.mjs). An app
+// started from the desktop may not have its folder on PATH.
+export function findAgyCli() {
+  if (process.env.AGENT_REVIEW_BRIDGE_AGY_BIN) return firstExisting([process.env.AGENT_REVIEW_BRIDGE_AGY_BIN]);
+  return onPath("agy") ?? firstExisting([path.join(home, ".local", "bin", exe("agy")), IS_WIN && path.join(winLocalAppData(), "agy", "bin", "agy.exe")]);
+}
+
 // Codex CLI bundled with ChatGPT Desktop (the app server API we drive), and
 // where it came from: "override" (AGENT_REVIEW_BRIDGE_CODEX_BIN), "app", or "path". A
 // codex on PATH is a separate install whose version can differ from the app's.

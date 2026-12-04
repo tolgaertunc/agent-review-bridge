@@ -15,11 +15,13 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import fs from "node:fs";
 import path from "node:path";
+import crypto from "node:crypto";
 import { call, keepOwner, SIDES, HOST_ID, nextStep, chatName, NO_GROUP_EVERY_TURN } from "./broker.mjs";
 import { reviewRequest } from "./request.mjs";
 import { identify, endpointOf } from "./caller.mjs";
 import { pathInfo, fingerprint } from "./git.mjs";
 import { AUTO_RULES, AUTO_RULES_EVERY, reviewerOf } from "./auto.mjs";
+import { HEADLESS, pickModel } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { readConfig, writeConfig } from "./config.mjs";
 import { chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, dataDir } from "./platform.mjs";
@@ -74,6 +76,8 @@ async function self(extra) {
 async function reach(target, { open, remember }) {
   if (open && remember) writeConfig({ openClosedApps: "always" });
   if (!target) return null;
+  // one the bridge runs itself has no app to open, only its command
+  if (HEADLESS[target.app]) return HEADLESS[target.app].find() ? null : text(`Nothing was sent: ${HEADLESS[target.app].missing}`);
   const isOpen = target.app === "openai" ? chatgptRunning() === true : await call("reach", { endpoint: target }).then((r) => r.listening || (r.busy && (!open || !r.hostId)));
   if (isOpen) return null;
   const what = target.app === "openai" ? "ChatGPT Desktop" : `the Claude Code session ${target.id}`;
@@ -174,6 +178,27 @@ async function newThread({ model, effort, name, seed }) {
     if (e instanceof ModelChoiceError) return { refused: e.message };
     throw e;
   }
+}
+
+// A new reviewer the bridge runs itself: nothing is started or kept until its
+// first review. { endpoint } or { refused }, with the model checked.
+async function headlessReviewer(app, { model, effort }) {
+  const h = HEADLESS[app];
+  const bin = h.find();
+  if (!bin) return { refused: h.missing };
+  let slug = null;
+  if (model || effort) {
+    let list;
+    try {
+      list = await h.models(bin);
+    } catch (e) {
+      return { refused: `${h.name}'s models couldn't be listed (${String(e.stderr || e.message || e).trim().slice(0, 300)}).` };
+    }
+    const picked = pickModel(list, model, effort);
+    if (picked.refused) return { refused: `${h.name}: ${picked.refused}` };
+    slug = picked.slug;
+  }
+  return { endpoint: { app, id: crypto.randomUUID(), model: slug } };
 }
 
 const server = new McpServer({ name: "agent-review-bridge", version: "0.1.0" });
@@ -278,21 +303,42 @@ async function autoOf(endpoint) {
 
 const WAIT = "Wait for the answer, and don't change the files under the review's paths until it arrives.";
 
+// Where a reviewer can run (openai and join: a chat; the others: run by the bridge)
+const REVIEWERS = ["openai", "join", ...Object.keys(HEADLESS)];
+const GEMINI =
+  "reviewer='gemini' has Gemini review it: the bridge runs Google's Antigravity CLI for it, read-only, with no chat in an app, and the answer comes back the same way " +
+  "(model such as 'gemini-4-neon' with effort 'high'; one it doesn't offer is refused with the list). Gemini only answers reviews: it can't be messaged with bridge_send. ";
+
 // An extra reviewer, besides the main one (bridge_review also, bridge_auto also)
 const EXTRA = z.object({
-  reviewer: z.enum(["openai", "join"]).optional().describe("'openai' a ChatGPT chat the bridge makes; 'join' the chat that joins with a code, in either app"),
-  model: z.string().optional().describe("Model for a ChatGPT chat the bridge makes"),
-  effort: z.string().optional().describe("Reasoning effort for a ChatGPT chat the bridge makes"),
+  reviewer: z.enum(REVIEWERS).optional().describe("'openai' a ChatGPT chat the bridge makes; 'gemini' Gemini, run by the bridge; 'join' the chat that joins with a code, in either app"),
+  model: z.string().optional().describe("Model for a ChatGPT chat or Gemini reviewer the bridge makes"),
+  effort: z.string().optional().describe("Reasoning effort for it"),
   thread_id: z.string().optional().describe("An existing ChatGPT chat (not this chat itself)"),
 });
 // as auto mode keeps it: its chat once known, else how to get one (by
 // default as the main reviewer: from Claude a ChatGPT chat, from ChatGPT a code)
 const extraOf = (x) => ({
-  endpoint: x.thread_id ? { app: "openai", id: x.thread_id } : null,
+  endpoint: x.made ?? (x.thread_id ? { app: "openai", id: x.thread_id } : null),
   joinReviewer: x.thread_id ? false : x.reviewer ? x.reviewer === "join" : JOIN_DEFAULT,
   model: x.model ?? null,
   effort: x.effort ?? null,
 });
+
+// The reviewers the bridge runs itself among those a call names (the main one
+// first), with every model checked before anything is made or changed: each
+// gets `made`, or the call is refused
+const THREAD_AND_RUN = "thread_id names a ChatGPT chat; leave it out for a reviewer the bridge runs itself";
+async function makeHeadless(named) {
+  for (const x of named) {
+    if (!HEADLESS[x.reviewer]) continue;
+    if (x.thread_id) return { refused: `${THREAD_AND_RUN}.` };
+    const r = await headlessReviewer(x.reviewer, x);
+    if (r.refused) return r;
+    x.made = r.endpoint;
+  }
+  return {};
+}
 
 const STALE_REVIEWERS = "Nothing was sent: auto mode's reviewers changed while this review was being set up. Ask for the review again.";
 
@@ -343,14 +389,16 @@ server.registerTool(
         : "In auto mode a review without round_of goes to auto mode's reviewer, by default a Claude Code chat; before there is one, the review gives a join code, and the chat that joins stays the reviewer " +
           "(reviewer='join' while there is one asks a reviewer of its own). If auto mode was turned on with a ChatGPT reviewer (reviewer='openai' or thread_id), reviews go to that chat, as from Claude. ") +
       "reviewer='join' returns a code for an existing chat, which then calls bridge_link_join. The answer arrives as a new turn. " +
+      GEMINI +
+      "In auto mode it is a reviewer of its own for this review only; to keep Gemini as one of auto mode's reviewers, name it in bridge_auto. " +
       "To have it reviewed by more than one chat (the user wants two approvals, say), name the others in `also`: it is approved only once all approve, and all their answers arrive together; " +
       "the next round (round_of) goes to all of them, each told what the others said. In auto mode, a review going to auto mode's reviewer goes to auto mode's extra reviewers too, unless `also` is given.",
     inputSchema: {
       request: z.string().describe("What to review and what you want to know"),
-      reviewer: z.enum(["openai", "join"]).optional().describe("Where the reviewer runs (not needed with round_of, or in auto mode)"),
+      reviewer: z.enum(REVIEWERS).optional().describe("Where the reviewer runs (not needed with round_of, or in auto mode)"),
       round_of: z.string().optional().describe("Link id of the previous round (e.g. L7) to ask the same reviewer for the next round, or again after it got no answer"),
-      model: z.string().optional().describe("Model for a new ChatGPT reviewer thread, as ChatGPT lists it (id or name)"),
-      effort: z.string().optional().describe("Reasoning effort for a new ChatGPT reviewer thread, e.g. low, medium, high"),
+      model: z.string().optional().describe("Model for a new ChatGPT reviewer thread, as ChatGPT lists it (id or name), or for a Gemini reviewer"),
+      effort: z.string().optional().describe("Reasoning effort for it, e.g. low, medium, high"),
       kind: z.enum(["code", "plan"]).optional().describe("What is reviewed: code (default) or a plan before implementing it"),
       paths: z.array(z.string()).optional().describe("Folders or files the work changed (default: this chat's folder; none for a plan)"),
       include_diff: z.boolean().optional().describe("Also paste the changes as text; only when the reviewer said it can't read the paths"),
@@ -387,12 +435,19 @@ server.registerTool(
     const keptThread = kept?.app === "openai" ? kept.id : null;
     let standing = null; // this review goes to auto mode's reviewer
     let autoJoin = false; // the chat that joins becomes auto mode's reviewer
+    // a reviewer the bridge runs itself is always one of its own here: auto
+    // mode's reviewers stay as they are
+    const main = { reviewer, model, effort, thread_id };
+    if (!round_of) {
+      const r = await makeHeadless([main, ...(also ?? [])]);
+      if (r.refused) return text(`Nothing was sent: ${r.refused}`);
+    }
     if (round_of) {
       round = await call("round_info", { primary, roundOf: round_of });
       // refused before anything is opened (the broker refuses it too)
       if (round.group && thread_id) return text(`Nothing was sent: ${round_of} has several reviewers, and its next round goes to all of them. Continue it without thread_id.`);
       if (round.group && auto?.everyTurn) return text(`Nothing was sent: ${NO_GROUP_EVERY_TURN}: to continue ${round_of}, switch auto mode back to key moments first.`);
-    } else {
+    } else if (!main.made) {
       // auto mode's reviewer isn't a ChatGPT thread (a chat that joined with a
       // code, in either app): a review goes to it unless another reviewer is
       // asked for; while there is none and auto mode takes one by code (from
@@ -432,7 +487,7 @@ server.registerTool(
       if (!reviewer && !standing) return text("Say where the reviewer runs (reviewer), or continue an earlier review with round_of.");
     }
     if (round) target = round.advisor;
-    else if (standing) target = standing;
+    else if (standing || main.made) target = standing ?? main.made;
     else if (reviewer === "openai") target = { app: "openai", id: thread_id ?? null };
     // the extra reviewers: those named for this review, else, for one that
     // goes to auto mode's reviewer, auto mode's own (by their place in its list)
@@ -485,7 +540,7 @@ server.registerTool(
     if (round) {
       const r = await call("link_continue", { primary, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths });
       return withRules(
-        `${r.retry ? `Retry of round ${r.round}` : `Round ${r.round}`} (${r.id}) sent to the reviewer of ${round_of} (${r.advisor.app} chat ${r.advisor.id}).${busy} The answer arrives as a new turn when it's ready. ${WAIT}`,
+        `${r.retry ? `Retry of round ${r.round}` : `Round ${r.round}`} (${r.id}) sent to the reviewer of ${round_of} (${HEADLESS[r.advisor.app] ? `the ${chatName(r.advisor)}` : `${r.advisor.app} chat ${r.advisor.id}`}).${busy} The answer arrives as a new turn when it's ready. ${WAIT}`,
         r,
       );
     }
@@ -507,6 +562,10 @@ server.registerTool(
       const r = await call("link_create", { primary, advisor: standing, request: req.text, plan, noGate, reqPaths: req.reqPaths, also: alsoArg, ...(guard && { autoMain: standing }) });
       if (r.stale) return text(STALE_REVIEWERS);
       return withRules(`${what} ${r.id} sent to auto mode's reviewer, the ${chatName(standing)}.${busy}${groupNote(r.group)} The answer arrives as a new turn when it's ready. ${WAIT}`, { ...r, reviewer: standing });
+    }
+    if (main.made) {
+      const r = await call("link_create", { primary, advisor: main.made, request: req.text, plan, noGate, reqPaths: req.reqPaths, also: alsoArg });
+      return withRules(`${what} ${r.id} sent to the ${chatName(main.made)}, which the bridge runs.${groupNote(r.group)} The answer arrives as a new turn when it's ready. ${WAIT}`, { ...r, reviewer: main.made });
     }
     let threadId = thread_id;
     if (!threadId) {
@@ -571,19 +630,20 @@ server.registerTool(
       `Auto mode: work with a ${PEER_APP} chat as your reviewer throughout. You ask for reviews yourself (bridge_review) at the moments that matter, and the bridge reminds you which; ` +
       "they all go to the same reviewer chat, and a check at the end of each turn catches changes the reviewer hasn't approved. " +
       `Turn it on when the user asks to work with or through ${PEER_APP} throughout (for example '${SIDE === "claude" ? "work with GPT" : "work with Claude"}', 'auto mode'); off when they say so. ` +
-      AUTO_REVIEWER_CHAT,
+      `${AUTO_REVIEWER_CHAT} Or, with reviewer='gemini' (or in \`also\`, as one of several), Gemini: ` +
+      GEMINI,
     inputSchema: {
       on: z.boolean().describe("true to turn auto mode on, false to turn it off"),
-      model: z.string().optional().describe("Model for a ChatGPT reviewer chat the bridge makes, as ChatGPT lists it (id or name)"),
-      effort: z.string().optional().describe("Reasoning effort for a ChatGPT reviewer chat the bridge makes, e.g. low, medium, high"),
+      model: z.string().optional().describe("Model for a ChatGPT reviewer chat the bridge makes, as ChatGPT lists it (id or name), or for a Gemini reviewer"),
+      effort: z.string().optional().describe("Reasoning effort for it, e.g. low, medium, high"),
       thread_id: z.string().optional().describe("An existing ChatGPT chat to use as the reviewer (not this chat itself)"),
       reviewer: z
-        .enum(["openai", "join"])
+        .enum(REVIEWERS)
         .optional()
         .describe(
           SIDE === "claude"
-            ? "Who the reviewer is: 'openai' (default) a ChatGPT chat the bridge makes; 'join' the chat that joins with a code, in either app (for example another Claude Code chat). With new_reviewer it replaces the current one"
-            : "Who the reviewer is: 'join' (default) the chat that joins with a code (a Claude Code chat, or another ChatGPT chat); 'openai' a ChatGPT chat the bridge makes. With new_reviewer it replaces the current one",
+            ? "Who the reviewer is: 'openai' (default) a ChatGPT chat the bridge makes; 'join' the chat that joins with a code, in either app (for example another Claude Code chat); 'gemini' Gemini, run by the bridge. With new_reviewer it replaces the current one"
+            : "Who the reviewer is: 'join' (default) the chat that joins with a code (a Claude Code chat, or another ChatGPT chat); 'openai' a ChatGPT chat the bridge makes; 'gemini' Gemini, run by the bridge. With new_reviewer it replaces the current one",
         ),
       new_reviewer: z
         .boolean()
@@ -631,9 +691,17 @@ server.registerTool(
     if (everyTurn && (also ?? before?.extra ?? []).length)
       return text("Nothing changed: extra reviewers work with the reviews you ask for at the moments that matter, not with every turn reviewed on its own. Turn every_turn off, or leave the extra reviewers out (also: []).");
     if (also?.some((x) => x.thread_id && endpoint.app === "openai" && x.thread_id === endpoint.id)) return text("Nothing changed: `also` names this chat itself, and a chat can't review its own work.");
-    const pick = thread_id ? { app: "openai", id: thread_id } : new_reviewer ? null : undefined;
+    // a reviewer the bridge runs itself is set at once (it costs nothing until
+    // its first review); asked for again as it is, it stays, with its context
+    const main = { reviewer, model, effort, thread_id };
+    const refused = (await makeHeadless([main, ...(also ?? [])])).refused;
+    if (refused) return text(`Nothing changed: ${refused}`);
+    const now = before && reviewerOf(before);
+    if (main.made && now?.app === main.made.app && !new_reviewer && (!main.made.model || main.made.model === now.model)) main.made = now;
+    if (HEADLESS[reviewer]) model = effort = undefined; // its own, not those of a ChatGPT chat made later
+    const pick = main.made ?? (thread_id ? { app: "openai", id: thread_id } : new_reviewer ? null : undefined);
     if (pick && pick.app === endpoint.app && pick.id === endpoint.id) return text("Nothing changed: thread_id names this chat itself, and a chat can't review its own work.");
-    const joinReviewer = reviewer === "join" ? true : reviewer === "openai" || thread_id ? false : undefined;
+    const joinReviewer = reviewer === "join" ? true : reviewer === "openai" || main.made || thread_id ? false : undefined;
     // reviewing every turn needs its reviewer from the start. A ChatGPT chat
     // the bridge makes is made first, from the setting as it is now, and
     // nothing is saved if that fails; the setting is then saved only if it

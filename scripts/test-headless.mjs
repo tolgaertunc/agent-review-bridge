@@ -1,0 +1,363 @@
+// Reviewers the bridge runs itself (src/headless.mjs), with a stand-in for
+// Antigravity's CLI (fake-agy.mjs): the broker in this process, real runs of
+// src/headlessrun.mjs, other owners as their own processes, then the MCP
+// tools of both sides.
+
+import os from "node:os";
+import fs from "node:fs";
+import path from "node:path";
+import assert from "node:assert/strict";
+import { spawnSync, execFileSync } from "node:child_process";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-headless-"));
+Object.assign(process.env, {
+  AGENT_REVIEW_BRIDGE_DIR: dir,
+  AGENT_REVIEW_BRIDGE_PORT: "7483",
+  AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"),
+  AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1",
+  AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1",
+  AGENT_REVIEW_BRIDGE_FAKE_OPEN: "1",
+  AGENT_REVIEW_BRIDGE_AGY_BIN: path.resolve(import.meta.dirname, "fake-agy.mjs"),
+});
+fs.mkdirSync(path.join(dir, "config"));
+fs.writeFileSync(path.join(dir, "config", "rules.md"), "RULE-FROM-THE-USER\n");
+const { call, nextStep } = await import("../src/broker.mjs");
+const { HEADLESS, pickModel } = await import("../src/headless.mjs");
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const state = () => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+const runs = () => (fs.existsSync(path.join(dir, "fake-agy.log")) ? fs.readFileSync(path.join(dir, "fake-agy.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+const will = (mode, more = {}) => fs.writeFileSync(path.join(dir, "fake-agy.json"), JSON.stringify(typeof mode === "string" ? { mode, ...more } : mode));
+const runDirs = () => fs.readdirSync(path.join(dir, "runs")).filter((n) => n !== "work");
+async function until(fn, ms = 15_000, what = "") {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = fn();
+    if (v) return v;
+    if (Date.now() > end) throw new Error(`timed out waiting ${what}`);
+    await sleep(50);
+  }
+}
+const about = (linkId, kinds = ["review-result", "failed"]) => state().messages.find((m) => m.linkId === linkId && kinds.includes(m.kind));
+const answerTo = (linkId) => until(() => about(linkId), 15_000, `for the answer to ${linkId}`);
+let n = 0;
+const gemini = (model = "gemini-4-hydrogen-medium") => ({ app: "gemini", id: `gemini-${++n}`, model });
+const C = { app: "claude", id: "claude-works" };
+const G = { app: "openai", id: "gpt-works" };
+
+// 1. one review and its next round, for either side: read-only settings, the
+// user's rules and the bridge's own words in the prompt, the same conversation
+// resumed, nothing left behind
+for (const P of [C, G]) {
+  const R = gemini();
+  will("changes");
+  const a = await call("link_create", { primary: P, advisor: R, request: "Review A." });
+  const res = await answerTo(a.id);
+  assert.equal(res.decision, "changes_requested");
+  assert.equal(res.from, "gemini");
+  assert.match(res.text, /GEMINI-BLOCKER \(a\.js:3\): Fix it\./);
+  assert.match(nextStep(res), new RegExp(`round_of="${a.id}"`));
+  const first = runs().at(-1);
+  assert.match(res.text, new RegExp(`Gemini reviewer \\(gemini-4-hydrogen-medium; open it in a terminal: agy --conversation ${first.conversation}\\)`), "says how to see it");
+  assert.match(first.prompt, /^\[AGENT-REVIEW-BRIDGE\][\s\S]*RULE-FROM-THE-USER[\s\S]*Review A\.[\s\S]*You have no bridge_advise tool here/);
+  assert.ok(first.args.includes("--sandbox") && !first.args.includes("--dangerously-skip-permissions"));
+  assert.equal(first.settings.toolPermission, "proceed-in-sandbox");
+  assert.ok(first.settings.permissions.deny.includes("write_file(*)") && !first.settings.permissions.allow.some((r) => r.startsWith("command")), "no allowed command: it could bypass the sandbox");
+  for (const t of [os.tmpdir(), fs.realpathSync.native(os.tmpdir())]) assert.ok(first.settings.permissions.deny.includes(`write_file(${t})`), "a project in a temp folder can't be written to either");
+  assert.ok(!first.args.includes("--add-dir"), "the project's own hooks and agent rules don't load");
+  assert.deepEqual(fs.readdirSync(first.cwd), [], "started in an empty folder");
+  will("approved");
+  const b = await call("link_continue", { primary: P, roundOf: a.id, request: "Fixed." });
+  assert.equal((await answerTo(b.id)).decision, "approved");
+  assert.equal(runs().at(-1).resumed, first.conversation, "round 2 in the same conversation");
+  await until(() => runDirs().length === 0, 5000, "for the run folders to go");
+}
+console.log("1 a Gemini reviewer, from either side: one round and the next in the same conversation, read-only, with the user's rules; its run folders go");
+
+// 2. no answer is never an approval: agy repeats the last one under SUCCESS
+// when a turn ends silently; errors, a quota and an inconsistent verdict are
+// told with their reason, and the same reviewer can be asked again
+{
+  const R = gemini();
+  will("approved");
+  const ok = await call("link_create", { primary: C, advisor: R, request: "Review." });
+  assert.equal((await answerTo(ok.id)).decision, "approved");
+  for (const [mode, why] of [["silent", /ended without an answer: jetski: no output produced/], ["error", /something broke/], ["quota", /RESOURCE_EXHAUSTED/], ["garbage", /ended without an answer/], ["crash", /failed after it answered \(exit code 1\)/], ["malformed", /couldn't be used \(a field is missing or malformed/], ["finding", /a field is missing or malformed/], ["inconsistent", /couldn't be used \(an approval can't have must-fix items/]]) {
+    will(mode);
+    const l = await call("link_create", { primary: C, advisor: R, request: `Review (${mode}).` });
+    const res = await answerTo(l.id);
+    assert.equal(res.kind, "failed", mode);
+    assert.match(res.text, why);
+    assert.equal(state().links[l.id].decision, "failed");
+    will("approved");
+    const again = await call("link_continue", { primary: C, roundOf: l.id, request: "Again." });
+    assert.equal((await answerTo(again.id)).decision, "approved", `asked again after ${mode}`);
+  }
+  // as one of several: the group is settled too
+  will("malformed");
+  const S = { app: "openai", id: "gpt-beside" };
+  const a = await call("link_create", { primary: C, advisor: S, request: "Both.", also: [{ advisor: R }] });
+  await call("advise", { endpoint: S, requestId: state().messages.find((m) => m.linkId === a.id && m.kind === "review-request").id, decision: "approved" });
+  assert.equal((await answerTo(a.id)).decision, "failed");
+  console.log("2 a silent turn (the previous approval repeated under SUCCESS), an error, a quota, garbage, an approval from a command that then fails, a malformed and an inconsistent verdict are failures, told with the reason; asked again, it answers");
+}
+
+// 3. auto mode with a ChatGPT reviewer and Gemini: both must approve, and the
+// next round goes to both, each told what the other said
+{
+  const P = { app: "claude", id: "claude-two" };
+  const S = { app: "openai", id: "gpt-sol" };
+  const R = gemini("gemini-4-neon-high");
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-headless-work-"));
+  await call("auto_set", { endpoint: P, on: true, reviewer: S, extra: [{ endpoint: R }], paths: [{ path: work, fp: "v0", head: null }] });
+  const slot = state().auto[`claude:${P.id}`].extra[0].slot;
+  const approved = () => state().auto[`claude:${P.id}`].paths[work].approved;
+  const req = (id) => state().messages.find((m) => m.linkId === id && m.kind === "review-request").id;
+  will("approved");
+  const a = await call("link_create", { primary: P, advisor: S, request: "Step.", reqPaths: [{ path: work, fp: "v1", head: null }], also: [{ advisor: R, autoExtra: slot }], autoMain: S });
+  await until(() => state().links[a.group[1].id].decision === "approved");
+  assert.equal(about(a.id), undefined, "Gemini's approval alone: no result yet");
+  assert.equal(approved(), "v0", "and nothing approved");
+  await call("advise", { endpoint: S, requestId: req(a.id), decision: "changes_requested", blocking: [{ title: "SOL-BLOCKER" }] });
+  const res = await answerTo(a.id);
+  assert.equal(res.decision, "changes_requested");
+  assert.match(res.text, /SOL-BLOCKER[\s\S]*the Gemini reviewer \(gemini-4-neon-high; open it in a terminal: agy --conversation [\w-]+\)[\s\S]*Fine by Gemini/);
+  const info = await call("round_info", { primary: P, roundOf: a.id });
+  assert.match(info.group[1].previous.others[0].text, /SOL-BLOCKER/);
+  const b = await call("link_continue", { primary: P, roundOf: a.id, requests: Object.fromEntries(info.group.map((g) => [g.roundOf, "Fixed."])), reqPaths: [{ path: work, fp: "v2", head: null }] });
+  await call("advise", { endpoint: S, requestId: req(b.id), decision: "approved" });
+  assert.equal((await answerTo(b.id)).decision, "approved");
+  assert.equal(approved(), "v2");
+  const mine = runs().filter((r) => r.model === "gemini-4-neon-high");
+  assert.equal(mine.length, 2);
+  assert.equal(mine[1].resumed, mine[0].conversation);
+  // Gemini without an answer: nothing approved
+  will("silent");
+  const c = await call("link_create", { primary: P, advisor: S, request: "Step 2.", reqPaths: [{ path: work, fp: "v3", head: null }], also: [{ advisor: R, autoExtra: slot }], autoMain: S });
+  await call("advise", { endpoint: S, requestId: req(c.id), decision: "approved" });
+  assert.equal((await answerTo(c.id)).decision, "failed");
+  assert.equal(approved(), "v2");
+  // a message goes to the ChatGPT reviewer, never to Gemini
+  assert.deepEqual((await call("send_target", { endpoint: P })).to, S);
+  await call("auto_set", { endpoint: P, on: true, reviewer: R, extra: [] });
+  await assert.rejects(call("send_target", { endpoint: P }), /the Gemini reviewer only answers review requests/);
+  await call("auto_set", { endpoint: P, on: false });
+  fs.rmSync(work, { recursive: true, force: true });
+  console.log("3 auto mode with ChatGPT and Gemini: approved only once both approve, the next round to both with the other's points, Gemini's in its own conversation; messages never go to Gemini");
+}
+
+// 4. one run at a time per reviewer (it is one conversation); closing a
+// review ends its run, and the next one starts only then
+{
+  const R = gemini();
+  will("approved", { ms: 1200 });
+  const before = runs().length;
+  const [a, b] = [await call("link_create", { primary: C, advisor: R, request: "First." }), await call("link_create", { primary: C, advisor: R, request: "Second." })];
+  await until(() => runs().length === before + 1);
+  await sleep(400);
+  assert.equal(runs().length, before + 1, "the second waits");
+  await answerTo(a.id);
+  assert.equal((await answerTo(b.id)).decision, "approved");
+  assert.equal(runs().at(-1).resumed, runs().at(-2).conversation);
+
+  will("approved", { ms: 60_000 });
+  const c = await call("link_create", { primary: C, advisor: R, request: "Closed meanwhile." });
+  const run = await until(() => runs().length === before + 3 && runs().at(-1));
+  await call("link_close", { linkId: c.id });
+  const alive = () => {
+    try {
+      return process.kill(run.pid, 0);
+    } catch {
+      return false;
+    }
+  };
+  await until(() => !alive(), 10_000, "for the closed review's run to end");
+  assert.equal(about(c.id), undefined, "nothing told: the requester closed it");
+  will("approved");
+  const d = await call("link_create", { primary: C, advisor: R, request: "After." });
+  assert.equal((await answerTo(d.id)).decision, "approved");
+  console.log("4 one run at a time per reviewer; a closed review's run is ended, and the next goes on in the same conversation");
+}
+
+// 5. the time limit, and a command that isn't there
+{
+  will("approved", { ms: 60_000 });
+  process.env.AGENT_REVIEW_BRIDGE_TEST_RUN_LIMIT = "800";
+  const a = await call("link_create", { primary: C, advisor: gemini(), request: "Slow." });
+  const res = await answerTo(a.id);
+  assert.match(res.text, /no answer within/);
+  will("late");
+  process.env.AGENT_REVIEW_BRIDGE_TEST_RUN_LIMIT = "2000";
+  const late = await answerTo((await call("link_create", { primary: C, advisor: gemini(), request: "Answers, then hangs." })).id);
+  delete process.env.AGENT_REVIEW_BRIDGE_TEST_RUN_LIMIT;
+  assert.equal(late.kind, "failed", "an approval from a command that had to be ended");
+  assert.match(late.text, /no answer within/);
+  const bin = process.env.AGENT_REVIEW_BRIDGE_AGY_BIN;
+  process.env.AGENT_REVIEW_BRIDGE_AGY_BIN = path.join(dir, "not-there");
+  const b = await call("link_create", { primary: G, advisor: gemini(), request: "No CLI." });
+  assert.match((await answerTo(b.id)).text, /couldn't be started \(Gemini reviews need Google's Antigravity CLI/);
+  process.env.AGENT_REVIEW_BRIDGE_AGY_BIN = bin;
+  console.log("5 a run past its time limit is ended and told; a missing CLI is told with how to install it");
+}
+
+// 6. every turn reviewed on its own, by Gemini: an approval is a note, changes
+// requested wake the chat
+{
+  const P = { app: "claude", id: "claude-every" };
+  await call("auto_set", { endpoint: P, on: true, reviewer: gemini(), everyTurn: true });
+  const turn = async (text) => {
+    await call("turn_start", { endpoint: P, turnId: text, prompt: `Do ${text}`, user: true, at: Date.now() });
+    await call("turn_end", { endpoint: P, turnId: text, lastMessage: `Done ${text}`, cwd: dir, at: Date.now() });
+  };
+  will("approved");
+  await turn("one");
+  await until(() => state().notes.some((x) => x.to.id === P.id && /Your reviewer approved the turn/.test(x.text)));
+  will("changes");
+  await turn("two");
+  const woken = await until(() => state().messages.find((m) => m.toEndpoint.id === P.id && m.kind === "review-result"));
+  assert.match(woken.text, /GEMINI-BLOCKER/);
+  await call("auto_set", { endpoint: P, on: false });
+  console.log("6 every turn reviewed by Gemini: an approval as a note, changes requested wake the chat");
+}
+
+// 7. the owner goes away while a review is out (each in a data dir of its
+// own, with short watch times): whenever that is, the request is run exactly
+// once, and the next owner takes the answer
+{
+  const owner = (d, body, more = {}) =>
+    spawnSync(process.execPath, ["--input-type=module", "-e", `const b = await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)}); const fs = await import("node:fs"); const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); ${body}; process.exit(0);`], {
+      env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: "7484", AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.02", ...more },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+  const ask = `await b.call("link_create", { primary: { app: "claude", id: "c" }, advisor: { app: "gemini", id: "g", model: null }, request: "Review." }); await sleep(300)`;
+  const wait = `for (let i = 0; i < 200; i++) { await b.call("ping"); if (JSON.parse(fs.readFileSync(b.STATE_FILE, "utf8")).messages.some((m) => ["review-result", "failed"].includes(m.kind))) break; await sleep(100); }`;
+  for (const [when, more, then] of [["before", { AGENT_REVIEW_BRIDGE_TEST_RUN_DIES: "before" }], ["after", { AGENT_REVIEW_BRIDGE_TEST_RUN_DIES: "after" }], ["before, and the next one once it gave that run up", { AGENT_REVIEW_BRIDGE_TEST_RUN_DIES: "before" }, "given up"], ["after, its run slow to start", { AGENT_REVIEW_BRIDGE_TEST_RUN_DIES: "after", AGENT_REVIEW_BRIDGE_TEST_RUN_LATE: "2500" }], ["while it runs", {}]]) {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-headless-owner-"));
+    fs.writeFileSync(path.join(d, "fake-agy.json"), JSON.stringify({ mode: "approved", ms: 1500 }));
+    const gone = owner(d, ask, more);
+    assert.equal(gone.status, more.AGENT_REVIEW_BRIDGE_TEST_RUN_DIES ? 9 : 0, gone.stderr);
+    if (then) assert.equal(owner(d, wait, { AGENT_REVIEW_BRIDGE_TEST_RUN_DIES: then }).status, 9);
+    const next = owner(d, wait);
+    assert.equal(next.status, 0, next.stderr);
+    const s = JSON.parse(fs.readFileSync(path.join(d, "state.json"), "utf8"));
+    const told = s.messages.filter((m) => ["review-result", "failed"].includes(m.kind));
+    assert.deepEqual(told.map((m) => m.decision), ["approved"], `owner gone ${when}: ${JSON.stringify(told)}`);
+    if (more.AGENT_REVIEW_BRIDGE_TEST_RUN_LATE) await sleep(2500); // the slow one has come to it by now
+    const started = fs.readFileSync(path.join(d, "fake-agy.log"), "utf8").trim().split("\n");
+    assert.equal(started.length, 1, `owner gone ${when}: started once`);
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+  }
+  // a process that starts late, its run given up meanwhile, starts nothing
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-headless-late-"));
+  fs.writeFileSync(path.join(d, "claim"), "given up");
+  fs.writeFileSync(path.join(d, "run.json"), JSON.stringify({ bin: process.env.AGENT_REVIEW_BRIDGE_AGY_BIN, args: [], cwd: d, limit: 1000 }));
+  execFileSync(process.execPath, [path.resolve(import.meta.dirname, "../src/headlessrun.mjs"), d]);
+  assert.ok(!fs.existsSync(path.join(d, "out")));
+  fs.rmSync(d, { recursive: true, force: true });
+  execFileSync(process.execPath, [path.resolve(import.meta.dirname, "../src/headlessrun.mjs"), d]);
+  assert.ok(!fs.existsSync(d), "nor one whose folder is gone");
+  // what an owner that went away left behind goes with no review open
+  fs.mkdirSync(path.join(dir, "runs", "left-behind"));
+  fs.mkdirSync(path.join(dir, "runs", "gone-half"));
+  await until(() => runDirs().length === 0, 10_000, "for left run folders to go");
+  console.log("7 the owner gone before the run started, right after, or while it ran: run once, the next owner takes the answer; a run given up never starts late");
+}
+
+// 8. models: a slug or name in full, the model with the effort apart (high
+// unless given), refused with the list otherwise
+{
+  const list = await HEADLESS.gemini.models(process.env.AGENT_REVIEW_BRIDGE_AGY_BIN);
+  assert.equal(list.length, 4, "only Gemini's own");
+  for (const [model, effort, slug] of [["gemini-4-neon-high", undefined, "gemini-4-neon-high"], ["Gemini 4 Neon (Medium)", undefined, "gemini-4-neon-medium"], ["gemini-4-neon", "medium", "gemini-4-neon-medium"], ["neon", undefined, "gemini-4-neon-high"], ["Hydrogen", "Medium", "gemini-4-hydrogen-medium"], ["gemini-4-neon-high", "high", "gemini-4-neon-high"]])
+    assert.equal(pickModel(list, model, effort).slug, slug, `${model} ${effort}`);
+  for (const [model, effort] of [["gemini-5", undefined], ["neon", "xhigh"], ["gemini-4-neon-high", "medium"], [undefined, "high"], ["4", undefined]]) assert.match(pickModel(list, model, effort).refused, /isn't one it offers\. Available: gemini-4-neon-high/, `${model} ${effort}`);
+  console.log("8 models: slug, name, or model and effort apart; others refused with the list");
+}
+
+// 9. over MCP, from both sides: an explicit Gemini is neither taken for a
+// ChatGPT chat nor for a join code, and auto mode's reviewers stay as they
+// are; as one of auto mode's reviewers it is kept, with its context
+{
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-headless-repo-"));
+  const connect = async (side, more = {}) => {
+    const c = new Client({ name: `headless-${side}`, version: "0" });
+    await c.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve(import.meta.dirname, "../src/server.mjs"), "--side", side], env: { ...process.env, ...more }, stderr: "ignore" }));
+    return c;
+  };
+  const claude = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-mcp", CLAUDE_PROJECT_DIR: repo, CLAUDE_CONFIG_DIR: path.join(dir, "claude") });
+  const openai = await connect("openai");
+  const thread = { threadId: "gpt-mcp", sessionId: "gpt-mcp" };
+  const made = () => (fs.existsSync(path.join(dir, "fake-threads.json")) ? JSON.parse(fs.readFileSync(path.join(dir, "fake-threads.json"), "utf8")).length : 0);
+  for (const [P, c, _meta] of [[{ app: "claude", id: "claude-mcp" }, claude, undefined], [{ app: "openai", id: "gpt-mcp" }, openai, thread]]) {
+    const tool = async (name, args) => {
+      const r = await c.callTool({ name, arguments: args, ...(_meta && { _meta }) });
+      return { text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent, isError: r.isError };
+    };
+    const auto = () => state().auto[`${P.app}:${P.id}`];
+    const threads = made();
+    will("approved");
+    // once, without auto mode
+    const one = await tool("bridge_review", { reviewer: "gemini", model: "hydrogen", effort: "medium", request: "Look at this.", paths: [repo] });
+    assert.match(one.text, /sent to the Gemini reviewer \(gemini-4-hydrogen-medium\), which the bridge runs/);
+    assert.equal((await answerTo(one.is.id)).decision, "approved");
+    // refused with nothing made
+    const links = Object.keys(state().links).length;
+    for (const args of [{ reviewer: "gemini", model: "gemini-9" }, { reviewer: "gemini", thread_id: "x" }, { reviewer: "openai", also: [{ reviewer: "gemini", model: "gemini-9" }] }]) assert.match((await tool("bridge_review", { request: "x", paths: [repo], ...args })).text, /^Nothing was sent: (Gemini: model "gemini-9" isn't one it offers|thread_id names a ChatGPT chat)/);
+    assert.match((await tool("bridge_auto", { on: true, also: [{ reviewer: "gemini", model: "gemini-9" }] })).text, /^Nothing changed: Gemini: model "gemini-9"/);
+    assert.equal(Object.keys(state().links).length, links);
+    assert.ok(!auto()?.on);
+    // auto mode that takes its reviewer by code, none yet: no code comes of it
+    await tool("bridge_auto", { on: true, reviewer: "join", every_turn: false, paths: [repo] });
+    const byCode = await tool("bridge_review", { reviewer: "gemini", request: "Just this.", paths: [repo] });
+    assert.match(byCode.text, /sent to the Gemini reviewer \(its default model\)/);
+    assert.equal(auto().reviewer, null, "auto mode still waits for its own reviewer");
+    await answerTo(byCode.is.id);
+    // auto mode with a ChatGPT reviewer: it stays
+    await tool("bridge_auto", { on: true, thread_id: "gpt-kept" });
+    const other = await tool("bridge_review", { reviewer: "gemini", request: "And this.", paths: [repo] });
+    assert.deepEqual(auto().reviewer, { app: "openai", id: "gpt-kept" });
+    assert.ok(!other.is.group);
+    await answerTo(other.is.id);
+    // Gemini as one of auto mode's reviewers, then as the only one
+    const two = await tool("bridge_auto", { on: true, also: [{ reviewer: "gemini", model: "neon", effort: "high" }] });
+    assert.match(two.text, /Extra reviewers: the Gemini reviewer \(gemini-4-neon-high\)\. Each review goes to all 2/);
+    const both = await tool("bridge_review", { request: "A step.", paths: [repo] });
+    assert.match(both.text, /It also goes to 1 more reviewer \(the Gemini reviewer \(gemini-4-neon-high\)/);
+    assert.deepEqual(both.is.group.map((g) => g.advisor.app), ["openai", "gemini"]);
+    await tool("bridge_unlink", {});
+    const main = await tool("bridge_auto", { on: true, reviewer: "gemini", model: "neon", also: [] });
+    assert.match(main.text, /with Gemini reviewer \(gemini-4-neon-high\) as the reviewer/);
+    const id = auto().reviewer.id;
+    await tool("bridge_auto", { on: true, reviewer: "gemini", model: "neon" });
+    assert.equal(auto().reviewer.id, id, "asked for again, it stays, with its context");
+    will("changes");
+    const step = await tool("bridge_review", { request: "Another step.", paths: [repo] });
+    assert.match(step.text, /sent to auto mode's reviewer, the Gemini reviewer/);
+    await answerTo(step.is.id);
+    will("approved");
+    const round = await tool("bridge_review", { round_of: step.is.id, request: "Fixed.", paths: [repo] });
+    assert.match(round.text, /Round 2 .*the Gemini reviewer \(gemini-4-neon-high\)/);
+    assert.equal((await answerTo(round.is.id)).decision, "approved");
+    assert.ok(auto().paths[fs.existsSync(repo) && Object.keys(auto().paths).find((p) => p.includes(path.basename(repo)))].approved);
+    const result = about(round.is.id);
+    for (const args of [{ text: "Why?" }, { text: "Why?", reply_to: result.id }]) {
+      const sent = await tool("bridge_send", args);
+      assert.ok(sent.isError);
+      assert.match(sent.text, /only answers review requests/);
+    }
+    assert.equal(made(), threads, "no ChatGPT chat was made for any of it");
+    await tool("bridge_auto", { on: false });
+  }
+  await claude.close();
+  await openai.close();
+  fs.rmSync(repo, { recursive: true, force: true });
+  console.log("9 over MCP from both sides: Gemini once, beside auto mode's reviewers (which stay), as one of them and as the only one; unknown models refused with nothing made");
+}
+
+await until(() => runDirs().length === 0, 10_000, "for every run folder to go");
+console.log("headless tests passed");
+fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+process.exit(0);

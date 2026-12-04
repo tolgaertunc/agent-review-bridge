@@ -12,6 +12,7 @@ import { DATA_DIR, OUTBOX_DIR, LISTENERS_DIR, PROTOCOL, readState, activeLinks }
 import { readRules, MAX_RULES } from "../src/rules.mjs";
 import { readConfig } from "../src/config.mjs";
 import { IS_WIN, rulesFile, claudeConfigDir, codexHome, findClaudeCli, locateCodexCli } from "../src/platform.mjs";
+import { HEADLESS, commandOf } from "../src/headless.mjs";
 
 const asJson = process.argv.includes("--json");
 const root = path.resolve(import.meta.dirname, "..");
@@ -266,6 +267,17 @@ function runs(cmd, shell) {
     shells.length
       ? ok(A, label, `trusted, runs (${shells.join(", ")})`)
       : fail(A, label, "trusted, but the command fails", REINSTALL);
+  }
+}
+
+// ------------------------------------- reviewers the bridge runs itself
+for (const h of Object.values(HEADLESS)) {
+  const bin = h.find();
+  if (!bin) ok(h.name, "CLI", "not found (optional: only needed for its reviews)");
+  else {
+    const [cmd, args] = commandOf(bin, ["--version"]);
+    const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 15_000, windowsHide: true });
+    r.status === 0 ? ok(h.name, "CLI", `${r.stdout.trim().split("\n")[0]} (${bin})`) : warn(h.name, "CLI", `${bin} doesn't run`, "Run it once in a terminal to see why.");
   }
 }
 
