@@ -67,7 +67,8 @@ for (const P of [C, G]) {
   assert.ok(first.settings.permissions.deny.includes("write_file(*)") && !first.settings.permissions.allow.some((r) => r.startsWith("command")), "no allowed command: it could bypass the sandbox");
   for (const t of [os.tmpdir(), fs.realpathSync.native(os.tmpdir())]) assert.ok(first.settings.permissions.deny.includes(`write_file(${t})`), "a project in a temp folder can't be written to either");
   assert.ok(!first.args.includes("--add-dir"), "the project's own hooks and agent rules don't load");
-  assert.match(first.agent, /^tools: \[read_file, run_command, finish\]$/m, "no web search, subagents or writing tools");
+  assert.match(first.agent, /^tools: \[read_file, run_command, search_web, finish\]$/m, "no subagents or writing tools");
+  assert.match(first.prompt, /You may also search the web/);
   assert.deepEqual(fs.readdirSync(first.cwd, { recursive: true }).length, 3, "started in a folder with nothing but that agent's file");
   will("approved");
   const b = await call("link_continue", { primary: P, roundOf: a.id, request: "Fixed." });
@@ -76,6 +77,25 @@ for (const P of [C, G]) {
   await until(() => runDirs().length === 0, 5000, "for the run folders to go");
 }
 console.log("1 a Gemini reviewer, from either side: one round and the next in the same conversation, read-only, with the user's rules; its run folders go");
+
+// 1b. web search: on unless the user turned it off, from the next review on. A
+// conversation keeps its tools, so a change starts a new one
+{
+  const file = path.join(dir, "config", "config.json");
+  will("approved");
+  const R = gemini();
+  for (const [config, on, resumes] of [["{}", true, false], ['{ "geminiWebSearch": "maybe" }', true, true], ['{ "geminiWebSearch": "off" }', false, false], ['{ "geminiWebSearch": false }', false, true], ['{ "geminiWebSearch": "on" }', true, false], ["not json", true, true]]) {
+    fs.writeFileSync(file, config);
+    const before = runs().at(-1)?.conversation;
+    await answerTo((await call("link_create", { primary: C, advisor: R, request: "Review." })).id);
+    const { agent, prompt, resumed } = runs().at(-1);
+    assert.equal(/^tools: .*search_web/m.test(agent), on, config);
+    assert.equal(/search the web/.test(prompt), on, config);
+    assert.equal(resumed, resumes ? before : null, config);
+  }
+  fs.rmSync(file);
+  console.log("1b web search is on by default and off with the user's setting, from the next review on, in a conversation started that way");
+}
 
 // 2. no answer is never an approval: agy repeats the last one under SUCCESS
 // when a turn ends silently; errors, a quota and an inconsistent verdict are

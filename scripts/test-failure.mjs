@@ -1562,8 +1562,8 @@ async function ownerOver(stateObj, fakeObj, ms = 1500) {
   const out = await new Promise((resolve, reject) =>
     execFile(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: "20" }, encoding: "utf8", timeout: 20_000 }, (e, o) => (e ? reject(e) : resolve(o))),
   );
-  assert.match(out, /^ping \{"pid":\d+,"protocol":25\}$/m, "a ping is answered");
-  assert.match(out, /older version of agent-review-bridge \(protocol 20\) than the one running now \(25\), so nothing was done\. Quit the app fully and open it again/);
+  assert.match(out, /^ping \{"pid":\d+,"protocol":26\}$/m, "a ping is answered");
+  assert.match(out, /older version of agent-review-bridge \(protocol 20\) than the one running now \(26\), so nothing was done\. Quit the app fully and open it again/);
   console.log("29 a server from before an update is refused, with a restart instruction");
 }
 
@@ -2432,7 +2432,7 @@ async function ownerWith({ state: stateObj, pending, outbox = {}, prepare, env: 
     const out = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { env, encoding: "utf8", timeout: 20_000 }).trim().split("\n").at(-1));
     assert.equal(out.rev, 0);
     assert.deepEqual(out.late, { stale: true }, "the expect check applies: the old owner didn't serve it");
-    assert.equal(out.owner, 25, "the new client owns the broker now");
+    assert.equal(out.owner, 26, "the new client owns the broker now");
     const events = fs.readFileSync(path.join(d, "events.jsonl"), "utf8");
     assert.match(events, /"op":"broker-step-down","pid":\d+,"protocol":23/, "the old owner stepped down");
     assert.equal(JSON.parse(fs.readFileSync(path.join(d, "state.json"), "utf8")).auto?.[`claude:${E.id}`]?.on ?? false, false, "auto mode stayed off");

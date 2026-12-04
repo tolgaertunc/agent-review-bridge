@@ -43,7 +43,7 @@ const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 25);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 26);
 
 export const SIDES = ["claude", "openai"];
 // Claude Desktop's session ids, as claude://code/continue?session= accepts them
@@ -954,7 +954,7 @@ class BrokerState {
     for (const m of this.s.messages) {
       if (!HEADLESS[m.toEndpoint?.app] || m.kind !== "review-request" || m.run || m.dropped || this.settled(m)) continue;
       if (this.s.messages.some((o) => o.run && !o.run.done && sameEndpoint(o.toEndpoint, m.toEndpoint))) continue;
-      m.run = { attempt: crypto.randomUUID(), at: Date.now(), tries: (m.runTries ?? 0) + 1 };
+      m.run = { attempt: crypto.randomUUID(), at: Date.now(), tries: (m.runTries ?? 0) + 1, setup: HEADLESS[m.toEndpoint.app].setup() };
       m.runTries = m.run.tries;
       m.readAt ??= Date.now(); // handed over: it can't be taken back unseen
       due.push(m);
@@ -970,7 +970,8 @@ class BrokerState {
       return;
     }
     for (const m of due) {
-      const { attempt } = m.run;
+      const { attempt, setup } = m.run;
+      const kept = this.s.headless?.[m.toEndpoint.id];
       try {
         const h = HEADLESS[m.toEndpoint.app];
         const dir = path.join(RUNS_DIR, attempt);
@@ -979,7 +980,7 @@ class BrokerState {
         const bin = h.find();
         if (!bin) throw new Error(h.missing);
         const prompt = [rulesBlock(), inlineText(m)].filter(Boolean).join("\n\n");
-        const args = h.prepare(dir, { cwd, prompt, answerId: `${m.id}/${attempt}`, model: m.toEndpoint.model, conversation: this.s.headless?.[m.toEndpoint.id]?.conversation });
+        const args = h.prepare(dir, { cwd, setup, prompt, answerId: `${m.id}/${attempt}`, model: m.toEndpoint.model, conversation: kept?.setup === setup ? kept.conversation : null });
         fs.writeFileSync(path.join(dir, "run.json"), JSON.stringify({ bin, args, cwd, limit: RUN_LIMIT() }), { mode: 0o600 });
         runFault("before");
         const child = spawn(process.execPath, [HEADLESS_RUN, dir], { detached: true, stdio: "ignore", windowsHide: true });
@@ -1053,7 +1054,7 @@ class BrokerState {
         delete r.answer;
         r.error = `its command failed after it answered (exit code ${code})`;
       }
-      if (r.conversation) (this.s.headless ??= {})[m.toEndpoint.id] = { conversation: r.conversation };
+      if (r.conversation) (this.s.headless ??= {})[m.toEndpoint.id] = { conversation: r.conversation, setup: run.setup };
       logEvent({ op: "run-ended", id: m.id, attempt: run.attempt, ...(r.answer ? { decision: r.answer.decision } : { error: error ?? r.error }) });
       if (over) continue;
       let why = error ?? r.error;
