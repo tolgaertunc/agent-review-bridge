@@ -67,7 +67,8 @@ for (const P of [C, G]) {
   assert.ok(first.settings.permissions.deny.includes("write_file(*)") && !first.settings.permissions.allow.some((r) => r.startsWith("command")), "no allowed command: it could bypass the sandbox");
   for (const t of [os.tmpdir(), fs.realpathSync.native(os.tmpdir())]) assert.ok(first.settings.permissions.deny.includes(`write_file(${t})`), "a project in a temp folder can't be written to either");
   assert.ok(!first.args.includes("--add-dir"), "the project's own hooks and agent rules don't load");
-  assert.deepEqual(fs.readdirSync(first.cwd), [], "started in an empty folder");
+  assert.match(first.agent, /^tools: \[read_file, run_command, finish\]$/m, "no web search, subagents or writing tools");
+  assert.deepEqual(fs.readdirSync(first.cwd, { recursive: true }).length, 3, "started in a folder with nothing but that agent's file");
   will("approved");
   const b = await call("link_continue", { primary: P, roundOf: a.id, request: "Fixed." });
   assert.equal((await answerTo(b.id)).decision, "approved");
@@ -90,6 +91,7 @@ console.log("1 a Gemini reviewer, from either side: one round and the next in th
     const res = await answerTo(l.id);
     assert.equal(res.kind, "failed", mode);
     assert.match(res.text, why);
+    assert.match(res.text, /agy --conversation/, "a failure says how to look at it too");
     assert.equal(state().links[l.id].decision, "failed");
     will("approved");
     const again = await call("link_continue", { primary: C, roundOf: l.id, request: "Again." });
@@ -217,7 +219,7 @@ console.log("1 a Gemini reviewer, from either side: one round and the next in th
   will("changes");
   await turn("two");
   const woken = await until(() => state().messages.find((m) => m.toEndpoint.id === P.id && m.kind === "review-result"));
-  assert.match(woken.text, /GEMINI-BLOCKER/);
+  assert.match(woken.text, /GEMINI-BLOCKER[\s\S]*agy --conversation/);
   await call("auto_set", { endpoint: P, on: false });
   console.log("6 every turn reviewed by Gemini: an approval as a note, changes requested wake the chat");
 }

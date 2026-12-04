@@ -630,8 +630,8 @@ server.registerTool(
       `Auto mode: work with a ${PEER_APP} chat as your reviewer throughout. You ask for reviews yourself (bridge_review) at the moments that matter, and the bridge reminds you which; ` +
       "they all go to the same reviewer chat, and a check at the end of each turn catches changes the reviewer hasn't approved. " +
       `Turn it on when the user asks to work with or through ${PEER_APP} throughout (for example '${SIDE === "claude" ? "work with GPT" : "work with Claude"}', 'auto mode'); off when they say so. ` +
-      `${AUTO_REVIEWER_CHAT} Or, with reviewer='gemini' (or in \`also\`, as one of several), Gemini: ` +
-      GEMINI,
+      `${AUTO_REVIEWER_CHAT} Gemini can be the reviewer too, or one of several (in \`also\`): ` +
+      GEMINI.trim(),
     inputSchema: {
       on: z.boolean().describe("true to turn auto mode on, false to turn it off"),
       model: z.string().optional().describe("Model for a ChatGPT reviewer chat the bridge makes, as ChatGPT lists it (id or name), or for a Gemini reviewer"),

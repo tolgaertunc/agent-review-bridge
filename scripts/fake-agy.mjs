@@ -33,7 +33,7 @@ const { mode = "approved", ms = 0 } = asked[model] ?? asked;
 const id = JSON.parse(fs.readFileSync(opt("--json-schema"), "utf8")).properties.request_id.enum[0];
 const settings = JSON.parse(fs.readFileSync(opt("--settings"), "utf8"));
 const conversation = opt("--conversation") ?? crypto.randomUUID();
-fs.appendFileSync(path.join(dir, "fake-agy.log"), JSON.stringify({ pid: process.pid, at: Date.now(), model, resumed: opt("--conversation"), conversation, id, args, settings, prompt, cwd: process.cwd() }) + "\n");
+fs.appendFileSync(path.join(dir, "fake-agy.log"), JSON.stringify({ pid: process.pid, at: Date.now(), model, resumed: opt("--conversation"), conversation, id, args, settings, agent: fs.readFileSync(path.join(".agents", "agents", `${opt("--agent")}.md`), "utf8"), prompt, cwd: process.cwd() }) + "\n");
 const say = (e) => fs.writeSync(1, JSON.stringify(e) + "\n");
 say({ event: "init", conversation_id: conversation });
 if (ms) await new Promise((r) => setTimeout(r, ms));

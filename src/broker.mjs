@@ -974,12 +974,12 @@ class BrokerState {
       try {
         const h = HEADLESS[m.toEndpoint.app];
         const dir = path.join(RUNS_DIR, attempt);
-        const cwd = path.join(RUNS_DIR, "work"); // empty: no project's own agent rules or hooks load
+        const cwd = path.join(RUNS_DIR, "work"); // no project: none's own agent rules or hooks load
         for (const d of [dir, cwd]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
         const bin = h.find();
         if (!bin) throw new Error(h.missing);
         const prompt = [rulesBlock(), inlineText(m)].filter(Boolean).join("\n\n");
-        const args = h.prepare(dir, { prompt, answerId: `${m.id}/${attempt}`, model: m.toEndpoint.model, conversation: this.s.headless?.[m.toEndpoint.id]?.conversation });
+        const args = h.prepare(dir, { cwd, prompt, answerId: `${m.id}/${attempt}`, model: m.toEndpoint.model, conversation: this.s.headless?.[m.toEndpoint.id]?.conversation });
         fs.writeFileSync(path.join(dir, "run.json"), JSON.stringify({ bin, args, cwd, limit: RUN_LIMIT() }), { mode: 0o600 });
         runFault("before");
         const child = spawn(process.execPath, [HEADLESS_RUN, dir], { detached: true, stdio: "ignore", windowsHide: true });
@@ -1304,7 +1304,7 @@ class BrokerState {
       logEvent({ op: "failed", id: m.id, why, group: link.group });
       return;
     }
-    const who = `The ${chatName(m.toEndpoint)}`;
+    const who = `The ${this.fullName(m.toEndpoint)}`;
     const what = m.kind === "review-request" ? "review result" : "reply";
     const text = `${who} can't answer ${m.id}: ${why}. No ${what} was received.`;
     const review = m.kind === "review-request";
@@ -2626,7 +2626,8 @@ class BrokerState {
       (late ? `(This answer came after the bridge told you none was coming for ${link.id}; it replaces that notice.)\n\n` : "") +
       renderAnswer({ decision, note: withoutCitations(note), blocking, nits });
     link.advisories.push({ at: Date.now(), decision, text });
-    if (link.everyTurn) return this.everyTurnAnswer(link, endpoint, { decision, text, nits });
+    const from = HEADLESS[endpoint.app] ? `\n\n(From the ${this.fullName(endpoint)}.)` : "";
+    if (link.everyTurn) return this.everyTurnAnswer(link, endpoint, { decision, text: text + from, nits });
     if (link.group) {
       Object.assign(link, { active: false, closedAt: Date.now(), decision });
       this.settleGroup(link.group);
@@ -2636,7 +2637,7 @@ class BrokerState {
     Object.assign(link, { active: false, closedAt: Date.now(), decision });
     const short = decision === "approved" && this.rosterShort(link);
     if (decision === "approved" && !link.plan && !short) this.approvePaths(link);
-    const shown = (short ? `${SHORT_NOTE}\n\n${text}` : text) + (HEADLESS[endpoint.app] ? `\n\n(From the ${this.fullName(endpoint)}.)` : "");
+    const shown = (short ? `${SHORT_NOTE}\n\n${text}` : text) + from;
     const r = this.post({ from: endpoint.app, toEndpoint: link.primary, kind: "review-result", linkId: link.id, text: shown, decision, lastRound, short });
     return { delivered: "now", text, ...r };
   }

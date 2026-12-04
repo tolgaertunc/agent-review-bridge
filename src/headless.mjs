@@ -75,6 +75,20 @@ const agySettings = () => {
   };
 };
 
+// The only tools it gets: web search, subagents and the like have no
+// permission rule of their own, so what isn't listed here isn't there (agy
+// always adds its MCP tools, which the settings deny). `finish` gives the answer.
+const AGY_AGENT = "agent-review-bridge-reviewer";
+const AGY_AGENT_FILE = `---
+name: ${AGY_AGENT}
+description: Reviews another agent's work, read-only.
+tools: [read_file, run_command, finish]
+mainAgent: true
+subagent: false
+---
+You are an independent, critical reviewer of another agent's work. You read; you never change anything.
+`;
+
 export const HEADLESS = {
   gemini: {
     name: "Gemini",
@@ -92,8 +106,13 @@ export const HEADLESS = {
         .filter(([slug, name]) => name && /^gemini-\d/.test(slug))
         .map(([slug, name]) => ({ slug, name }));
     },
-    // the files one run needs, in its own folder, and its arguments
-    prepare(dir, { prompt, answerId, model, conversation }) {
+    // the files one run needs, in its own folder and the one it starts in, and
+    // its arguments
+    prepare(dir, { cwd, prompt, answerId, model, conversation }) {
+      const agent = path.join(cwd, ".agents", "agents", `${AGY_AGENT}.md`);
+      fs.mkdirSync(path.dirname(agent), { recursive: true, mode: 0o700 });
+      // (another run may be reading it: written only when it isn't there as it should be)
+      if (!fs.existsSync(agent) || fs.readFileSync(agent, "utf8") !== AGY_AGENT_FILE) fs.writeFileSync(agent, AGY_AGENT_FILE, { mode: 0o600 });
       const file = (name, value) => {
         const p = path.join(dir, name);
         fs.writeFileSync(p, value, { mode: 0o600 });
@@ -102,6 +121,7 @@ export const HEADLESS = {
       file("stdin", JSON.stringify({ event: "user", message: { content: `${prompt}\n\n${HOW_TO_ANSWER}` } }) + "\n");
       return [
         ...["--input-format", "stream-json", "--output-format", "stream-json", "--sandbox", "--disable-slash-commands"],
+        ...["--agent", AGY_AGENT],
         ...["--settings", file("settings.json", JSON.stringify(agySettings()))],
         ...["--json-schema", file("schema.json", JSON.stringify(schema(answerId)))],
         ...["--print-timeout", `${Math.ceil(RUN_LIMIT() / 1000)}s`],
