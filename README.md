@@ -226,7 +226,7 @@ For agents and contributors: [docs/reference.md](docs/reference.md) has the MCP 
 
 ## Contributing
 
-Issues and pull requests are welcome. Run `npm test` before a pull request (there's no CI yet). When you report a bug, include your OS, both apps' versions and the output of `npm run doctor`, with tokens, personal paths and project or chat content removed. For a security problem, see [SECURITY.md](SECURITY.md).
+Issues and pull requests are welcome. Run `npm test` before a pull request. GitHub Actions also runs the suite with Node 22 on macOS, Windows and Ubuntu for pull requests and pushes to `main`. When you report a bug, include your OS, both apps' versions and the output of `npm run doctor`, with tokens, personal paths and project or chat content removed. For a security problem, see [SECURITY.md](SECURITY.md).
 
 ## Authors
 

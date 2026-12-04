@@ -253,10 +253,14 @@ export function pathInfo(p) {
   if (!fs.existsSync(dir)) return { path: abs, root, exists: false, git: false };
   if (!inWorkTree(dir)) return { path: abs, root, exists: !!st, git: false, dir };
   const top = git(dir, ["rev-parse", "--show-toplevel"]).trim();
-  // git reports the real path (macOS: /var is /private/var): compare like with like
-  const realDir = fs.realpathSync(dir);
-  const real = st?.isDirectory() ? realDir : path.join(realDir, path.basename(abs));
-  const spec = path.relative(fs.realpathSync(top), real).split(path.sep).join("/") || ".";
+  // git reports the real path (macOS: /var is /private/var): compare like
+  // with like. The native call also expands Windows short names (RUNNER~1),
+  // which the JavaScript one leaves as they are.
+  // Resolve the whole ordinary path: a file's own name can be short too.
+  // Keep file symlinks as entries (including broken ones), not their targets;
+  // a missing file still uses its name under the real parent directory.
+  const real = st && !st.isSymbolicLink() ? fs.realpathSync.native(root) : path.join(fs.realpathSync.native(dir), path.basename(abs));
+  const spec = path.relative(fs.realpathSync.native(top), real).split(path.sep).join("/") || ".";
   const head = headOrEmpty(top);
   return { path: abs, root, exists: !!st, git: true, dir, top, spec, head };
 }
