@@ -1,6 +1,8 @@
 // Hook entry point for both apps (Claude Code and ChatGPT Desktop/Codex share
 // the hook contract: JSON on stdin, exit 0 = carry on).
 //   node src/hook.mjs --app claude|openai --event stop|prompt|listen
+// (and, with the Antigravity App's own contract, --app antigravity --event
+// stop|approve: see below)
 //
 // stop    Stop, sync: in auto mode reviewing every turn, drop the turn's
 //         final message (and what its review is put together from) in the
@@ -29,6 +31,7 @@ import { readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listen
 import { baseline, fingerprint, withinBudget } from "./git.mjs";
 import { autoFor, AUTO_RULES, AUTO_RULES_SHORT, AUTO_RULES_EVERY, AUTO_RULES_EVERY_SHORT, AUTO_REMINDER, REMIND_AFTER, autoGuard, autoJoinWait, standingReviewer, GUARD_HEAD } from "./auto.mjs";
 import { rulesBlock } from "./rules.mjs";
+import { bridgeMessages, messageKey, MCP_NAME } from "./antigravity.mjs";
 
 const args = process.argv.slice(2);
 const opt = (name) => {
@@ -59,10 +62,58 @@ async function readStdin() {
   }
 }
 
+// The Antigravity App's chats (see antigravity.mjs).
+// approve  PreToolUse: the bridge's own tools run without a prompt, the
+//          counterpart of what install.mjs allows in the other two apps (the
+//          user's own rules still win); any other tool is left as it is.
+// stop     Stop: which of the bridge's messages this turn handled. Messages
+//          are put into running turns there, so the chat's transcript tells,
+//          not the time.
+async function antigravityHook() {
+  if (event === "approve") {
+    const { name, args: a } = input.toolCall ?? {};
+    const ours = name === "call_mcp_tool" ? a?.ServerName === MCP_NAME : !!name?.startsWith(`mcp_${MCP_NAME}_`);
+    await answer({ decision: ours ? "auto_approve" : "allow" });
+    process.exit(0);
+  }
+  const id = input.conversationId;
+  // (not idle: a command still runs in the background, and the chat goes on
+  // by itself when it ends)
+  if (event === "stop" && id && input.fullyIdle !== false) {
+    const at = Date.now();
+    const me = { app, id };
+    const behind = fs.existsSync(PENDING_FILE);
+    const open = (readState()?.messages ?? []).filter((m) => sameEndpoint(m.toEndpoint, me) && !m.settledAt && !m.failure && !m.answeredAt && !m.dropped);
+    // a chat that has nothing of the bridge's isn't looked at
+    if (open.length || behind) {
+      const failed = !["NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "TERMINAL_CUSTOM_HOOK", "INJECTED_RESPONSE"].includes(input.terminationReason);
+      const seen = bridgeMessages(input.transcriptPath).filter((m) => behind || open.some((o) => messageKey(o) === m.key));
+      // one it read with bridge_receive isn't in the transcript as a message
+      const fetched = open.filter((m) => m.fetchedAt && m.fetchedAt <= at).map((m) => ({ key: messageKey(m) }));
+      // a message put in too late for this turn starts the next one: without
+      // an answer after it, only a turn that failed is taken to have ended it
+      const handled = [...seen.filter((m) => m.answered || failed), ...fetched].slice(-50);
+      if (handled.length && !failed) writeOutbox("turn_ok", { endpoint: me, at, handled });
+      if (handled.length && failed)
+        writeOutbox("turn_failed", {
+          endpoint: me,
+          at,
+          handled,
+          error: input.terminationReason === "USER_CANCELED" ? "the user stopped it" : (input.terminationReason ?? null),
+          details: input.error || null,
+        });
+      if (handled.length) hookLog({ ended: input.terminationReason ?? null, handled: handled.map((m) => m.key) });
+    }
+  }
+  await answer({});
+  process.exit(0);
+}
+
 const input = await readStdin();
 // diagnostics: with <data dir>/debug-hooks present, log every invocation
 if (fs.existsSync(path.join(DATA_DIR, "debug-hooks")))
   hookLog({ debug: true, session_id: input.session_id ?? null, turn_id: input.turn_id ?? null, keys: Object.keys(input), argv: process.argv.slice(2) });
+if (app === "antigravity") await antigravityHook();
 const endpoint = input.session_id ? { app, id: input.session_id } : null;
 if (!endpoint || !["claude", "openai"].includes(app)) process.exit(0);
 const t0 = Date.now();
@@ -115,7 +166,9 @@ const involved = (state) =>
 
 // a JSON answer on stdout, flushed before exit (a piped stdout over 8 KB
 // would be cut off)
-const answer = (obj) => new Promise((resolve) => process.stdout.write(JSON.stringify(obj), resolve));
+function answer(obj) {
+  return new Promise((resolve) => process.stdout.write(JSON.stringify(obj), resolve));
+}
 
 if (event === "stop") {
   const state = readState();

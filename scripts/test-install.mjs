@@ -26,7 +26,13 @@ fs.writeFileSync(path.join(claudeDir, "settings.json"), JSON.stringify({ permiss
 fs.writeFileSync(path.join(codexDir, "hooks.json"), JSON.stringify({ hooks: { Stop: [{ hooks: [legacyCodexHook] }], UserPromptSubmit: [{ hooks: [movedCodexHook] }], PreToolUse: [{ matcher: "Bash", hooks: [otherCodexHook] }] } }));
 fs.writeFileSync(path.join(codexDir, "config.toml"), 'model = "x"\n');
 
-const env = { ...process.env, CLAUDE_CONFIG_DIR: claudeDir, CODEX_HOME: codexDir };
+// the Antigravity App's settings, as the App leaves them, with what isn't ours
+const appDir = path.join(root, "antigravity");
+const appConfig = { plugins: { other: { enabled: true } }, sidecars: { "other/x": { projectId: "p-other", schemaVersion: 1 } }, userSettings: { themeMode: "DARK" } };
+fs.mkdirSync(path.join(appDir, "projects"), { recursive: true });
+fs.writeFileSync(path.join(appDir, "config.json"), JSON.stringify(appConfig));
+fs.writeFileSync(path.join(appDir, "projects", "mine.json"), JSON.stringify({ id: "mine", name: "agent-review-bridge/wake", note: { sidecarId: "agent-review-bridge/wake" } })); // looks like ours, isn't
+const env = { ...process.env, CLAUDE_CONFIG_DIR: claudeDir, CODEX_HOME: codexDir, AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR: appDir };
 const install = (...a) => execFileSync(process.execPath, [path.resolve(import.meta.dirname, "install.mjs"), ...a], { env, encoding: "utf8" });
 const read = (f) => JSON.parse(fs.readFileSync(f, "utf8"));
 const ours = (h) => h.command.includes("hook.mjs");
@@ -68,7 +74,34 @@ assert.equal(toml.match(/>>> agent-review-bridge/g).length, 1);
 assert.match(toml, /default_tools_approval_mode = "approve"/);
 console.log("install ×2: one copy of each hook, other hooks kept, legacy Codex hook replaced, approvals set");
 
+// the Antigravity App: only when asked for, then kept up to date by every install
+const plugin = path.join(appDir, "plugins", "agent-review-bridge");
+const appNow = () => read(path.join(appDir, "config.json"));
+assert.ok(!fs.existsSync(plugin), "not without --antigravity");
+assert.deepEqual(appNow(), appConfig);
+install("--antigravity");
+const made = { plugin: read(path.join(plugin, "plugin.json")), mcp: read(path.join(plugin, "mcp_config.json")), hooks: read(path.join(plugin, "hooks.json")), sidecar: read(path.join(plugin, "sidecars", "wake", "sidecar.json")) };
+assert.equal(made.plugin.name, "agent-review-bridge");
+assert.deepEqual(made.mcp.mcpServers.bridge.args.slice(1), ["--side", "antigravity"]);
+assert.match(made.hooks["agent-review-bridge"].Stop[0].command, /hook\.mjs" --app antigravity --event stop$/);
+assert.match(made.hooks["agent-review-bridge"].PreToolUse[0].hooks[0].command, /--event approve$/);
+for (const f of [made.sidecar.args[0], made.mcp.mcpServers.bridge.args[0]]) assert.ok(fs.existsSync(f), f);
+assert.deepEqual(appNow(), { ...appConfig, plugins: { ...appConfig.plugins, "agent-review-bridge": { enabled: true } }, sidecars: { ...appConfig.sidecars, "agent-review-bridge/wake": { enabled: true } } });
+// what the App adds of its own stays
+const added = appNow();
+added.sidecars["agent-review-bridge/wake"].projectId = "p-ours";
+fs.writeFileSync(path.join(appDir, "config.json"), JSON.stringify(added));
+fs.writeFileSync(path.join(appDir, "projects", "p-ours.json"), JSON.stringify({ id: "p-ours", name: "agent-review-bridge/wake", sidecar: { sidecarId: "agent-review-bridge/wake" } }));
+fs.writeFileSync(path.join(plugin, "hooks.json"), "{}");
+install();
+assert.deepEqual(read(path.join(plugin, "hooks.json")), made.hooks, "updated by a plain install");
+assert.equal(appNow().sidecars["agent-review-bridge/wake"].projectId, "p-ours");
+console.log("Antigravity App: its plugin only when asked for, then updated by every install; the App's own settings kept");
+
 install("--uninstall");
+assert.ok(!fs.existsSync(plugin));
+assert.deepEqual(appNow(), appConfig);
+assert.deepEqual(fs.readdirSync(path.join(appDir, "projects")), ["mine.json"], "with the project the App made for the sidecar, no other");
 claude = read(path.join(claudeDir, "settings.json"));
 codex = read(path.join(codexDir, "hooks.json"));
 assert.deepEqual(claude, { permissions: { allow: ["Bash(ls:*)"] }, hooks: { Stop: [{ hooks: [otherClaudeHook] }], Notification: [otherNotification] } });

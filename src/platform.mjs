@@ -4,6 +4,7 @@
 // Code 2.1.309 bundled with Claude Desktop). Each lookup has an env override
 // for odd installs.
 
+import { PLUGIN } from "./antigravity.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -171,6 +172,22 @@ export function openChatgpt() {
   if (fakeOpen()) return;
   if (IS_MAC) execFileSync("open", ["-g", "-b", "com.openai.codex"], { stdio: "ignore" });
   else openUrl("codex://");
+}
+
+// The Antigravity App's own settings folder, and the bridge's plugin in it
+// (null: not installed)
+export const antigravityConfigDir = () => process.env.AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR || path.join(home, ".gemini", "config");
+export function antigravityPlugin() {
+  const dir = path.join(antigravityConfigDir(), "plugins", PLUGIN);
+  return fs.existsSync(path.join(dir, "plugin.json")) ? dir : null;
+}
+
+// Start the Antigravity App in the background; the bridge's plugin there then
+// hands over what waits for its chats
+export function openAntigravity() {
+  if (fakeOpen()) return;
+  if (IS_MAC) execFileSync("open", ["-g", "-b", "com.google.antigravity"], { stdio: "ignore" });
+  else openUrl("antigravity://");
 }
 
 // Tests: AGENT_REVIEW_BRIDGE_FAKE_OPEN=1 opens nothing, =fail fails

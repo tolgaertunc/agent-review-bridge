@@ -1,7 +1,8 @@
 // Register the bridge server with both apps (Windows, macOS, Linux). Config
 // files are backed up next to themselves before they are changed.
 //   node scripts/install.mjs            install
-//   node scripts/install.mjs --uninstall
+//   node scripts/install.mjs --antigravity   also the Antigravity App
+//   node scripts/install.mjs --uninstall     from every app
 //
 // - Claude: Claude Code user scope (`claude mcp add-json -s user`), so each
 //   Code session spawns its own server with its own environment.
@@ -16,12 +17,17 @@
 //   that tells whoever waits when an API error (a usage limit) ends a turn.
 //   In both, a SessionStart hook gives auto mode's rules again after a
 //   compaction or a resumed session.
+// - Antigravity App, for Gemini chats there as reviewers: a plugin of the
+//   bridge's own in its settings folder, with the MCP server, the hooks and the
+//   sidecar that hands messages over (src/sidecar.mjs), turned on in its
+//   config.json. Only when asked for; once there, every install updates it.
 // - Cleans up the blocking Codex Stop hook that older versions registered.
 
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { IS_WIN, claudeConfigDir, codexHome, findClaudeCli } from "../src/platform.mjs";
+import { IS_WIN, claudeConfigDir, codexHome, findClaudeCli, antigravityConfigDir, antigravityPlugin } from "../src/platform.mjs";
+import { PLUGIN, MCP_SERVER, SIDECAR } from "../src/antigravity.mjs";
 
 const uninstall = process.argv.includes("--uninstall");
 const server = path.resolve(import.meta.dirname, "../src/server.mjs");
@@ -177,6 +183,62 @@ const CODEX_HOOKS = {
   if (Object.keys(cfg).length) fs.writeFileSync(file, JSON.stringify(cfg, null, 2) + "\n");
   else fs.rmSync(file, { force: true });
   console.log(`${uninstall ? "removed hooks from" : "set hooks in"} ${file}`);
+}
+
+// Antigravity App
+{
+  const dir = antigravityConfigDir();
+  const file = path.join(dir, "config.json");
+  const plugin = path.join(dir, "plugins", PLUGIN);
+  const asked = process.argv.includes("--antigravity");
+  const had = !!antigravityPlugin();
+  // its config.json, changed in one step: the App may be reading it, and
+  // writes it too
+  const change = (edit) => {
+    const cfg = JSON.parse(fs.readFileSync(file, "utf8"));
+    edit(cfg);
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    fs.renameSync(`${file}.tmp`, file);
+  };
+  if (uninstall && had) {
+    // the folder first: while it is there, the App writes its sidecar's entry back
+    fs.rmSync(plugin, { recursive: true, force: true });
+    backup(file);
+    let made = null; // the project the App made for the sidecar
+    if (fs.existsSync(file))
+      change((c) => {
+        made = c.sidecars?.[SIDECAR]?.projectId;
+        delete c.plugins?.[PLUGIN];
+        delete c.sidecars?.[SIDECAR];
+      });
+    const project = typeof made === "string" && path.join(dir, "projects", `${path.basename(made)}.json`);
+    if (project && fs.existsSync(project) && JSON.parse(fs.readFileSync(project, "utf8")).sidecar?.sidecarId === SIDECAR) fs.rmSync(project);
+    console.log(`removed the plugin from the Antigravity App (${plugin})`);
+  } else if (!uninstall && (asked || had) && !fs.existsSync(file)) console.log(`Antigravity App: no settings found (${file}). Open the App once, then run this again.`);
+  else if (!uninstall && (asked || had)) {
+    const put = (name, value) => {
+      const p = path.join(plugin, name);
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, JSON.stringify(value, null, 2) + "\n");
+    };
+    const hook = (event) => ({ type: "command", command: hookCmd("antigravity", event), timeout: 20 });
+    put("plugin.json", { name: PLUGIN, displayName: "Agent Review Bridge", version: "0.1.0", description: "Lets Gemini chats here review the work of Claude Code and ChatGPT chats." });
+    put("mcp_config.json", { mcpServers: { [MCP_SERVER]: { command: process.execPath, args: [server, "--side", "antigravity"] } } });
+    put("hooks.json", { [PLUGIN]: { PreToolUse: [{ matcher: "call_mcp_tool|mcp_.*", hooks: [hook("approve")] }], Stop: [hook("stop")] } });
+    put(path.join("sidecars", path.basename(SIDECAR), "sidecar.json"), {
+      display_name: "Agent Review Bridge",
+      description: "Hands review requests to the chats here that review.",
+      command: process.execPath,
+      args: [path.resolve(import.meta.dirname, "../src/sidecar.mjs")],
+      restart_policy: "on-failure",
+    });
+    backup(file);
+    change((c) => {
+      (c.plugins ??= {})[PLUGIN] = { ...c.plugins[PLUGIN], enabled: true };
+      (c.sidecars ??= {})[SIDECAR] = { ...c.sidecars[SIDECAR], enabled: true };
+    });
+    console.log(`set up in the Antigravity App (${plugin}); it loads by itself, no restart needed`);
+  }
 }
 
 console.log("Restart both apps for the change to take effect.");

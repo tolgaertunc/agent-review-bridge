@@ -8,10 +8,11 @@ import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import { execFileSync, spawnSync } from "node:child_process";
-import { DATA_DIR, OUTBOX_DIR, LISTENERS_DIR, PROTOCOL, readState, activeLinks } from "../src/broker.mjs";
+import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerFile } from "../src/broker.mjs";
 import { readRules, MAX_RULES } from "../src/rules.mjs";
 import { readConfig } from "../src/config.mjs";
-import { IS_WIN, rulesFile, claudeConfigDir, codexHome, findClaudeCli, locateCodexCli } from "../src/platform.mjs";
+import { IS_WIN, rulesFile, claudeConfigDir, codexHome, findClaudeCli, locateCodexCli, antigravityConfigDir, antigravityPlugin } from "../src/platform.mjs";
+import { PLUGIN, SIDECAR } from "../src/antigravity.mjs";
 import { HEADLESS, commandOf } from "../src/headless.mjs";
 
 const asJson = process.argv.includes("--json");
@@ -281,28 +282,56 @@ for (const h of Object.values(HEADLESS)) {
   }
 }
 
+// --------------------------------------------------------- Antigravity App
+const listening = (ep) => {
+  try {
+    return Date.now() - readJson(listenerFile(ep)).beat < 30_000;
+  } catch {
+    return false;
+  }
+};
+{
+  const A = "Antigravity App";
+  const plugin = antigravityPlugin();
+  const again = "Run `node scripts/install.mjs --antigravity` from this checkout.";
+  if (!plugin) ok(A, "plugin", "not set up (optional: `node scripts/install.mjs --antigravity`, to have Gemini chats there review)");
+  else {
+    const files = ["mcp_config.json", "hooks.json", path.join("sidecars", path.basename(SIDECAR), "sidecar.json")];
+    const here = files.every((f) => {
+      try {
+        return fs.readFileSync(path.join(plugin, f), "utf8").includes(JSON.stringify(path.join(root, "src")).slice(1, -1));
+      } catch {
+        return false;
+      }
+    });
+    here ? ok(A, "plugin", plugin) : fail(A, "plugin", `${plugin} is incomplete, or belongs to another checkout`, again);
+    let cfg = {};
+    try {
+      cfg = readJson(path.join(antigravityConfigDir(), "config.json"));
+    } catch {
+      // nothing is on
+    }
+    const on = cfg.plugins?.[PLUGIN]?.enabled && cfg.sidecars?.[SIDECAR]?.enabled;
+    on ? ok(A, "turned on", "plugin and sidecar") : fail(A, "turned on", "the plugin or its sidecar is off in the App's settings", `Turn it on there, or: ${again}`);
+    if (on) listening({ app: "antigravity" }) ? ok(A, "sidecar", "running") : warn(A, "sidecar", "not running", "Normal while the Antigravity App is closed; otherwise turn the plugin off and on in the App's settings.");
+  }
+}
+
 // ------------------------------------------------------------------ links
 {
   const A = "Links";
   const state = readState();
   const links = activeLinks(state);
   if (!links.length) ok(A, "active links", "none");
-  const listening = (ep) => {
-    try {
-      const l = readJson(path.join(LISTENERS_DIR, `${ep.app}-${ep.id.replace(/[^\w.-]/g, "_")}.json`));
-      return Date.now() - l.beat < 30_000;
-    } catch {
-      return false;
-    }
-  };
   for (const l of links) {
     const ends = `${l.primary.app} ${l.primary.id.slice(0, 8)}… → ${l.advisor ? `${l.advisor.app} ${l.advisor.id.slice(0, 8)}…` : "(waiting for join)"}`;
     const problems = [];
     if (l.health && !l.health.ok) problems.push(`last delivery failed: ${l.health.error}`);
     for (const [role, label] of [["primary", "requester"], ["advisor", "reviewer"]])
       if (l[role]?.app === "claude" && !listening(l[role])) problems.push(`Claude ${label} not listening${state?.hosts?.[l[role].id] ? "" : ", and the bridge can't open it (no Claude Desktop id)"}`);
+    if (l.advisor?.app === "antigravity" && !listening(l.advisor)) problems.push("the Antigravity App isn't open");
     problems.length
-      ? warn(A, `${l.id} (${l.mode})`, `${ends}; ${problems.join("; ")}`, "Open the Claude Code session in Claude Desktop (it re-arms on its next turn or start); check ChatGPT Desktop is installed and signed in.")
+      ? warn(A, `${l.id} (${l.mode})`, `${ends}; ${problems.join("; ")}`, "Open the Claude Code session in Claude Desktop (it re-arms on its next turn or start); check ChatGPT Desktop is installed and signed in; open the Antigravity App for a reviewer there.")
       : ok(A, `${l.id} (${l.mode})`, ends);
   }
   const pending = (state?.notes ?? []).filter((n) => !n.deliveredAt).length;

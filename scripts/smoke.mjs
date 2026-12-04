@@ -442,7 +442,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   await call(reviewer, "bridge_advise", { request_id: idIn(q3), decision: "approved" });
   // a join asked for while there is one is a reviewer of its own
   const own = await call(openai, "bridge_review", { reviewer: "join", request: "Goal: trim fields. Step: second opinion." }, meta);
-  assert.match(textOf(own), /is waiting for a reviewer\. In the chat that should review \(either app\)/);
+  assert.match(textOf(own), /is waiting for a reviewer\. In the chat that should review \(any app\)/);
   assert.doesNotMatch(textOf(own), /stays auto mode's reviewer/);
   const second = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-second-opinion", CLAUDE_PROJECT_DIR: repo });
   assert.doesNotMatch(textOf(await call(second, "bridge_link_join", { code: own.structuredContent.joinCode })), /reviewer of that chat's auto mode/);
@@ -534,10 +534,10 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   const listen = (id) => fs.writeFileSync(path.join(dir, "listeners", `claude-${id}.json`), JSON.stringify({ pid: process.pid, startedAt: Date.now(), beat: Date.now() }));
   // Claude → Claude, key moments
   const cw = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-same-worker", CLAUDE_PROJECT_DIR: repo });
-  assert.match(textOf(await call(cw, "bridge_auto", { on: true, reviewer: "join" })), /The first review gives a join code: ask the user to paste it into the chat that should review \(either app\); that chat then stays the reviewer\./);
+  assert.match(textOf(await call(cw, "bridge_auto", { on: true, reviewer: "join" })), /The first review gives a join code: ask the user to paste it into the chat that should review \(any app\); that chat then stays the reviewer\./);
   const threads = made().length;
   const first = await call(cw, "bridge_review", { request: "Goal: trim fields. Step: same-app first." });
-  assert.match(textOf(first), /is waiting for auto mode's reviewer\. In the chat that should review \(either app\), ask it to call bridge_link_join with code [0-9a-f]{6}\./);
+  assert.match(textOf(first), /is waiting for auto mode's reviewer\. In the chat that should review \(any app\), ask it to call bridge_link_join with code [0-9a-f]{6}\./);
   assert.equal(made().length, threads, "no ChatGPT chat made");
   const cr = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-same-reviewer", CLAUDE_PROJECT_DIR: repo });
   assert.match(textOf(await call(cr, "bridge_link_join", { code: first.structuredContent.joinCode })), /This chat is now the reviewer of that chat's auto mode/);
@@ -553,7 +553,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   await call(cw, "bridge_auto", { on: false });
   // Claude → Claude, every turn: the code at once, no ChatGPT chat made
   const on = textOf(await call(cw, "bridge_auto", { on: true, every_turn: true, reviewer: "join" }));
-  assert.match(on, /It needs a reviewer: ask the user to paste this into the chat that should review \(either app\): "join the agent-review-bridge link with code ([0-9a-f]{6})"/);
+  assert.match(on, /It needs a reviewer: ask the user to paste this into the chat that should review \(any app\): "join the agent-review-bridge link with code ([0-9a-f]{6})"/);
   assert.equal(made().length, threads + 1, "only the second opinion's chat was made");
   assert.match(textOf(await call(cr, "bridge_link_join", { code: on.match(/code ([0-9a-f]{6})/)[1] })), /reviewer of that chat's auto mode/);
   const bind = await receiveUntil(cr, undefined, /reviewer of a Claude Code chat in auto mode that reviews every turn[\s\S]*answer it approved/);

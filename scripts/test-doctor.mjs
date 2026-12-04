@@ -14,6 +14,7 @@ const env = {
   ...process.env,
   CLAUDE_CONFIG_DIR: path.join(root, "claude"),
   CODEX_HOME: path.join(root, "codex"),
+  AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR: path.join(root, "antigravity"),
   AGENT_REVIEW_BRIDGE_DIR: path.join(root, "data"),
   AGENT_REVIEW_BRIDGE_PORT: "7489",
   AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(root, "config"),
@@ -62,6 +63,21 @@ if (findCodexCli()) {
   assert.match(d.get("ChatGPT Desktop", "sessionStart hook").detail, /untrusted|modified/);
   console.log(`doctor 2 installed: Claude side clean; Codex hooks flagged as "${stop.detail}"`);
 } else console.log("doctor 2 installed: Claude side clean (no codex here, trust not checked)");
+
+// the Antigravity App: nothing to fix when it isn't set up; set up, its parts
+// are checked
+assert.equal(d.get("Antigravity App", "plugin").status, "ok");
+const appDir = env.AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR;
+fs.mkdirSync(appDir);
+fs.writeFileSync(path.join(appDir, "config.json"), "{}");
+execFileSync(process.execPath, [path.resolve(import.meta.dirname, "install.mjs"), "--antigravity"], { env, stdio: "ignore" });
+d = doctor();
+assert.deepEqual(["plugin", "turned on", "sidecar"].map((n) => d.get("Antigravity App", n).status), ["ok", "ok", "warn"], "the App isn't open here");
+fs.writeFileSync(path.join(appDir, "config.json"), "{}");
+fs.writeFileSync(path.join(appDir, "plugins", "agent-review-bridge", "hooks.json"), "{}");
+d = doctor();
+assert.deepEqual(["plugin", "turned on"].map((n) => d.get("Antigravity App", n).status), ["fail", "fail"]);
+console.log("doctor 3 the Antigravity App: optional; set up, its plugin, its setting and its sidecar are checked");
 
 execFileSync(process.execPath, [path.resolve(import.meta.dirname, "install.mjs"), "--uninstall"], { env, stdio: "ignore" });
 try {

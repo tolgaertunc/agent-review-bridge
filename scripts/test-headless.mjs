@@ -327,7 +327,7 @@ console.log("1 a Gemini reviewer, from either side: one round and the next in th
     assert.equal((await answerTo(one.is.id)).decision, "approved");
     // refused with nothing made
     const links = Object.keys(state().links).length;
-    for (const args of [{ reviewer: "gemini", model: "gemini-9" }, { reviewer: "gemini", thread_id: "x" }, { reviewer: "openai", also: [{ reviewer: "gemini", model: "gemini-9" }] }]) assert.match((await tool("bridge_review", { request: "x", paths: [repo], ...args })).text, /^Nothing was sent: (Gemini: model "gemini-9" isn't one it offers|thread_id names a ChatGPT chat)/);
+    for (const args of [{ reviewer: "gemini", model: "gemini-9" }, { reviewer: "gemini", thread_id: "x" }, { reviewer: "openai", also: [{ reviewer: "gemini", model: "gemini-9" }] }]) assert.match((await tool("bridge_review", { request: "x", paths: [repo], ...args })).text, /^Nothing was sent: (Gemini: model "gemini-9" isn't one it offers|thread_id names a chat in an app)/);
     assert.match((await tool("bridge_auto", { on: true, also: [{ reviewer: "gemini", model: "gemini-9" }] })).text, /^Nothing changed: Gemini: model "gemini-9"/);
     assert.equal(Object.keys(state().links).length, links);
     assert.ok(!auto()?.on);
