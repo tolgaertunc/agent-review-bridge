@@ -5,6 +5,8 @@ There are no tagged releases yet; the history below is by pull request on `main`
 ## Unreleased
 
 - The README is rewritten for first-time users; the tools, internals and detailed limits move to [docs/reference.md](docs/reference.md).
+- Gemini can review, for either app, alone or as one of several reviewers. The bridge runs it through Google's Antigravity CLI (`agy`), read-only, with web search on by default (`geminiWebSearch`).
+- Gemini chats in the Antigravity App: as reviewers (one the bridge makes, read-only, or an open one by its id), and as working chats that ask ChatGPT or Claude for reviews, once or in auto mode. Set up with `node scripts/install.mjs --antigravity`.
 
 ## 2026-11-30: several reviewers and busy Claude sessions (#27, #31)
 
