@@ -1,8 +1,8 @@
 # agent-review-bridge
 
-**Let Claude Code and Codex review each other's work, in the desktop chats you already use.**
+**Let Claude Code, Codex and Gemini review each other's work, in the desktop chats you already use.**
 
-Ask for a second opinion on a plan or a change, or keep the same reviewer for a whole task. The reviewer reads the changes in your folders, and its verdict comes back into the working chat, where the agent fixes what holds up and asks again. Both sides are ordinary chats in Claude Desktop and ChatGPT Desktop, on your own subscriptions: no API keys, and you can read the whole exchange in either app.
+Ask for a second opinion on a plan or a change, or keep the same reviewer for a whole task. The reviewer reads the changes in your folders, and its verdict comes back into the working chat, where the agent fixes what holds up and asks again. Both sides are ordinary chats in Claude Desktop and ChatGPT Desktop, and optionally the Antigravity App for Gemini, on your own subscriptions: no API keys, and you can read the whole exchange in each app. Gemini can also review without a chat, run by the bridge through Google's Antigravity CLI.
 
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue) ![Node 22+](https://img.shields.io/badge/node-22%2B-green) ![macOS | Windows](https://img.shields.io/badge/platform-macOS%20%7C%20Windows-lightgrey) ![Status: beta](https://img.shields.io/badge/status-beta-orange)
 
@@ -17,9 +17,9 @@ flowchart LR
     R -- "[APPROVED]" --> W
 ```
 
-Either app can write or review: swap the two and it works the same way.
+Either app can write or review: swap the two and it works the same way. Gemini joins as a reviewer for either, and a Gemini chat in the Antigravity App can write and ask Codex or Claude for reviews too; see [Gemini](#gemini-as-a-reviewer).
 
-> **Status: beta.** One-off reviews and auto mode were tested with the real apps on macOS and Windows, in both directions (October-November 2026). The Codex side works through parts of ChatGPT Desktop that an app update can change; see [Compatibility](#compatibility).
+> **Status: beta.** One-off reviews and auto mode were tested with the real apps on macOS and Windows, in both directions (October-November 2026). Gemini, both through its CLI and in the Antigravity App, was tested on macOS in December 2026. The Codex side works through parts of ChatGPT Desktop that an app update can change; see [Compatibility](#compatibility).
 
 ## Ways to work
 
@@ -30,7 +30,7 @@ Either app can write or review: swap the two and it works the same way.
 | **Auto mode** | *"Work with Codex on this."* | One reviewer chat for the whole task. The agent decides when to ask, at the moments that matter; a hook at the end of each turn catches changes it left unreviewed. |
 | **Auto mode, every turn** | *"Auto mode, every turn."* | Every finished turn is reviewed, enforced by the apps' hooks rather than left to the agent: when a turn ends, the bridge sends it to the reviewer, whatever the agent did. Only "changes requested" interrupts the agent. |
 
-From Codex, say the same with Claude: *"work with Claude on this"*.
+From Codex, say the same with Claude: *"work with Claude on this"*. Gemini can review in any of these (*"have Gemini review this change"*), and a Gemini chat in the Antigravity App can ask Codex or Claude, except for every turn.
 
 ## Why
 
@@ -39,11 +39,11 @@ From Codex, say the same with Claude: *"work with Claude on this"*.
 - **The loop runs itself:** the verdict comes back into the working chat on its own; the agent fixes, pushes back with reasons where it disagrees, and asks again.
 - **Your subscriptions, your machine:** no API keys and no extra service; the bridge runs locally.
 
-**Why not another tool?** Headless CLI wrappers run the reviewer in a background process and hand you its output. Here the reviewer is a chat you can see and steer, it keeps its context across rounds, and in auto mode the agent asks for reviews itself at the moments that matter.
+**Why not another tool?** Headless CLI wrappers run the reviewer in a background process and hand you its output. Here the reviewer is usually a chat you can see and steer, it keeps its context across rounds, and in auto mode the agent asks for reviews itself at the moments that matter. (Gemini can also run that way, through its CLI, when you don't need its chat.)
 
 ## Quick start
 
-You need Node.js 22 or newer, git, and both desktop apps on the same computer, signed in: Claude Desktop with its Code tab, and ChatGPT Desktop with Codex.
+You need Node.js 22 or newer, git, and both desktop apps on the same computer, signed in: Claude Desktop with its Code tab, and ChatGPT Desktop with Codex. Gemini is optional and set up apart: see [Gemini as a reviewer](#gemini-as-a-reviewer) and [A Gemini chat in the Antigravity App](#a-gemini-chat-in-the-antigravity-app).
 
 1. **Install:**
 
@@ -59,7 +59,7 @@ You need Node.js 22 or newer, git, and both desktop apps on the same computer, s
 4. **Check the setup:** `npm run doctor`. It checks both apps' setup, including whether ChatGPT trusts the hooks, and prints a fix for each problem. It doesn't change your app settings.
 5. **Try it.** In a Claude Code chat in one of your projects, with some uncommitted changes, say *"Use agent-review-bridge to ask Codex to review my uncommitted changes."* The bridge makes a Codex chat in ChatGPT Desktop (in the background), and its verdict arrives in your Claude chat as a new turn.
 
-To remove it: `node scripts/install.mjs --uninstall`, then restart both apps.
+To remove it: `node scripts/install.mjs --uninstall`, then restart the apps.
 
 <details>
 <summary><b>What the installer changes</b></summary>
@@ -68,24 +68,26 @@ At user level, so it covers every project:
 
 - Claude Code: adds the bridge's MCP server (`claude mcp add-json -s user`), adds its hooks to `~/.claude/settings.json`, and allows the bridge's own tools there without a permission prompt (a chat woken by the bridge can't wait for a click).
 - ChatGPT Desktop: adds the MCP server to `~/.codex/config.toml`, its tools approved by default for the same reason, and its hooks to `~/.codex/hooks.json`.
+- The Antigravity App, only with `--antigravity`: adds the bridge's plugin (its MCP server, hooks and a sidecar) under `~/.gemini/config/plugins/agent-review-bridge/` and enables it in the App's `config.json`. The headless Gemini reviewer needs no install.
 - Before it edits `settings.json`, `config.toml` or `hooks.json`, it saves a copy next to each (`*.bak-<time>`). Your other settings and hooks stay as they are. The hooks point at this folder: re-run the installer if you move it.
 
 </details>
 
-**Where your code goes:** the bridge runs on your computer (a small local service on `127.0.0.1`). The review request, and whatever the reviewer reads from your folders, go to the reviewer's vendor: OpenAI when Codex reviews, Anthropic when Claude does.
+**Where your code goes:** the bridge runs on your computer (a small local service on `127.0.0.1`). The review request, and whatever the reviewer reads from your folders, go to the reviewer's vendor: OpenAI when Codex reviews, Anthropic when Claude does, Google when Gemini does.
 
-**Terms of use:** the bridge works through your own accounts in the official apps. Check OpenAI's and Anthropic's terms for your plan yourself; using the bridge is your own responsibility.
+**Terms of use:** the bridge works through your own accounts in the official apps. Check OpenAI's, Anthropic's and, if you use Gemini, Google's terms for your plan yourself; using the bridge is your own responsibility.
 
 ## More things to say
 
 - *"…with gpt-6.1-sol, high effort."* Picks the model and effort of a new Codex reviewer chat (checked against the models your ChatGPT Desktop offers).
+- *"…and Gemini Neon high as a second reviewer."* Adds Gemini, run by the bridge; *"…in the Antigravity App"* makes it a chat there instead.
 - *"Use the same Codex chat as last time."* The review continues there, with its earlier context.
 - *"Auto mode, and I want two approvals: GPT and another Claude chat."* Keeps several reviewers; the work is approved only once all approve (see [Several reviewers](#several-reviewers)).
 - *"Read my Codex chat 'Release checklist'."* Reads a chat of the other app on this computer, by its name; no review needed.
 - *"Stop the reviews."* Turns auto mode off and closes any review still open. A review not handed to the reviewer yet is never sent.
 - **Join codes:** from Codex, or to use a chat you already have as the reviewer, ask for a join code and paste it into the chat that should review: *"join the agent-review-bridge link with code 3fa9c1"*. The reviewer can also be another chat of the same app, for a second model or a fresh context.
 
-To see the whole exchange, open the reviewer's chat: requests arrive there starting with `CLAUDE:` or `CODEX:`.
+To see the whole exchange, open the reviewer's chat: requests arrive there starting with `CLAUDE:`, `CODEX:` or `GEMINI:`.
 
 ## How reviews work
 
@@ -112,7 +114,7 @@ Nits (optional, don't block approval):
 
 For working with a second model throughout a task, without reviewing every small step. Turn it on in a chat (*"work with Codex on this"*, or `bridge_auto`) and the agent asks for reviews itself: before settling a direction, when the direction changes, when a step is done and before committing it, when stuck, before anything hard to undo, and before saying the work is done.
 
-- **One reviewer chat for the whole task,** so it remembers what was agreed. From Claude, the bridge makes a Codex chat at the first review. From Codex, the default is a join code for the chat that should review; you can also ask the bridge to make a Codex reviewer chat.
+- **One reviewer chat for the whole task,** so it remembers what was agreed. From Claude, the bridge makes a Codex chat at the first review. From Codex, the default is a join code for the chat that should review; you can also ask the bridge to make a Codex reviewer chat. From a Gemini chat in the Antigravity App it works as from Claude. Gemini can be the reviewer too, through its CLI or as a chat in the App.
 - **The end-of-turn check:** if the agent tries to end a turn with changes its reviewer hasn't approved, the check pauses it once for those changes and asks it to request a review or explain why it's stopping.
 - **A channel between the two chats** for questions between reviews; a message from the reviewer wakes a Claude chat.
 - Say "auto mode off" to stop; turning it on again starts fresh, with a new reviewer chat.
@@ -121,7 +123,7 @@ For working with a second model throughout a task, without reviewing every small
 <summary><b>Auto mode in detail</b></summary>
 
 - **The standing instruction** is given in full when auto mode is turned on and again after a compaction, and in short with each prompt. Small edits and questions go into the next review.
-- **The reviewer chat:** from Claude it is a Codex chat the bridge makes at the first review, or one you name. From Codex the default is a join code, because the bridge can't make a Claude chat. Either app can take the code, so the reviewer can also be another chat of the same app. From either app, `reviewer: "openai"` makes a Codex reviewer with your choice of `model` and `effort`, or `thread_id` picks an existing one. If the reviewer chat is gone or you want another, say so: the next review gets a new one, and what was approved stays.
+- **The reviewer chat:** from Claude it is a Codex chat the bridge makes at the first review, or one you name. From Codex the default is a join code, because the bridge can't make a Claude chat. Either app can take the code, so the reviewer can also be another chat of the same app. From either app, `reviewer: "openai"` makes a Codex reviewer with your choice of `model` and `effort`, or `thread_id` picks an existing one. `reviewer: "gemini"` makes Gemini the reviewer, run by the bridge, and `reviewer: "antigravity"` a Gemini chat in the Antigravity App, new or by its id. If the reviewer chat is gone or you want another, say so: the next review gets a new one, and what was approved stays.
 - **The reviewer watches the direction too:** besides the code, it says when the plan or scope looks wrong.
 - **The end-of-turn check** never pauses while a review is waiting, nor twice for the same changes. It backs up the instruction; it isn't a lock.
 - **A gentle reminder** comes after five of your messages without a review.
@@ -134,7 +136,7 @@ For working with a second model throughout a task, without reviewing every small
 
 ### Several reviewers
 
-For critical work you can ask for more than one approval: *"auto mode, with a second reviewer"*, or for a single review *"have this reviewed by two ChatGPT chats, gpt-6-astra and gpt-6.1-sol"*. Auto mode keeps up to three extra reviewers besides its own (`bridge_auto` with `also`); each one is a ChatGPT chat the bridge makes at the first review (or one you name with `thread_id`), or the chat that joins with a code, in either app. A one-off review names them the same way (`bridge_review` with `also`).
+For critical work you can ask for more than one approval: *"auto mode, with a second reviewer"*, or for a single review *"have this reviewed by two ChatGPT chats, gpt-6-astra and gpt-6.1-sol"*. Auto mode keeps up to three extra reviewers besides its own (`bridge_auto` with `also`); each one is a ChatGPT chat the bridge makes at the first review (or one you name with `thread_id`), Gemini (run by the bridge, or a chat in the Antigravity App), or the chat that joins with a code, in any app. A one-off review names them the same way (`bridge_review` with `also`).
 
 Every review then goes to all of them, each on its own. It is approved, and its paths with it, only once all of them approve: one approval never lets the work go on. Their answers arrive together, as one result, once the last one is in. The next round (`round_of`) goes to all of them again, since the work changed, and each one is told what the others said, so it can agree or push back. A reviewer that can't answer, or stops reviewing, counts as no answer: nothing is approved, and the agent can ask all of them again once. While auto mode has extra reviewers, only an approval from all of them counts: the agent can still consult one chat on its own, but that answer approves nothing. An approval covers the files as they were when the review was asked: a path that changed while the request was being put together is named as not verified and isn't approved, and the agent checks the files are unchanged before it relies on the approval. A change made and undone while the reviewers read the files can escape them, as with one reviewer: the agent is told not to change the reviewed files until the answers arrive. Extra reviewers work with the reviews the agent asks for at the moments that matter; not yet with [every turn](#every-turn) reviewed on its own.
 
@@ -205,6 +207,8 @@ A Claude Code session that is only busy isn't closed: still in a turn the bridge
 
 For a review the agent asks for, if the Claude reviewer hasn't picked up its request after 30 minutes and is neither listening nor still considered busy, you're told. A single-reviewer request is taken back; with several reviewers the group stays open and you get a warning. You can open the reviewer or cancel with `bridge_unlink`, which closes that chat's other open reviews too. Auto mode's every-turn reviews wait for their reviewer instead.
 
+The same goes for the Antigravity App when a Gemini chat there should get a request; Gemini run through its CLI needs no app.
+
 Messages the bridge sends on its own don't ask. A message for a closed Claude session waits until you open it. Auto mode's review of a turn waits while ChatGPT is closed and goes once it's open (or, with `"openClosedApps": "always"`, opens it). The bridge's other messages to Codex start ChatGPT Desktop with its wake link.
 
 ## Privacy and safety
@@ -212,15 +216,15 @@ Messages the bridge sends on its own don't ask. A message for a closed Claude se
 - **What is sent:** the agent's review request (or, when every turn is reviewed, your message for that turn and the agent's final answer), and whatever the reviewer reads from your folders. It goes to the reviewer's vendor. `include_diff` also pastes the changes into the request, for a reviewer that can't read the paths. A Gemini reviewer's request and what it reads go to Google, under your Antigravity account's data settings. The request and the answer of a run lie in a folder only you can read (`runs` in the bridge's state folder) until the answer is taken in.
 - **Secret paths are filtered by name:** file lists, diffs and commands exclude paths matching patterns such as `.env*`, key and certificate extensions, `*secret*`, `*credential*`, `.netrc`, `.npmrc`, and folders such as `secrets/`, `.ssh/`, `.aws/`; the reviewer is told not to open them. In git folders these patterns are case-sensitive, so names such as `.ENV` or `ID_RSA` can still be included. Outside git the matching ignores case. This is no content scan: a secret inside another file, in the agent's request, in your messages or in an agent's answer is sent as it is.
 - **The other agent can't give orders:** its messages are marked as agent messages, not user instructions, and can't authorize anything.
-- **Reviewer chats the bridge creates in Codex run read-only.** A chat that joins with a code keeps its own permissions; it is told not to act on the project.
+- **Reviewer chats the bridge creates run read-only:** in Codex through its sandbox; in the Antigravity App through permission rules, as far as the App allows (see [A Gemini chat in the Antigravity App](#a-gemini-chat-in-the-antigravity-app)). Gemini run through its CLI gets read-only settings of its own. A chat that joins with a code keeps its own permissions; it is told not to act on the project.
 - **Reading a chat sends it to the reader's vendor.** Agents are told to read only a chat you asked for, and chats that review for another chat can't read chats (`"readChatsInReviewers": "allow"` in `config.json` changes that).
 - **Local only:** the bridge's broker listens on `127.0.0.1` and requires a token. Its state lives in your user folder; old messages are pruned after a day (read) or a week.
 
 ## Compatibility
 
-- **Apps:** Claude Desktop (its Code tab) and Codex in ChatGPT Desktop, on macOS and Windows.
+- **Apps:** Claude Desktop (its Code tab) and Codex in ChatGPT Desktop, on macOS and Windows. Optionally the Antigravity App for Gemini chats, checked on macOS only.
 - **CLIs:** the Claude Code CLI uses the same setup and should work, but hasn't been tested; the bridge can reopen only sessions that run in Claude Desktop. The Codex CLI isn't supported: messages for the Codex side wake ChatGPT Desktop, not a terminal.
-- **Gemini:** a reviewer run by the bridge needs Google's Antigravity CLI (`agy`); a Gemini chat in the Antigravity App was checked on macOS only (see [A Gemini chat in the Antigravity App](#a-gemini-chat-in-the-antigravity-app)).
+- **Gemini:** a reviewer run by the bridge needs Google's Antigravity CLI (`agy`), checked on macOS. The Antigravity App side relies partly on things the App doesn't document (see [A Gemini chat in the Antigravity App](#a-gemini-chat-in-the-antigravity-app)), so an App update can affect it.
 - **The Codex side** uses the Codex App Server bundled with ChatGPT Desktop, which OpenAI documents as experimental. Delivering a message also uses the app's own thread queue and its `codex://threads/wake/<id>` link, and the notice that a reviewer may be waiting for your approval reads the app's local rollout records. These aren't public interfaces, so a ChatGPT Desktop update can affect the bridge.
 
 ## Troubleshooting
@@ -229,7 +233,9 @@ Run `npm run doctor` first; it prints a fix for each problem it finds.
 
 - **Codex never reviews anything:** its hooks may be untrusted. Restart ChatGPT Desktop normally, with its window open, trust the hooks, and run `doctor`.
 - **"Claude session isn't listening":** open that Claude Code session in Claude Desktop; it picks up waiting messages when it starts.
-- **Nothing happens after an update:** re-run `node scripts/install.mjs` and restart both apps.
+- **Nothing happens after an update:** re-run `node scripts/install.mjs` (with `--antigravity` if you use the App) and restart the apps.
+- **Gemini isn't found:** install the Antigravity CLI and sign in once, or set `AGENT_REVIEW_BRIDGE_AGY_BIN`; `doctor` shows which one is used.
+- **A Gemini chat in the App never answers:** run `node scripts/install.mjs --antigravity` and restart the App; `doctor` checks its plugin and sidecar.
 - **The installer can't find the Claude Code CLI:** it prints the `claude mcp add-json` command to run yourself, or set `AGENT_REVIEW_BRIDGE_CLAUDE_BIN` and run it again.
 - **The bundled `codex` isn't found:** set `AGENT_REVIEW_BRIDGE_CODEX_BIN` to ChatGPT Desktop's own `codex`; `doctor` shows which one is used.
 
@@ -245,8 +251,9 @@ Other settings: `AGENT_REVIEW_BRIDGE_AGY_BIN` (Antigravity CLI), `AGENT_REVIEW_B
 - **A Claude Code session can only be woken while it is open in Claude Desktop;** messages for a closed one wait until it opens. Its listener runs for up to 12 hours at a time and re-arms with every turn or session start. After an API error ends a Claude turn, a waiting message arrives with your next prompt.
 - **From Codex, a Claude reviewer joins with a code,** since the bridge can't create a Claude chat or pick its model. A Claude reviewer in its default permission mode may ask you to approve the `git` command each review gives; until you do, the review waits (you're told).
 - **Either chat may compact its context.** Requests carry what the reviewer needs, and a reviewer gets its waiting reviews back when its session starts again. A reviewer that loses track ends its turn without an answer; the requester is told and can ask again.
-- **After an update, quit and reopen both apps.** An app still running the old version is refused by the new one, with a note to restart it.
+- **After an update, quit and reopen the apps.** An app still running the old version is refused by the new one, with a note to restart it.
 - **Reading chats** covers only the other app's chats stored on this computer (not chatgpt.com or claude.ai chats, nor cloud sessions) and finds them by name or id rather than by their text. Codex chats are read through the Codex App Server; Claude Code sessions from their transcript files, whose format isn't documented.
+- **Gemini in the Antigravity App** can't review every turn on its own as a working chat, gets no bridge notes with your next prompt (the App has no prompt hook), can't read chats, and has to name its folders. A chat stopped by hand in the App, and the App with its terminal sandbox off, weren't checked live.
 - More detailed limits (the state file on Windows, very large repositories, reading long sessions) are in the [reference](docs/reference.md#detailed-limits).
 
 </details>
@@ -257,7 +264,7 @@ For agents and contributors: [docs/reference.md](docs/reference.md) has the MCP 
 
 ## Contributing
 
-Issues and pull requests are welcome. Run `npm test` before a pull request. GitHub Actions also runs the suite with Node 22 on macOS, Windows and Ubuntu for pull requests and pushes to `main`. When you report a bug, include your OS, both apps' versions and the output of `npm run doctor`, with tokens, personal paths and project or chat content removed. For a security problem, see [SECURITY.md](SECURITY.md).
+Issues and pull requests are welcome. Run `npm test` before a pull request. GitHub Actions also runs the suite with Node 22 on macOS, Windows and Ubuntu for pull requests and pushes to `main`. When you report a bug, include your OS, the apps' versions and the output of `npm run doctor`, with tokens, personal paths and project or chat content removed. For a security problem, see [SECURITY.md](SECURITY.md).
 
 ## Authors
 
