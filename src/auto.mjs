@@ -88,7 +88,7 @@ export const GUARD_HEAD = "[AGENT-REVIEW-BRIDGE] Auto mode";
 // ChatGPT that is a Claude chat by default; from Claude a code is only asked
 // for to take any chat (reviewer='join').
 export const autoJoinWait = (linkId, code, app) =>
-  `${GUARD_HEAD}: review ${linkId} is waiting for ${app === "claude" ? "the chat that should review (either app)" : "a chat in the other app"} to join with its code ${code}. ` +
+  `${GUARD_HEAD}: review ${linkId} is waiting for ${app === "claude" ? "the chat that should review (any app)" : "a chat in the other app"} to join with its code ${code}. ` +
   "Remind the user to paste it there (\"join the agent-review-bridge link with code " + code + "\"), and don't ask for another review. " +
   "If you are waiting for the user's answer or have to stop for another reason, you can stop now.";
 

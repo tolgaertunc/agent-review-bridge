@@ -4,6 +4,7 @@
 // Code 2.1.309 bundled with Claude Desktop). Each lookup has an env override
 // for odd installs.
 
+import { PLUGIN } from "./antigravity.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -78,6 +79,13 @@ export function findClaudeCli() {
   const bundled = IS_WIN ? path.join(winAppData(), "Claude", "claude-code") : IS_MAC ? path.join(macAppSupport, "Claude", "claude-code") : null;
   const file = IS_MAC ? path.join("claude.app", "Contents", "MacOS", "claude") : exe("claude");
   return onPath("claude") ?? (bundled && newestIn(bundled, 2, file)) ?? process.env.CLAUDE_CODE_EXECPATH ?? null;
+}
+
+// Google's Antigravity CLI, for Gemini reviewers (see headless.mjs). An app
+// started from the desktop may not have its folder on PATH.
+export function findAgyCli() {
+  if (process.env.AGENT_REVIEW_BRIDGE_AGY_BIN) return firstExisting([process.env.AGENT_REVIEW_BRIDGE_AGY_BIN]);
+  return onPath("agy") ?? firstExisting([path.join(home, ".local", "bin", exe("agy")), IS_WIN && path.join(winLocalAppData(), "agy", "bin", "agy.exe")]);
 }
 
 // Codex CLI bundled with ChatGPT Desktop (the app server API we drive), and
@@ -164,6 +172,22 @@ export function openChatgpt() {
   if (fakeOpen()) return;
   if (IS_MAC) execFileSync("open", ["-g", "-b", "com.openai.codex"], { stdio: "ignore" });
   else openUrl("codex://");
+}
+
+// The Antigravity App's own settings folder, and the bridge's plugin in it
+// (null: not installed)
+export const antigravityConfigDir = () => process.env.AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR || path.join(home, ".gemini", "config");
+export function antigravityPlugin() {
+  const dir = path.join(antigravityConfigDir(), "plugins", PLUGIN);
+  return fs.existsSync(path.join(dir, "plugin.json")) ? dir : null;
+}
+
+// Start the Antigravity App in the background; the bridge's plugin there then
+// hands over what waits for its chats
+export function openAntigravity() {
+  if (fakeOpen()) return;
+  if (IS_MAC) execFileSync("open", ["-g", "-b", "com.google.antigravity"], { stdio: "ignore" });
+  else openUrl("antigravity://");
 }
 
 // Tests: AGENT_REVIEW_BRIDGE_FAKE_OPEN=1 opens nothing, =fail fails

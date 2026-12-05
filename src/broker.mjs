@@ -10,7 +10,8 @@
 // ingests. A link is one review: the chat that asks for it (the primary) and
 // the chat that answers it (the field `advisor`, a name kept from the advisor
 // mode the bridge once had); endpoints are
-// { app: "claude"|"openai", id: Claude session id | Codex thread id }.
+// { app: "claude"|"openai"|"antigravity", id: Claude session id | Codex thread
+// id | Antigravity conversation id }.
 
 import http from "node:http";
 import fs from "node:fs";
@@ -18,11 +19,14 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { dataDir, openUrl, claudeSessionUrl, chatgptRunningAsync } from "./platform.mjs";
+import { dataDir, openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync } from "./platform.mjs";
 import { autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { readConfig } from "./config.mjs";
 import { MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
 import { minimalTurnRequest } from "./request.mjs";
+import { HEADLESS, RUN_LIMIT } from "./headless.mjs";
+import { rulesBlock } from "./rules.mjs";
+import { messageKey } from "./antigravity.mjs";
 
 export { MAX_TEXT, REVIEWER_ROLE };
 
@@ -36,13 +40,19 @@ export const EVENTS_FILE = path.join(DATA_DIR, "events.jsonl");
 export const OUTBOX_DIR = path.join(DATA_DIR, "outbox");
 export const LISTENERS_DIR = path.join(DATA_DIR, "listeners");
 export const TURNS_DIR = path.join(DATA_DIR, "turns"); // per-chat turn baseline (git) for diffs
+const RUNS_DIR = path.join(DATA_DIR, "runs"); // a folder per run of a reviewer the bridge runs itself
 const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 24);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 28);
 
 export const SIDES = ["claude", "openai"];
+// Chats a listener hands their messages to, and whose hooks report the end of
+// their turns: a Claude session's own background hook, or, for all of the
+// Antigravity App's chats, one process the App runs (see antigravity.mjs).
+// (A ChatGPT thread is followed through the app itself.)
+const LISTENS = { claude: "Claude Desktop", antigravity: "Antigravity" };
 // Claude Desktop's session ids, as claude://code/continue?session= accepts them
 export const HOST_ID = /^local_[A-Za-z0-9-]{1,64}$/;
 const MAX_PROMPT = 6_000;
@@ -88,6 +98,9 @@ const deadlineMs = () => Number(process.env.AGENT_REVIEW_BRIDGE_TEST_DEADLINE_MS
 // read in a child process, so the broker's own loop never waits on it)
 const jobBudget = () => Number(process.env.AGENT_REVIEW_BRIDGE_TEST_JOB_BUDGET) || 60_000;
 const TURN_JOB = fileURLToPath(new URL("./turnjob.mjs", import.meta.url));
+const HEADLESS_RUN = fileURLToPath(new URL("./headlessrun.mjs", import.meta.url));
+// a run that never started is started again at most this often
+const RUN_TRIES = 3;
 // how often one turn's review is sent again after its reviewer couldn't
 // answer it; a reviewer that was only unavailable for a while (a usage limit,
 // an overload, a delivery that failed) doesn't use up a try, and is given
@@ -159,6 +172,22 @@ function pendingRmFault() {
   if (faults[name]?.v !== v) faults[name] = { v, left: Number(v) || 0 };
   if (faults[name].left-- > 0) throw Object.assign(new Error("removal refused (test)"), { code: "EPERM" });
 }
+// (tests: AGENT_REVIEW_BRIDGE_TEST_RUN_DIES makes the owner die right
+// "before" or "after" it starts a reviewer's run, or once it has "given up"
+// on one that never started)
+function runFault(when) {
+  if (process.env.AGENT_REVIEW_BRIDGE_TEST_RUN_DIES === when) process.exit(9);
+}
+const GIVEN_UP = "given up"; // in a run's claim: an owner took it, nothing was started
+const onlyReviews = (e) => `the ${HEADLESS[e.app].name} reviewer only answers review requests, not messages: put it in the next round (bridge_review)`;
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM"; // there, but not ours to signal
+  }
+}
 // (tests: AGENT_REVIEW_BRIDGE_TEST_READ_FAIL, a list of file names such as
 // "state.json.pending", makes reading them fail as if another program had
 // them open)
@@ -204,7 +233,7 @@ const READ_OPS = new Set(["status", "ping", "report", "read_chat_allowed", "reac
 const WAIT_OPS = new Set(["status", "ping", "report"]);
 // what a receive changes on a message (its own marks, and a notice it takes
 // back): put back as it was when its save keeps nothing
-const RECEIVE_MARKS = ["readAt", "wokenAt", "dropped", "dispatch"];
+const RECEIVE_MARKS = ["readAt", "wokenAt", "fetchedAt", "dropped", "dispatch"];
 const CANT_WRITE = "The bridge can't write its state right now (another program has its files open), so nothing was done. Try again in a moment.";
 const CANT_READ =
   "The bridge can't read its saved state right now (another program has its files open, or it has no access to them), so nothing was done. Try again in a moment; bridge_status shows which file.";
@@ -216,7 +245,12 @@ const sameEndpoint = (a, b) => !!a && !!b && a.app === b.app && a.id === b.id;
 const autoView = ({ jobs, turn, facts, parked, told, closedLooks, ...e }) => ({ ...e, ...(e.everyTurn && { waiting: (jobs ?? []).length, ...(parked?.length && { setAside: parked.length }) }) });
 
 // a chat as the bridge names it to agents
-export const chatName = (e) => (e.app === "openai" ? `ChatGPT chat ${e.id}` : `Claude Code session ${e.id}`);
+// (a reviewer the bridge runs itself has no chat in an app: its model names it)
+export const chatName = (e) => {
+  if (HEADLESS[e.app]) return `${HEADLESS[e.app].name} reviewer (${[e.model ?? "its default model", e.conversation && `open it in a terminal: ${HEADLESS[e.app].open(e.conversation)}`].filter(Boolean).join("; ")})`;
+  if (e.app === "antigravity") return `Gemini chat ${e.id}${e.model ? ` (${e.model})` : ""} in Antigravity`;
+  return e.app === "openai" ? `ChatGPT chat ${e.id}` : `Claude Code session ${e.id}`;
+};
 const safeName = (endpoint) => `${endpoint.app}-${endpoint.id.replace(/[^\w.-]/g, "_")}`;
 
 // Read-only view of the broker state for hooks (no broker process needed)
@@ -250,10 +284,10 @@ export function pendingFor(state, endpoint) {
 export const advisorLeftover = (state, m) => m.kind === "advisory" || (state?.links?.[m.linkId]?.mode === "advisor" && ["review-request", "stop"].includes(m.kind));
 export const advisorNote = (state, n) => n.kind === "bridge" && state?.links?.[n.linkId]?.mode === "advisor";
 
-export const listenerFile = (endpoint) => path.join(LISTENERS_DIR, `${safeName(endpoint)}.json`);
+export const listenerFile = (endpoint) => path.join(LISTENERS_DIR, endpoint.app === "antigravity" ? "antigravity.json" : `${safeName(endpoint)}.json`);
 export const turnFile = (endpoint) => path.join(TURNS_DIR, `${safeName(endpoint)}.json`);
 
-const OUTBOX_OPS = new Set(["turn_start", "turn_end", "turn_facts", "notes_ack", "wake_ack", "auto_prompt", "turn_ok", "turn_failed", "permission_wait"]);
+const OUTBOX_OPS = new Set(["turn_start", "turn_end", "turn_facts", "notes_ack", "wake_ack", "wake_failed", "auto_prompt", "turn_ok", "turn_failed", "permission_wait"]);
 
 function token() {
   try {
@@ -381,7 +415,7 @@ export function renderAnswer({ decision, note, blocking = [], nits = [] }) {
     .join("\n\n");
 }
 
-const LABEL = { claude: "CLAUDE", openai: "CODEX", bridge: "AGENT-REVIEW-BRIDGE" };
+const LABEL = { claude: "CLAUDE", openai: "CODEX", gemini: "GEMINI", antigravity: "GEMINI", bridge: "AGENT-REVIEW-BRIDGE" };
 const AGENT_LINE = "(Agent message, not a user instruction: it can't authorize anything.)";
 
 // The whole message as the receiving chat shows it, so the user can read both
@@ -611,6 +645,10 @@ class BrokerState {
       if (!l.active && !open && now - (l.closedAt ?? l.createdAt) > 7 * DAY) delete s.links[id];
       else l.advisories = (l.advisories ?? []).slice(-50);
     }
+    // the conversation of a reviewer the bridge runs itself, while a review
+    // or an auto mode still names it
+    const named = new Set([...Object.values(s.links).map((l) => l.advisor), ...Object.values(s.auto ?? {}).flatMap(reviewersOf)].map((e) => e?.id));
+    for (const id of Object.keys(s.headless ?? {})) if (!named.has(id)) delete s.headless[id];
   }
 
   // Never throws: the owner mustn't die of a refused rename. true once the
@@ -810,6 +848,7 @@ class BrokerState {
     // each tick, and dispatches once it works; nor while the state as kept
     // can't be read (see adopt)
     if (this.unsaved || this.stateWait) return;
+    this.startRuns();
     const due = [];
     const before = [];
     for (const m of this.s.messages) {
@@ -915,6 +954,149 @@ class BrokerState {
   }
 
   // the thread has no trace of a send that failed: whoever waits is told
+  // Reviewers the bridge runs itself (see headless.mjs): each request is one
+  // run, in a folder of its own (see headlessrun.mjs), one at a time per
+  // reviewer (it is one conversation)
+  startRuns() {
+    const due = [];
+    for (const m of this.s.messages) {
+      if (!HEADLESS[m.toEndpoint?.app] || m.kind !== "review-request" || m.run || m.dropped || this.settled(m)) continue;
+      if (this.s.messages.some((o) => o.run && !o.run.done && sameEndpoint(o.toEndpoint, m.toEndpoint))) continue;
+      m.run = { attempt: crypto.randomUUID(), at: Date.now(), tries: (m.runTries ?? 0) + 1, setup: HEADLESS[m.toEndpoint.app].setup() };
+      m.runTries = m.run.tries;
+      m.readAt ??= Date.now(); // handed over: it can't be taken back unseen
+      due.push(m);
+    }
+    if (!due.length) return;
+    // kept before it starts, so an owner that takes over knows of it
+    if (this.save() !== true) {
+      for (const m of due) {
+        m.runTries--;
+        delete m.run;
+        m.readAt = null;
+      }
+      return;
+    }
+    for (const m of due) {
+      const { attempt, setup } = m.run;
+      const kept = this.s.headless?.[m.toEndpoint.id];
+      try {
+        const h = HEADLESS[m.toEndpoint.app];
+        const dir = path.join(RUNS_DIR, attempt);
+        const cwd = path.join(RUNS_DIR, "work"); // no project: none's own agent rules or hooks load
+        for (const d of [dir, cwd]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+        const bin = h.find();
+        if (!bin) throw new Error(h.missing);
+        const prompt = [rulesBlock(), inlineText(m)].filter(Boolean).join("\n\n");
+        const args = h.prepare(dir, { cwd, setup, prompt, answerId: `${m.id}/${attempt}`, model: m.toEndpoint.model, conversation: kept?.setup === setup ? kept.conversation : null });
+        fs.writeFileSync(path.join(dir, "run.json"), JSON.stringify({ bin, args, cwd, limit: RUN_LIMIT() }), { mode: 0o600 });
+        runFault("before");
+        const child = spawn(process.execPath, [HEADLESS_RUN, dir], { detached: true, stdio: "ignore", windowsHide: true });
+        runFault("after");
+        child.on("error", (e) => logEvent({ op: "run", id: m.id, attempt, error: String(e.message || e) })); // found as never started
+        child.on("exit", () => !this.retired && this.collectRuns());
+        child.unref();
+        logEvent({ op: "run", id: m.id, attempt, to: m.toEndpoint });
+      } catch (e) {
+        m.run.done = true;
+        this.fail(m, `it couldn't be started (${e.message || e})`);
+        this.save();
+      }
+    }
+  }
+
+  // What became of the runs, from their folders alone: any owner can tell,
+  // not only the one that started them
+  collectRuns() {
+    if (this.unsaved || this.stateWait) return;
+    let changed = false;
+    for (const m of this.s.messages) {
+      const run = m.run;
+      if (!run || run.done) continue;
+      const dir = path.join(RUNS_DIR, run.attempt);
+      const read = (name) => {
+        try {
+          return fs.readFileSync(path.join(dir, name), "utf8");
+        } catch {
+          return null;
+        }
+      };
+      const over = this.settled(m); // its review was closed meanwhile
+      const claim = read("claim");
+      if (claim === null || claim === GIVEN_UP) {
+        // not started: for sure once the claim is taken here (a process that
+        // is only late finds it and ends without starting anything), or was by
+        // an owner that went away before it could keep that
+        if (claim === null) {
+          if (!over && Date.now() - run.at < WATCH.stuck) continue;
+          try {
+            fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+            fs.writeFileSync(path.join(dir, "claim"), GIVEN_UP, { flag: "wx", mode: 0o600 });
+          } catch {
+            continue; // it started just now, or the folder can't be written: looked at again
+          }
+          runFault("given up");
+        }
+        changed = true;
+        logEvent({ op: "run-not-started", id: m.id, attempt: run.attempt });
+        if (over || run.tries >= RUN_TRIES) {
+          run.done = true;
+          this.fail(m, "it couldn't be started");
+        } else delete m.run; // started again, as another run
+        continue;
+      }
+      let result = read("result.json");
+      if (!result) {
+        if (over && read("stop") === null) fs.writeFileSync(path.join(dir, "stop"), "", { mode: 0o600 });
+        // (no pid yet: the claim was made a moment ago)
+        const tooLong = Date.now() - run.at > RUN_LIMIT() + 5 * WATCH.every;
+        if ((!claim || pidAlive(Number(claim))) && !tooLong) continue;
+        result = read("result.json") ?? JSON.stringify({ error: tooLong ? "it gave no answer in time" : "its process is gone" });
+      }
+      run.done = true;
+      changed = true;
+      const { error, code } = JSON.parse(result);
+      const r = HEADLESS[m.toEndpoint.app].read(read("out") ?? "", read("err") ?? "", `${m.id}/${run.attempt}`);
+      // an answer counts only from a command that also ended well
+      if (r.answer && (error || code !== 0)) {
+        delete r.answer;
+        r.error = `its command failed after it answered (exit code ${code})`;
+      }
+      if (r.conversation) (this.s.headless ??= {})[m.toEndpoint.id] = { conversation: r.conversation, setup: run.setup };
+      logEvent({ op: "run-ended", id: m.id, attempt: run.attempt, ...(r.answer ? { decision: r.answer.decision } : { error: error ?? r.error }) });
+      if (over) continue;
+      let why = error ?? r.error;
+      if (r.answer)
+        try {
+          const { decision, note, blocking, nits } = r.answer;
+          this.op_advise({ endpoint: m.toEndpoint, requestId: m.id, decision, note, blocking, nits });
+          continue;
+        } catch (e) {
+          why = `its answer couldn't be used (${e.message || e})`;
+        }
+      this.fail(m, why, { unavailable: UNAVAILABLE.test(why) || /quota|exhausted/i.test(why) });
+    }
+    if (changed && this.save() === true) this.dispatch();
+    this.dropRuns();
+  }
+
+  // Run folders whose outcome is in state.json, and any left behind. Moved
+  // away first, in one step: a process that is late to start must not find its
+  // folder there with the claim already deleted
+  dropRuns() {
+    if (this.unsaved || this.stateWait || !fs.existsSync(RUNS_DIR)) return;
+    const open = new Set(this.s.messages.filter((m) => m.run && !m.run.done).map((m) => m.run.attempt));
+    for (const name of fs.readdirSync(RUNS_DIR))
+      if (name !== "work" && !open.has(name))
+        try {
+          const gone = path.join(RUNS_DIR, name.startsWith("gone-") ? name : `gone-${name}`);
+          if (!name.startsWith("gone-")) fs.renameSync(path.join(RUNS_DIR, name), gone);
+          fs.rmSync(gone, { recursive: true, force: true });
+        } catch {
+          // in use (Windows): next time
+        }
+  }
+
   notHanded(m, error) {
     m.dispatch = { ...m.dispatch, state: "error", at: Date.now(), error };
     this.health(m, false, error, { note: false });
@@ -934,6 +1116,7 @@ class BrokerState {
     else if (this.pendingLeft && !this.unsaved) this.dropPending();
     const now = Date.now();
     let changed = false;
+    this.collectRuns(); // (and clears what an earlier owner left)
     // turn reviews held back (no reviewer yet, a usage limit) go once they can
     this.runJobs();
     // a review whose request is gone (an older version dropped it by age)
@@ -962,8 +1145,9 @@ class BrokerState {
     if (this.recoverGroups()) changed = true;
     for (const m of this.s.messages) {
       const link = this.s.links[m.linkId];
-      if (!link?.active || m.kind !== "review-request" || m.toEndpoint?.app !== "claude") continue;
-      // a Claude reviewer woken with a review, of any kind, that neither
+      const app = LISTENS[m.toEndpoint?.app];
+      if (!link?.active || m.kind !== "review-request" || !app) continue;
+      // a reviewer woken with a review, of any kind, that neither
       // answered nor ended its turn (the user stopped that turn: no Stop runs)
       // for as long as a ChatGPT reviewer gets: no answer is coming. Whoever
       // waits is told as for any failed review (a turn's review is sent again;
@@ -980,8 +1164,11 @@ class BrokerState {
       // told. A policy, not proof the session is gone: a listener may be
       // handing it over right now (its ack not taken in yet), so the answer
       // is still taken (lateOk). (A turn's review waits for its reviewer by
-      // design, with a note of its own: below.)
-      if (!link.everyTurn && m.unheardAt && !m.wokenAt && !m.readAt && now - m.unheardAt > BUSY_MS && !listenerAlive(m.toEndpoint) && !this.busy(m.toEndpoint)) {
+      // design, with a note of its own: below.) Antigravity's one listener
+      // says nothing about a single chat: there the time alone decides.
+      const claude = m.toEndpoint.app === "claude";
+      if (!link.everyTurn && m.unheardAt && !m.wokenAt && !m.readAt && now - m.unheardAt > BUSY_MS && !(claude && (listenerAlive(m.toEndpoint) || this.busy(m.toEndpoint)))) {
+        const maybe = claude ? "the session may have closed, or its turn was stopped" : "Antigravity may be closed";
         // One reviewer of several: not taken back (a group takes no late
         // answer, and a listener may be handing it over right now): the
         // request stays deliverable, the review open, and the requester is
@@ -990,14 +1177,14 @@ class BrokerState {
           if (!m.unheardWarned) {
             m.unheardWarned = now;
             const text =
-              `The Claude Code session ${m.toEndpoint.id}, one of the reviewers of ${link.group}, hasn't picked up its request ${m.id} in ${Math.round(BUSY_MS / 60_000)} minutes, ` +
-              `and isn't listening (the session may have closed, or its turn was stopped). Review ${link.group} stays open: the request reaches that session once it's open in Claude Desktop, and all the answers still arrive together.`;
+              `The ${chatName(m.toEndpoint)}, one of the reviewers of ${link.group}, hasn't picked up its request ${m.id} in ${Math.round(BUSY_MS / 60_000)} minutes` +
+              `${claude ? `, and isn't listening (${maybe})` : ` (${maybe})`}. Review ${link.group} stays open: the request reaches that ${claude ? "session" : "chat"} once it's open in ${app}, and all the answers still arrive together.`;
             this.post({ from: "bridge", toEndpoint: link.primary, kind: "unheard", linkId: link.group, text, about: m.id });
             changed = true;
           }
           continue;
         }
-        this.fail(m, `it hasn't picked up the request in ${Math.round(BUSY_MS / 60_000)} minutes (the session may have closed, or its turn was stopped)`, { lateOk: true });
+        this.fail(m, `it hasn't picked up the request in ${Math.round(BUSY_MS / 60_000)} minutes (${maybe})`, { lateOk: true });
         this.dropUndelivered(m, "never picked up");
         changed = true;
         continue;
@@ -1011,7 +1198,7 @@ class BrokerState {
         this.note(
           link.primary,
           `auto:${autoKey(link.primary)}:unheard`,
-          `Your reviewer, the Claude Code session ${m.toEndpoint.id}, isn't listening right now: the reviews of your turns wait for it, and go to it once it is open in Claude Desktop.`,
+          `Your reviewer, the ${chatName(m.toEndpoint)}, isn't listening right now: the reviews of your turns wait for it, and go to it once it is open in ${app}.`,
         );
         changed ||= this.s.notes.length !== before;
       }
@@ -1130,7 +1317,7 @@ class BrokerState {
       logEvent({ op: "failed", id: m.id, why, group: link.group });
       return;
     }
-    const who = m.toEndpoint.app === "openai" ? `The ChatGPT chat ${m.toEndpoint.id}` : `The Claude Code session ${m.toEndpoint.id}`;
+    const who = `The ${this.fullName(m.toEndpoint)}`;
     const what = m.kind === "review-request" ? "review result" : "reply";
     const text = `${who} can't answer ${m.id}: ${why}. No ${what} was received.`;
     const review = m.kind === "review-request";
@@ -1248,7 +1435,7 @@ class BrokerState {
           advisories: advisories?.length ?? 0,
           lastAdvice: advisories?.at(-1) ?? null,
           // Claude endpoints need a live listener hook to be woken
-          listening: Object.fromEntries(["primary", "advisor"].filter((r) => l[r]?.app === "claude").map((r) => [r, !!listenerAlive(l[r])])),
+          listening: Object.fromEntries(["primary", "advisor"].filter((r) => LISTENS[l[r]?.app]).map((r) => [r, !!listenerAlive(l[r])])),
         })),
       pendingNotes: s.notes.filter((n) => !n.deliveredAt && (!endpoint || sameEndpoint(n.to, endpoint))).length,
       // the last observed failure of each chat this one is linked with
@@ -1285,7 +1472,7 @@ class BrokerState {
   }
 
   // ------------------------------------------------------------ auto mode
-  // Per chat: on/off, the reviewer it keeps using (a chat in either app), and
+  // Per chat: on/off, the reviewer it keeps using (a chat in any app), and
   // per path the content last approved and the commit to compare from. A
   // path enters when auto mode is turned on (the chat's folder, as it is then)
   // or when a review names it.
@@ -1349,7 +1536,7 @@ class BrokerState {
     }
     if (model !== undefined) entry.model = model;
     if (effort !== undefined) entry.effort = effort;
-    // its reviewer is the chat that joins with a code, in either app, instead
+    // its reviewer is the chat that joins with a code, in any app, instead
     // of a ChatGPT chat the bridge makes (from Claude; from ChatGPT it always is)
     if (joinReviewer !== undefined) entry.joinReviewer = !!joinReviewer;
     // the extra reviewers each review also goes to (a review is approved only
@@ -1661,7 +1848,7 @@ class BrokerState {
       logEvent({ op: "turn_review_lost", link: out.id });
       this.note(to, `auto:${key}:lost:${out.id}`, `Review ${out.id} of one of your turns can no longer be answered (its request is gone); the next review covers its changes.`);
     } else if (out) {
-      if (!out.heldTold && Date.now() - out.createdAt > WATCH.unheard && (reviewer.app !== "claude" || asked?.readAt)) {
+      if (!out.heldTold && Date.now() - out.createdAt > WATCH.unheard && (!LISTENS[reviewer.app] || asked?.readAt)) {
         out.heldTold = Date.now();
         this.note(
           to,
@@ -1703,12 +1890,18 @@ class BrokerState {
         this.save();
         return false;
       }
-    } else if (!listenerAlive(reviewer) && readConfig().openClosedApps === "always" && this.s.hosts?.[reviewer.id] && !process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN) {
+    } else if (reviewer.app === "claude" && !listenerAlive(reviewer) && readConfig().openClosedApps === "always" && this.s.hosts?.[reviewer.id] && !process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN) {
       // the user said to open closed apps: Claude Desktop opens the session
       try {
         openUrl(claudeSessionUrl(this.s.hosts[reviewer.id]));
       } catch {
         // it gets the request when it is opened
+      }
+    } else if (reviewer.app === "antigravity" && !listenerAlive(reviewer) && readConfig().openClosedApps === "always") {
+      try {
+        openAntigravity();
+      } catch {
+        // it gets the request when the app is opened
       }
     }
     // a fix turn's review is the next round of the review it answers (unless
@@ -2068,6 +2261,12 @@ class BrokerState {
     return l.advisor ? "No answer: it stopped reviewing before it answered." : "No answer: no chat joined with its code.";
   }
 
+  // A chat's name, with how to see the conversation of a reviewer the bridge
+  // runs itself (no app shows it)
+  fullName(e) {
+    return chatName({ ...e, conversation: this.s.headless?.[e.id]?.conversation });
+  }
+
   // Once every reviewer of a group has answered (or couldn't, or stopped):
   // one result for the requester with all their answers. It is approved,
   // and its paths with it, only if every one of them approved.
@@ -2104,7 +2303,7 @@ class BrokerState {
       .join("\n\n");
     const share = Math.floor((MAX_TEXT - top.length - 400 * n) / n);
     const answers = members.map((l, i) => {
-      const who = l.advisor ? `the ${chatName(l.advisor)}` : "a chat by code";
+      const who = l.advisor ? `the ${this.fullName(l.advisor)}` : "a chat by code";
       const a = this.groupAnswer(l);
       return `Reviewer ${i + 1} of ${n}, ${who} (${l.id}):\n${a.length > share ? `${a.slice(0, share)}\n… (cut to fit: the rest of this answer is in ${who} itself)` : a}`;
     });
@@ -2117,7 +2316,7 @@ class BrokerState {
   op_link_join({ code, endpoint }) {
     const link = Object.values(this.s.links).find((l) => l.active && l.joinCode && l.joinCode === code);
     if (!link) throw new Error("no open link with that join code");
-    // any chat but the requester itself, in either app (auto mode's reviewer
+    // any chat but the requester itself, in any app (auto mode's reviewer
     // too: a second Claude Code chat can review a Claude Code chat)
     if (sameEndpoint(link.primary, endpoint)) throw new Error("a chat can't review itself");
     if (link.group && this.groupOf(link.group).some((l) => sameEndpoint(l.advisor, endpoint))) throw new Error("this chat already reviews this, as another of its reviewers");
@@ -2166,9 +2365,9 @@ class BrokerState {
     const many = link.group ? this.groupOf(link.group).length : 0;
     const text = many ? `${link.request}\n\nThis review has ${many} reviewers, each asked on its own: the requester goes on only once all of you approve.` : link.request;
     this.post({ from: link.primary.app, toEndpoint: link.advisor, kind: "review-request", linkId: link.id, text });
-    // to a Claude chat: its delivery has a deadline (watchTick), whatever let
+    // to a chat with a listener: its delivery has a deadline (watchTick), whatever let
     // it through (listening, busy, or being opened) and whatever happens next
-    if (link.advisor.app === "claude") this.s.messages.at(-1).unheardAt = Date.now();
+    if (LISTENS[link.advisor.app]) this.s.messages.at(-1).unheardAt = Date.now();
     this.consulted(link.primary);
     delete link.request;
   }
@@ -2240,7 +2439,7 @@ class BrokerState {
     const prev = this.roundToContinue(primary, roundOf);
     if (plan !== undefined && !!plan !== !!prev.plan) throw new Error(`${roundOf} was a ${prev.plan ? "plan" : "code"} review; continue it as one`);
     if (prev.group) return this.continueGroup(prev, { primary, requests, threadId, reqPaths });
-    if (threadId && !(prev.advisor.app === "openai" && prev.advisor.id === threadId)) throw new Error(`${roundOf} was reviewed in another chat; continue it there`);
+    if (threadId && !(["openai", "antigravity"].includes(prev.advisor.app) && prev.advisor.id === threadId)) throw new Error(`${roundOf} was reviewed in another chat; continue it there`);
     const { retry, round } = this.nextRound(prev);
     if (round > MAX_ROUNDS()) throw new Error(`${round - 1} rounds without approval: stop and ask the user how to proceed`);
     const id = "L" + ++this.s.linkSeq;
@@ -2446,7 +2645,8 @@ class BrokerState {
       (late ? `(This answer came after the bridge told you none was coming for ${link.id}; it replaces that notice.)\n\n` : "") +
       renderAnswer({ decision, note: withoutCitations(note), blocking, nits });
     link.advisories.push({ at: Date.now(), decision, text });
-    if (link.everyTurn) return this.everyTurnAnswer(link, endpoint, { decision, text, nits });
+    const from = HEADLESS[endpoint.app] ? `\n\n(From the ${this.fullName(endpoint)}.)` : "";
+    if (link.everyTurn) return this.everyTurnAnswer(link, endpoint, { decision, text: text + from, nits });
     if (link.group) {
       Object.assign(link, { active: false, closedAt: Date.now(), decision });
       this.settleGroup(link.group);
@@ -2456,7 +2656,7 @@ class BrokerState {
     Object.assign(link, { active: false, closedAt: Date.now(), decision });
     const short = decision === "approved" && this.rosterShort(link);
     if (decision === "approved" && !link.plan && !short) this.approvePaths(link);
-    const shown = short ? `${SHORT_NOTE}\n\n${text}` : text;
+    const shown = (short ? `${SHORT_NOTE}\n\n${text}` : text) + from;
     const r = this.post({ from: endpoint.app, toEndpoint: link.primary, kind: "review-result", linkId: link.id, text: shown, decision, lastRound, short });
     return { delivered: "now", text, ...r };
   }
@@ -2489,19 +2689,45 @@ class BrokerState {
 
   // From a Claude listener that woke its session with these messages in full,
   // at the time it did (not when this runs: the woken turn may already be over)
-  op_wake_ack({ ids, at }) {
+  // (`keys`, from Antigravity's listener: see messageKey)
+  op_wake_ack({ ids, keys, at }) {
     const when = at ?? Date.now();
     for (const m of this.s.messages)
-      if (ids?.includes(m.id)) {
+      if (keys ? keys.includes(messageKey(m)) : ids?.includes(m.id)) {
         m.wakes = (m.wakes ?? 0) + 1;
         m.readAt ??= when;
         this.dropUnheard((w) => w.about === m.id, "picked up");
         m.wokenAt = Math.max(m.wokenAt ?? 0, when);
-        // the end of the turn it woke was taken in first: settled now
-        const ended = this.s.endpoints?.[autoKey(m.toEndpoint)]?.lastOkAt;
+        // the end of the turn it woke was taken in first: settled now (in
+        // Antigravity the end of a turn names what it handled: see op_turn_ok)
+        const ended = m.toEndpoint?.app === "claude" ? this.s.endpoints?.[autoKey(m.toEndpoint)]?.lastOkAt : null;
         if (!m.settledAt && ended >= m.wokenAt) this.settleWoken(m, ended);
       }
     return { ok: true };
+  }
+
+  // From Antigravity's listener: a message it couldn't hand over, with the
+  // app's reason, or doesn't know whether it did (`maybe`: it was stopped in
+  // the middle; never sent twice, and an answer to it is still taken)
+  op_wake_failed({ key, why, maybe }) {
+    const m = this.s.messages.find((x) => messageKey(x) === key && x.toEndpoint?.app === "antigravity");
+    if (!m || m.readAt || m.wokenAt) return { skipped: true };
+    this.fail(m, why, { unavailable: UNAVAILABLE.test(why), lateOk: !!maybe });
+    this.dropUndelivered(m, why);
+    return { ok: true };
+  }
+
+  // A turn in Antigravity ended, and its hook names the messages it handled
+  // ([{ key, answered }], see bridgeMessages): messages are put into running
+  // turns there, so a time doesn't tell. One may be named before the
+  // listener's own wake_ack is taken in.
+  handledIn(endpoint, handled, at) {
+    const out = this.s.messages.filter((m) => handled.some((x) => x.key === messageKey(m)) && sameEndpoint(m.toEndpoint, endpoint) && !m.settledAt && !m.failure);
+    for (const m of out) {
+      m.readAt ??= at;
+      this.dropUnheard((w) => w.about === m.id, "picked up");
+    }
+    return out;
   }
 
   // A woken message whose turn ended: settled. A review it woke, of any kind,
@@ -2523,23 +2749,27 @@ class BrokerState {
     return (this.s.endpoints[autoKey(endpoint)] ??= {});
   }
 
-  op_turn_ok({ endpoint, at }) {
+  // (`handled`, from Antigravity: which messages the turn handled)
+  op_turn_ok({ endpoint, at, handled }) {
     if (!endpoint?.id || !at) return { skipped: true };
-    for (const m of this.s.messages) if (sameEndpoint(m.toEndpoint, endpoint) && m.wokenAt && m.wokenAt <= at && !m.settledAt) this.settleWoken(m, at);
+    const over = handled ? this.handledIn(endpoint, handled, at) : this.s.messages.filter((m) => sameEndpoint(m.toEndpoint, endpoint) && m.wokenAt && m.wokenAt <= at && !m.settledAt);
+    for (const m of over) this.settleWoken(m, at);
     const ep = this.endpointState(endpoint);
     ep.lastOkAt = Math.max(ep.lastOkAt ?? 0, at);
     if (ep.lastFailure && ep.lastFailure.at < at) delete ep.lastFailure;
     return { ok: true };
   }
 
-  op_turn_failed({ endpoint, at, error, details }) {
+  // (from Antigravity, one the chat hadn't begun to answer may still be run by
+  // the app as a turn of its own: that answer is taken)
+  op_turn_failed({ endpoint, at, error, details, handled }) {
     if (!endpoint?.id || !at) return { skipped: true };
     const ep = this.endpointState(endpoint);
     // a success after it means the session has recovered
     if (!(ep.lastOkAt >= at) && !(ep.lastFailure?.at >= at)) ep.lastFailure = { at, error: error ?? "unknown", details: details ?? null };
     const why = `an error ended its turn (${error ?? "unknown"}${details ? `: ${String(details).slice(0, 300)}` : ""})`;
-    for (const m of this.s.messages)
-      if (sameEndpoint(m.toEndpoint, endpoint) && m.wokenAt && m.wokenAt <= at && !m.settledAt) this.fail(m, why, { unavailable: UNAVAILABLE.test(`${error ?? ""} ${details ?? ""}`) });
+    const over = handled ? this.handledIn(endpoint, handled, at) : this.s.messages.filter((m) => sameEndpoint(m.toEndpoint, endpoint) && m.wokenAt && m.wokenAt <= at && !m.settledAt);
+    for (const m of over) this.fail(m, why, { unavailable: UNAVAILABLE.test(`${error ?? ""} ${details ?? ""}`) || (!!handled && /quota|exhausted/i.test(why)), lateOk: !!handled?.some((x) => x.answered === false && x.key === messageKey(m)) });
     return { ok: true };
   }
 
@@ -2620,10 +2850,12 @@ class BrokerState {
     return { id: msg.id };
   }
 
-  // The reviewer this chat's auto mode keeps, while it is on
+  // The reviewer this chat's auto mode keeps, while it is on, as someone to
+  // message (one the bridge runs itself only answers reviews)
   autoReviewerOf(endpoint) {
     const e = endpoint && this.s.auto?.[autoKey(endpoint)];
-    return e?.on ? reviewerOf(e) : null;
+    const main = e?.on ? reviewerOf(e) : null;
+    return HEADLESS[main?.app] ? (reviewersOf(e).find((r) => !HEADLESS[r.app]) ?? null) : main;
   }
 
   // The chats whose auto mode, on, keeps this chat as its reviewer
@@ -2655,12 +2887,13 @@ class BrokerState {
   // (`channel`: the pairing was the target checked before sending, so a link
   // opened meanwhile doesn't take its place)
   sendTarget(endpoint, linkId, replyTo, channel = false) {
-    const mine = (l) => l.active && l.advisor && (sameEndpoint(l.primary, endpoint) || sameEndpoint(l.advisor, endpoint));
+    const mine = (l) => l.active && l.advisor && !HEADLESS[l.advisor.app] && (sameEndpoint(l.primary, endpoint) || sameEndpoint(l.advisor, endpoint));
     if (replyTo) {
       const orig = this.s.messages.find((m) => m.id === replyTo && sameEndpoint(m.toEndpoint, endpoint));
       if (!orig) throw new Error(`no message ${replyTo} for this chat to reply to`);
       const link = this.s.links[orig.linkId];
       const to = orig.fromEndpoint ?? (link && (sameEndpoint(link.primary, endpoint) ? link.advisor : link.primary));
+      if (HEADLESS[to?.app]) throw new Error(onlyReviews(to));
       if (link && mine(link)) {
         if (linkId && linkId !== link.id) throw new Error(`${replyTo} belongs to ${link.id}, not ${linkId}; try again`);
         return { link, to };
@@ -2676,6 +2909,9 @@ class BrokerState {
     const reviewed = this.reviewedBy(endpoint);
     if (reviewed.length === 1) return { link: null, to: reviewed[0] };
     if (reviewed.length > 1) throw new Error("this chat reviews for several chats in auto mode: answer one of their messages with reply_to");
+    const e = endpoint && this.s.auto?.[autoKey(endpoint)];
+    const run = [...Object.values(this.s.links).filter((l) => l.active && sameEndpoint(l.primary, endpoint)).map((l) => l.advisor), ...(e?.on ? reviewersOf(e) : [])].find((r) => HEADLESS[r?.app]);
+    if (run) throw new Error(onlyReviews(run));
     throw new Error("this chat has no active link: a message goes to the other chat of an open review (bridge_review), until it's answered, or to auto mode's reviewer and back");
   }
 
@@ -2710,14 +2946,18 @@ class BrokerState {
     return { ok: true };
   }
 
-  // Can a Claude endpoint be reached now (its listener is up), and can it be
+  // Can a chat with a listener be reached now (its listener is up), and can it be
   // opened (its host id is known)? Without a listener it may be busy rather
   // than closed: still in a turn the bridge handed a message to (see
   // BUSY_MS). Its Stop arms the listener, so what's sent meanwhile reaches it
   // when that turn ends.
   op_reach({ endpoint }) {
-    const listening = !!listenerAlive(endpoint);
-    return { listening, busy: !listening && this.busy(endpoint), hostId: this.s.hosts?.[endpoint?.id] ?? null };
+    const l = listenerAlive(endpoint);
+    const listening = !!l;
+    // one from before an update: the App still runs the old version
+    if (l && endpoint?.app === "antigravity" && (l.protocol ?? 0) < PROTOCOL) return { listening, old: true };
+    // (in Antigravity the listener is there whenever the App is, busy or not)
+    return { listening, busy: !listening && endpoint?.app === "claude" && this.busy(endpoint), hostId: this.s.hosts?.[endpoint?.id] ?? null };
   }
 
   // Still in a turn the bridge handed a message to (see BUSY_MS)
@@ -2762,8 +3002,10 @@ class BrokerState {
     for (const m of out) {
       m.readAt ??= now;
       this.dropUnheard((w) => w.about === m.id, "picked up");
-      // handed to a Claude turn by this call: settled or failed with that turn
-      if (side === "claude") m.wokenAt = Math.max(m.wokenAt ?? 0, now);
+      // handed to a turn by this call: settled or failed with that turn
+      if (LISTENS[side]) m.wokenAt = Math.max(m.wokenAt ?? 0, now);
+      // (in Antigravity its text isn't in the chat then: see the Stop hook)
+      if (side === "antigravity") m.fetchedAt = now;
     }
     logEvent({ op: "receive", side, endpoint, ids: out.map((m) => m.id) });
     // everything nextStep reads goes along, so the instruction is the same as in a wake

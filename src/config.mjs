@@ -9,7 +9,9 @@ const OPEN = ["ask", "always"];
 // auto mode: the agent asks at the moments that matter, or every turn is
 // reviewed on its own
 const AUTO_REVIEWS = ["key-moments", "every-turn"];
-const DEFAULTS = { openClosedApps: "ask", autoReviews: "key-moments" };
+// may a Gemini reviewer search the web
+const ON_OFF = ["on", "off"];
+const DEFAULTS = { openClosedApps: "ask", autoReviews: "key-moments", geminiWebSearch: "on" };
 
 export const configFile = () => path.join(configDir(), "config.json");
 
@@ -24,6 +26,8 @@ export function readConfig() {
     ...raw,
     openClosedApps: OPEN.includes(raw?.openClosedApps) ? raw.openClosedApps : DEFAULTS.openClosedApps,
     autoReviews: AUTO_REVIEWS.includes(raw?.autoReviews) ? raw.autoReviews : DEFAULTS.autoReviews,
+    // (false means off too: taking it for an invalid value would turn it on)
+    geminiWebSearch: raw?.geminiWebSearch === false ? "off" : ON_OFF.includes(raw?.geminiWebSearch) ? raw.geminiWebSearch : DEFAULTS.geminiWebSearch,
   };
 }
 

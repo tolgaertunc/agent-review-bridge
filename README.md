@@ -138,6 +138,36 @@ For critical work you can ask for more than one approval: *"auto mode, with a se
 
 Every review then goes to all of them, each on its own. It is approved, and its paths with it, only once all of them approve: one approval never lets the work go on. Their answers arrive together, as one result, once the last one is in. The next round (`round_of`) goes to all of them again, since the work changed, and each one is told what the others said, so it can agree or push back. A reviewer that can't answer, or stops reviewing, counts as no answer: nothing is approved, and the agent can ask all of them again once. While auto mode has extra reviewers, only an approval from all of them counts: the agent can still consult one chat on its own, but that answer approves nothing. An approval covers the files as they were when the review was asked: a path that changed while the request was being put together is named as not verified and isn't approved, and the agent checks the files are unchanged before it relies on the approval. A change made and undone while the reviewers read the files can escape them, as with one reviewer: the agent is told not to change the reviewed files until the answers arrive. Extra reviewers work with the reviews the agent asks for at the moments that matter; not yet with [every turn](#every-turn) reviewed on its own.
 
+### Gemini as a reviewer
+
+Gemini can review for either app, alone or as one of several reviewers: *"auto mode, with gpt-6.2-sol high and Gemini Neon high as reviewers"*, or *"have Gemini review this change"*. It needs Google's [Antigravity CLI](https://antigravity.google/download) (`agy`), installed and signed in once; the bridge finds it by itself, and nothing else has to be set up (`doctor` shows whether it is there).
+
+Gemini has no chat in an app here. For each request the bridge runs `agy` in the background, through your own Antigravity account and its quota, and the answer comes back like any other reviewer's: it has to approve too, it gets the next round with what the others said, and it keeps one conversation for the whole work. Each answer ends with the command that opens that conversation in a terminal (`agy --conversation <id>`).
+
+- **Read-only:** each run gets settings of its own, which win over yours: no tools but reading files and running commands (no file writes, MCP or subagents) and, unless you turn it off, searching the web. Commands run only inside Antigravity's OS sandbox, where nothing of yours can be written to, temp folders included, and there is no network. It starts in a folder of the bridge's own, so the project's own agent rules and hooks don't load. This was checked on macOS with `agy` 1.5.24; an update could change it. On Windows it is untested; Antigravity's sandbox needs a recent Windows 11 there, and without it the commands are refused and the review fails.
+- **Web search:** on by default, so Gemini can check a library's current documentation, for example. It goes through Google's own search tool. Gemini is told never to put text from your project in a query; that is an instruction, which the bridge can't check. To turn it off, set `"geminiWebSearch": "off"` in `config.json`, next to `rules.md`; it holds from the next review on, with no restart (Gemini then starts a new conversation, since one keeps the tools it began with).
+- **No answer is never an approval:** a run that ends without one (a quota, a step that would have needed your approval, an hour without a verdict) is told to the agent with the reason, and it can ask again.
+- **Only reviews:** it can't be messaged (`bridge_send`) and doesn't write code.
+
+### A Gemini chat in the Antigravity App
+
+Gemini can also review in a chat in the [Antigravity App](https://antigravity.google/download), where you can follow it. Set it up once:
+
+```bash
+node scripts/install.mjs --antigravity
+```
+
+This adds a plugin of the bridge's own to the App, which loads it by itself. Then say, for example, *"auto mode, with Gemini Neon high in the Antigravity App"*, and the bridge makes the chat, as it does in ChatGPT. Or name a chat you have open by the id you copy there: *"have the Gemini chat 6cf4cc28-… review this"*. A join code works too.
+
+- **As with the other apps' chats:** the request arrives in that chat as a message and wakes it, the answer comes back by itself, the next round goes to the same chat, and you can message it. Its approval is required like any other's, alone or as one of several.
+- **A chat the bridge makes is kept from changing your files,** as the ones it makes in ChatGPT. The App refuses its file-writing tools there, through rules the bridge writes into the project the App has for its plugin, never into your own settings or projects. With the App's terminal sandbox on, its commands can't write either; with the sandbox off, that is only told to it. Reading and git work without asking you. What you always allow in the App stays allowed there, and not searching the web (`geminiWebSearch`) is only told to it.
+- **A chat you name or that joins keeps its own model and permissions.** It is told to review read-only, but nothing enforces that; with the App's "Auto" preset it may run commands outside the sandbox without asking.
+- **The model** is checked: the bridge needs the Antigravity CLI (`agy`) to know the names, and uses a new chat only if its first turn really ran on the model asked for. Without a model, the App's own choice is used.
+- **A busy chat** gets the request at its next step, not after its turn. A deleted chat, a turn that fails or one that ends without an answer is told to the agent with the reason.
+- **The App has to be open;** if it isn't, you are asked first. After an update of the bridge, restart it like the other two.
+- **The other way round:** a Gemini chat in the App can ask ChatGPT or Claude for reviews, once or in auto mode, as a Claude chat does: *"auto mode, with gpt-6.2-sol high"*. The answer arrives in that chat and wakes it, and auto mode's end-of-turn check holds its turns. It has to name its folders (`paths`), since the App doesn't tell the bridge, and auto mode there doesn't review every turn on its own yet.
+- Checked on macOS with Antigravity 2.38.0. It relies on the App's documented plugins, hooks, sidecars and permission rules, and on the chat's id in its tool calls and the project file's form, which aren't documented.
+
 ### Every turn
 
 Auto mode can also review **every turn**, deterministically: the reviews don't depend on the agent remembering to ask. When a turn ends, the app's `Stop` hook hands it to the bridge, and the bridge sends it to the reviewer chat, whatever the agent did (what you asked, the agent's final answer, a summary of the turn's changes, and the command that shows them). Turn it on with *"auto mode, every turn"* (`bridge_auto` with `every_turn`), or for every chat by default with `{ "autoReviews": "every-turn" }` in `config.json`, next to [your rules](#your-rules).
@@ -179,7 +209,7 @@ Messages the bridge sends on its own don't ask. A message for a closed Claude se
 
 ## Privacy and safety
 
-- **What is sent:** the agent's review request (or, when every turn is reviewed, your message for that turn and the agent's final answer), and whatever the reviewer reads from your folders. It goes to the reviewer's vendor. `include_diff` also pastes the changes into the request, for a reviewer that can't read the paths.
+- **What is sent:** the agent's review request (or, when every turn is reviewed, your message for that turn and the agent's final answer), and whatever the reviewer reads from your folders. It goes to the reviewer's vendor. `include_diff` also pastes the changes into the request, for a reviewer that can't read the paths. A Gemini reviewer's request and what it reads go to Google, under your Antigravity account's data settings. The request and the answer of a run lie in a folder only you can read (`runs` in the bridge's state folder) until the answer is taken in.
 - **Secret paths are filtered by name:** file lists, diffs and commands exclude paths matching patterns such as `.env*`, key and certificate extensions, `*secret*`, `*credential*`, `.netrc`, `.npmrc`, and folders such as `secrets/`, `.ssh/`, `.aws/`; the reviewer is told not to open them. In git folders these patterns are case-sensitive, so names such as `.ENV` or `ID_RSA` can still be included. Outside git the matching ignores case. This is no content scan: a secret inside another file, in the agent's request, in your messages or in an agent's answer is sent as it is.
 - **The other agent can't give orders:** its messages are marked as agent messages, not user instructions, and can't authorize anything.
 - **Reviewer chats the bridge creates in Codex run read-only.** A chat that joins with a code keeps its own permissions; it is told not to act on the project.
@@ -190,6 +220,7 @@ Messages the bridge sends on its own don't ask. A message for a closed Claude se
 
 - **Apps:** Claude Desktop (its Code tab) and Codex in ChatGPT Desktop, on macOS and Windows.
 - **CLIs:** the Claude Code CLI uses the same setup and should work, but hasn't been tested; the bridge can reopen only sessions that run in Claude Desktop. The Codex CLI isn't supported: messages for the Codex side wake ChatGPT Desktop, not a terminal.
+- **Gemini:** a reviewer run by the bridge needs Google's Antigravity CLI (`agy`); a Gemini chat in the Antigravity App was checked on macOS only (see [A Gemini chat in the Antigravity App](#a-gemini-chat-in-the-antigravity-app)).
 - **The Codex side** uses the Codex App Server bundled with ChatGPT Desktop, which OpenAI documents as experimental. Delivering a message also uses the app's own thread queue and its `codex://threads/wake/<id>` link, and the notice that a reviewer may be waiting for your approval reads the app's local rollout records. These aren't public interfaces, so a ChatGPT Desktop update can affect the bridge.
 
 ## Troubleshooting
@@ -202,7 +233,7 @@ Run `npm run doctor` first; it prints a fix for each problem it finds.
 - **The installer can't find the Claude Code CLI:** it prints the `claude mcp add-json` command to run yourself, or set `AGENT_REVIEW_BRIDGE_CLAUDE_BIN` and run it again.
 - **The bundled `codex` isn't found:** set `AGENT_REVIEW_BRIDGE_CODEX_BIN` to ChatGPT Desktop's own `codex`; `doctor` shows which one is used.
 
-Other settings: `AGENT_REVIEW_BRIDGE_CONFIG_DIR` (where `rules.md` and `config.json` live), `AGENT_REVIEW_BRIDGE_DIR` (state), `AGENT_REVIEW_BRIDGE_PORT` (broker port, default 7457), `AGENT_REVIEW_BRIDGE_MAX_ROUNDS` (default 20).
+Other settings: `AGENT_REVIEW_BRIDGE_AGY_BIN` (Antigravity CLI), `AGENT_REVIEW_BRIDGE_CONFIG_DIR` (where `rules.md` and `config.json` live), `AGENT_REVIEW_BRIDGE_DIR` (state), `AGENT_REVIEW_BRIDGE_PORT` (broker port, default 7457), `AGENT_REVIEW_BRIDGE_MAX_ROUNDS` (default 20).
 
 ## Known limits
 

@@ -7,6 +7,8 @@
 //   <sessionId>.jsonl) while the tool runs. (Claude Desktop's own MCP config
 //   proxies servers without either, hence install.mjs uses user scope.)
 // - Codex sends `threadId` and `sessionId` in `_meta` itself.
+// - Antigravity runs one server for all its chats and names the calling one in
+//   `_meta` (undocumented, measured with the App 2.38.0).
 
 import fs from "node:fs";
 import path from "node:path";
@@ -68,6 +70,8 @@ export async function identify(side, extra) {
     caller.toolUseId = meta["claudecode/toolUseId"] ?? null;
     caller.claudeSessionId = inheritedSession() ?? (await claudeSessionFor(caller.toolUseId));
     caller.via = inheritedSession() ? "env" : caller.claudeSessionId ? "transcript" : null;
+  } else if (side === "antigravity") {
+    caller.conversationId = meta["antigravity.google/conversation_id"] ?? null;
   } else {
     // Codex sends the calling thread directly
     caller.threadId = meta.threadId ?? null;
@@ -88,6 +92,6 @@ export async function identify(side, extra) {
 // Codex hooks get the thread id as session_id, so both key on the same id.
 export async function endpointOf(side, extra) {
   const c = await identify(side, extra);
-  const id = side === "claude" ? c.claudeSessionId : (c.threadId ?? c.sessionId);
+  const id = side === "claude" ? c.claudeSessionId : side === "antigravity" ? c.conversationId : (c.threadId ?? c.sessionId);
   return id ? { app: side, id } : null;
 }
