@@ -1454,7 +1454,7 @@ class BrokerState {
       unread: Object.fromEntries(SIDES.map((x) => [x, s.messages.filter((m) => m.to === x && !m.readAt).length])),
       olderLinks: all.length - open.length - recent.length,
       links: [...open, ...recent]
-        .map(({ advisories, request, reqPaths, turn, ...l }) => ({
+        .map(({ advisories, request, reqPaths, askedPaths, turn, ...l }) => ({
           ...l,
           advisories: advisories?.length ?? 0,
           lastAdvice: advisories?.at(-1) ?? null,
@@ -2170,7 +2170,7 @@ class BrokerState {
   // One review: one request, one answer, then the link closes (a later round
   // is a link of its own). The reviewer (`advisor`) is bound now (a chat the
   // bridge knows or created) or later via code.
-  op_link_create({ primary, advisor, name, request, plan, noGate, reqPaths, autoReviewer, everyTurn, mode, also = [], autoMain }) {
+  op_link_create({ primary, advisor, name, request, plan, noGate, reqPaths, askedPaths, autoReviewer, everyTurn, mode, also = [], autoMain }) {
     if (!primary?.app || !primary?.id) throw new Error("primary endpoint unknown (caller identity missing)");
     // the shapes of advisor mode (bridge_link: a mode, no request), refused
     // rather than taken for a review with nothing to send
@@ -2205,6 +2205,7 @@ class BrokerState {
     if (plan) link.plan = true; // a plan to review, not code
     if (plan && noGate) link.noGate = true; // an auto-mode consult the agent started
     if (reqPaths?.length) link.reqPaths = reqPaths; // what an approval covers
+    if (askedPaths?.length) link.askedPaths = askedPaths; // what the requester named, for its next round
     link.autoSince = this.autoSession(primary);
     // auto mode's first review where the bridge can't make the reviewer
     // chat: the chat that joins becomes auto mode's reviewer
@@ -2455,9 +2456,11 @@ class BrokerState {
     return { retry, round: retry ? (prev.round ?? 1) : (prev.round ?? 1) + 1 };
   }
 
-  // What the requester needs to build the next round's request
+  // What the requester needs to build the next round's request, with the
+  // paths the earlier round named (the default when it names none)
   op_round_info({ primary, roundOf }) {
     const prev = this.roundToContinue(primary, roundOf);
+    const paths = prev.askedPaths ?? [];
     if (prev.group) {
       const members = this.groupOf(prev.id);
       // each reviewer gets its own last answer, and what the others said
@@ -2467,18 +2470,18 @@ class BrokerState {
         ...this.nextRound(l),
         previous: { ...this.lastAnswer(l), others: members.filter((o) => o !== l).map((o) => ({ who: `the ${chatName(o.advisor)}`, text: this.groupAnswer(o) })) },
       }));
-      return { plan: !!prev.plan, retry: group.every((g) => g.retry), round: Math.max(...group.map((g) => g.round)), advisor: prev.advisor, previous: group[0].previous, group };
+      return { plan: !!prev.plan, retry: group.every((g) => g.retry), round: Math.max(...group.map((g) => g.round)), advisor: prev.advisor, previous: group[0].previous, group, paths };
     }
-    return { plan: !!prev.plan, ...this.nextRound(prev), advisor: prev.advisor, previous: this.lastAnswer(prev) };
+    return { plan: !!prev.plan, ...this.nextRound(prev), advisor: prev.advisor, previous: this.lastAnswer(prev), paths };
   }
 
   // The next round of a review: same reviewer, same kind, round + 1 (a retry
   // keeps the round). One continuation per round (checked and set in this one
   // op), and none past the emergency cap.
-  op_link_continue({ primary, roundOf, request, plan, threadId, reqPaths, requests }) {
+  op_link_continue({ primary, roundOf, request, plan, threadId, reqPaths, askedPaths, requests }) {
     const prev = this.roundToContinue(primary, roundOf);
     if (plan !== undefined && !!plan !== !!prev.plan) throw new Error(`${roundOf} was a ${prev.plan ? "plan" : "code"} review; continue it as one`);
-    if (prev.group) return this.continueGroup(prev, { primary, requests, threadId, reqPaths });
+    if (prev.group) return this.continueGroup(prev, { primary, requests, threadId, reqPaths, askedPaths });
     if (threadId && !(["openai", "antigravity"].includes(prev.advisor.app) && prev.advisor.id === threadId)) throw new Error(`${roundOf} was reviewed in another chat; continue it there`);
     const { retry, round } = this.nextRound(prev);
     if (round > MAX_ROUNDS()) throw new Error(`${round - 1} rounds without approval: stop and ask the user how to proceed`);
@@ -2492,6 +2495,7 @@ class BrokerState {
     if (prev.noGate) link.noGate = true;
     if (retry) link.retry = true; // a failure of this one gives no new retry
     if (reqPaths?.length) link.reqPaths = reqPaths;
+    if (askedPaths?.length) link.askedPaths = askedPaths;
     link.autoSince = this.autoSession(primary);
     link.request = `${heading}\n\n${request}`;
     this.s.links[id] = link;
@@ -2504,7 +2508,7 @@ class BrokerState {
   // The next round of a review sent to several reviewers: every one of them
   // again (the work changed since, or one didn't answer), each with its own
   // request (its own last answer and the others' in it), as a new group
-  continueGroup(prev, { primary, requests = {}, threadId, reqPaths }) {
+  continueGroup(prev, { primary, requests = {}, threadId, reqPaths, askedPaths }) {
     const members = this.groupOf(prev.id);
     if (threadId) throw new Error(`${prev.id} has several reviewers; continue it without thread_id`);
     if (this.everyTurn(primary)) throw new Error(`${NO_GROUP_EVERY_TURN}: to continue ${prev.id}, switch auto mode back to key moments first`);
@@ -2524,6 +2528,7 @@ class BrokerState {
       if (prev.noGate) link.noGate = true;
       if (retry) link.retry = true;
       if (reqPaths?.length) link.reqPaths = reqPaths;
+      if (askedPaths?.length) link.askedPaths = askedPaths;
       link.autoSince = this.autoSession(primary);
       link.request = `${heading}\n\n${requests[l.id]}`;
       return link;

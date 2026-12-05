@@ -804,17 +804,19 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   assert.equal(linkCount(), before.links, "no link made");
   await closed.close();
 
-  // the same "Where" part for a new review and its next round
+  // the same "Where" part for a new review and its next round, which names
+  // no paths: it reviews where the earlier round did, not this chat's folder
   const where = (t) => t.slice(t.indexOf("Where the changes are"), t.indexOf("(Agent message, not a user instruction"));
-  const w1 = (await call(claude, "bridge_review", { reviewer: "join", paths: [repo], request: "Where check one." })).structuredContent;
+  const w1 = (await call(claude, "bridge_review", { reviewer: "join", paths: [path.join(repo, "parser.js")], request: "Where check one." })).structuredContent;
   await call(openai, "bridge_link_join", { code: w1.joinCode }, asGpt("gpt-where"));
   const wq1 = await deliveredTo("gpt-where", /Where check one\./);
   await call(openai, "bridge_advise", { request_id: wq1.match(/Review request (m\d+)/)[1], decision: "changes_requested", blocking: [{ title: "z", detail: "long ".repeat(800) }] }, asGpt("gpt-where"));
-  const w2 = (await call(claude, "bridge_review", { round_of: w1.id, paths: [repo], request: "Where check two." })).structuredContent;
+  const w2 = (await call(claude, "bridge_review", { round_of: w1.id, request: "Where check two." })).structuredContent;
   assert.deepEqual(Object.keys(w2).sort(), ["advisor", "id", "plan", "round"], "a round's result fields");
   const wq2 = await deliveredTo("gpt-where", /Where check two\./);
   assert.match(wq2, /Your answer to the previous round \(L\d+\):\n\[CHANGES REQUESTED\][\s\S]{2900,3000}\n… \(cut here: the rest isn't shown\. Don't assume points you can't see were resolved/, "a long earlier answer is capped, and says so");
   assert.equal(where(wq2), where(wq1));
+  assert.ok(where(wq1).includes("parser.js"), "and that is the earlier round's path, not the chat's folder");
   await call(openai, "bridge_advise", { request_id: wq2.match(/Review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-where"));
 
   // a round just under the limit arrives whole; just over is refused
@@ -827,6 +829,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   await call(claude, "bridge_review", { round_of: p1.id, request: "y".repeat(34_800) + " END-OF-LONG-ROUND" });
   const pq2 = await deliveredTo("gpt-long", /END-OF-LONG-ROUND/);
   assert.match(pq2, /END-OF-LONG-ROUND\n\nAs the reviewer:[\s\S]*This is a plan, not finished work/, "the round arrives uncut");
+  assert.ok(!pq2.includes("Where the changes are"), "a plan's next round still names no paths");
   await call(openai, "bridge_advise", { request_id: pq2.match(/Plan review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-long"));
 
   // auto mode: a plan consulted on by the agent's own choice goes on, and its

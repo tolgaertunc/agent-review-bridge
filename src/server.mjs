@@ -442,11 +442,11 @@ server.registerTool(
     inputSchema: {
       request: z.string().describe("What to review and what you want to know"),
       reviewer: z.enum(REVIEWERS).optional().describe("Where the reviewer runs (not needed with round_of, or in auto mode)"),
-      round_of: z.string().optional().describe("Link id of the previous round (e.g. L7) to ask the same reviewer for the next round, or again after it got no answer"),
+      round_of: z.string().optional().describe("Link id of the previous round (e.g. L7) to ask the same reviewer for the next round, or again after it got no answer; without paths it reviews the previous round's paths"),
       model: z.string().optional().describe("Model for a new ChatGPT reviewer thread, as ChatGPT lists it (id or name), or for a Gemini reviewer"),
       effort: z.string().optional().describe("Reasoning effort for it, e.g. low, medium, high"),
       kind: z.enum(["code", "plan"]).optional().describe("What is reviewed: code (default) or a plan before implementing it"),
-      paths: z.array(z.string()).optional().describe("Folders or files the work changed (default: this chat's folder; none for a plan)"),
+      paths: z.array(z.string()).optional().describe("Folders or files the work changed (default: this chat's folder, or with round_of the previous round's; none for a plan)"),
       include_diff: z.boolean().optional().describe("Also paste the changes as text; only when the reviewer said it can't read the paths"),
       own_initiative: z.boolean().optional().describe("Auto mode, plan reviews you start by your own choice: once approved, go on without waiting for the user. Leave it out if the user asked for the review or you're not sure"),
       name: z.string().optional().describe("Name for a new reviewer thread"),
@@ -548,6 +548,11 @@ server.registerTool(
     const extras = round ? [] : also ? also.map(extraOf) : toAuto ? (auto.extra ?? []).map((x) => ({ ...x, autoExtra: x.slot })) : [];
     // the round's kind comes from the earlier one; the broker refuses a mismatch
     const plan = round && !kind ? round.plan : kind === "plan";
+    // a next round without paths reviews where the earlier round did. Named
+    // paths are made absolute as this request reads them, so a later round
+    // reads the same ones even from a server started in another folder
+    if (round && !paths?.length && round.paths?.length) paths = round.paths;
+    else if (paths?.length) paths = paths.map((p) => path.resolve(p));
     // 2. The request, built and size-checked before anything is opened or made
     // (a next round of several reviewers: one text each, with its own earlier
     // answers, from one read of the paths)
@@ -568,7 +573,7 @@ server.registerTool(
     const busy = await busyNote(target);
     // 4. Sent
     if (round?.group) {
-      const r = await call("link_continue", { primary, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths });
+      const r = await call("link_continue", { primary, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths, askedPaths: paths });
       return withRules(
         `Round ${r.round} (${r.group.map((g) => `${g.id}, the ${chatName(g.advisor)}${g.retry ? ", a retry" : ""}`).join("; ")}) sent to all ${r.group.length} reviewers of ${round_of}: ` +
           `it's approved only once all approve, and their answers arrive together as one result, as a new turn. ${WAIT}`,
@@ -600,7 +605,7 @@ server.registerTool(
     // when the links are made (another chosen meanwhile: nothing is sent)
     const guard = toAuto && extras.some((x) => x.autoExtra != null);
     if (round) {
-      const r = await call("link_continue", { primary, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths });
+      const r = await call("link_continue", { primary, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths, askedPaths: paths });
       return withRules(
         `${r.retry ? `Retry of round ${r.round}` : `Round ${r.round}`} (${r.id}) sent to the reviewer of ${round_of} (${["openai", "claude"].includes(r.advisor.app) ? `${r.advisor.app} chat ${r.advisor.id}` : `the ${chatName(r.advisor)}`}).${busy} The answer arrives as a new turn when it's ready. ${WAIT}`,
         r,
@@ -610,7 +615,7 @@ server.registerTool(
     const noGate = plan && !!own_initiative && !!auto;
     const what = plan ? "Plan review" : "Review";
     if (reviewer === "join") {
-      const r = await call("link_create", { primary, request: req.text, plan, noGate, reqPaths: req.reqPaths, also: alsoArg, ...(autoJoin && { autoReviewer: true }), ...(guard && { autoMain: null }) });
+      const r = await call("link_create", { primary, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths: paths, also: alsoArg, ...(autoJoin && { autoReviewer: true }), ...(guard && { autoMain: null }) });
       if (r.stale) return text(STALE_REVIEWERS);
       return withRules(
         (autoJoin
@@ -621,12 +626,12 @@ server.registerTool(
       );
     }
     if (standing) {
-      const r = await call("link_create", { primary, advisor: standing, request: req.text, plan, noGate, reqPaths: req.reqPaths, also: alsoArg, ...(guard && { autoMain: standing }) });
+      const r = await call("link_create", { primary, advisor: standing, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths: paths, also: alsoArg, ...(guard && { autoMain: standing }) });
       if (r.stale) return text(STALE_REVIEWERS);
       return withRules(`${what} ${r.id} sent to auto mode's reviewer, the ${chatName(standing)}.${busy}${groupNote(r.group)} The answer arrives as a new turn when it's ready. ${WAIT}`, { ...r, reviewer: standing });
     }
     if (main.made) {
-      const r = await call("link_create", { primary, advisor: main.made, request: req.text, plan, noGate, reqPaths: req.reqPaths, also: alsoArg });
+      const r = await call("link_create", { primary, advisor: main.made, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths: paths, also: alsoArg });
       return withRules(`${what} ${r.id} sent to the ${chatName(main.made)}${HEADLESS[main.made.app] ? ", which the bridge runs" : ""}.${groupNote(r.group)} The answer arrives as a new turn when it's ready. ${WAIT}` + (main.slug !== undefined ? ` The bridge made this chat. To continue this work there later, pass reviewer='antigravity' and thread_id ${main.made.id}.` : ""), { ...r, reviewer: main.made });
     }
     let threadId = thread_id;
@@ -638,7 +643,7 @@ server.registerTool(
       if (auto && !separate && (await call("auto_reviewer", { endpoint: primary, reviewer: { app: "openai", id: threadId }, model, effort, ...(guard && { vacant: true }) })).stale)
         return text(STALE_REVIEWERS);
     }
-    const r = await call("link_create", { primary, advisor: { app: "openai", id: threadId }, request: req.text, plan, noGate, reqPaths: req.reqPaths, also: alsoArg, ...(guard && { autoMain: { app: "openai", id: threadId } }) });
+    const r = await call("link_create", { primary, advisor: { app: "openai", id: threadId }, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths: paths, also: alsoArg, ...(guard && { autoMain: { app: "openai", id: threadId } }) });
     if (r.stale) return text(STALE_REVIEWERS);
     const where = thread_id ? `ChatGPT thread ${threadId}` : `a new ChatGPT thread (${threadId}${model ? `, ${model}` : ""}${effort ? `, effort ${effort}` : ""})`;
     return withRules(
