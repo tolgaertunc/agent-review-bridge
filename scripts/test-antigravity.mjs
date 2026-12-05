@@ -310,7 +310,7 @@ console.log("6 only the bridge's own tools are approved by its hook");
   const say = (r) => ({ text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent, isError: r.isError });
   const tool = async (name, args) => say(await claude.callTool({ name, arguments: args }));
   const inChat = async (c, name, args) => say(await app.callTool({ name, arguments: args, ...(c && { _meta: { "antigravity.google/conversation_id": c.id } }) }));
-  assert.deepEqual((await app.listTools()).tools.map((t) => t.name).sort(), ["bridge_advise", "bridge_link_join", "bridge_receive", "bridge_send", "bridge_status", "bridge_unlink"]);
+  assert.deepEqual((await app.listTools()).tools.map((t) => t.name).sort(), ["bridge_advise", "bridge_auto", "bridge_link_join", "bridge_receive", "bridge_review", "bridge_send", "bridge_status", "bridge_unlink"]);
   // (a chat's reviews are no other's: without its id, not even the status)
   for (const [name, args] of [["bridge_status", {}], ["bridge_receive", {}], ["bridge_unlink", {}]]) {
     const r = await inChat(null, name, args);
@@ -392,7 +392,7 @@ console.log("6 only the bridge's own tools are approved by its hook");
   await claude.close();
   await app.close();
   fs.rmSync(repo, { recursive: true, force: true });
-  console.log("7 over MCP: reviewer's tools only, the chat known from the call; by its id, by code, read with the tool, as auto mode's reviewer alone and beside ChatGPT; the App closed is asked about");
+  console.log("7 over MCP: the reviewer's and the requester's tools, not reading other chats, the chat known from the call; by its id, by code, read with the tool, as auto mode's reviewer alone and beside ChatGPT; the App closed is asked about");
 }
 
 // 8. the bridge makes the chat itself: read-only before anything is told to it,
@@ -562,6 +562,59 @@ console.log("6 only the bridge's own tools are approved by its hook");
   await c.close();
   fs.rmSync(repo, { recursive: true, force: true });
   console.log("8 the bridge makes the chat in the App, with the model asked for, its rules first and then the review; nothing is held back when they can't be set; as auto mode's reviewer, kept, replaced, one of several, and not used once auto mode changed");
+}
+
+// 9. the other way round: a Gemini chat in the App works and asks ChatGPT for
+// reviews, at the moments that matter; the answer wakes it there
+{
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-antigravity-repo-"));
+  spawnSync("git", ["-C", repo, "init", "-q"]);
+  fs.writeFileSync(path.join(repo, "a.js"), "one\n");
+  side = sidecar();
+  const W = chat();
+  const app = new Client({ name: "antigravity", version: "0" });
+  await app.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve(import.meta.dirname, "../src/server.mjs"), "--side", "antigravity"], env: process.env, stderr: "ignore" }));
+  const tool = async (name, args) => {
+    const r = await app.callTool({ name, arguments: args, _meta: { "antigravity.google/conversation_id": W.id } });
+    return { text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent };
+  };
+  const auto = () => state().auto[`antigravity:${W.id}`];
+  // its folder isn't known: named; every turn isn't there yet
+  assert.match((await tool("bridge_review", { reviewer: "openai", request: "Look." })).text, /name the folders or files in `paths`/);
+  assert.match((await tool("bridge_auto", { on: true })).text, /name the folders or files in `paths`/);
+  assert.match((await tool("bridge_auto", { on: true, every_turn: true, paths: [repo] })).text, /doesn't review every turn on its own/);
+  // once, from a new ChatGPT chat: the answer is handed to the chat in the App
+  const once = await tool("bridge_review", { reviewer: "openai", request: "Look at a.js.", paths: [repo] });
+  assert.match(once.text, /sent to a new ChatGPT thread \(gpt-new-\d+/);
+  const G = state().links[once.is.id].advisor;
+  await call("advise", { endpoint: G, requestId: request(once.is.id).id, decision: "changes_requested", blocking: [{ title: "FIX-IT" }] });
+  const res = await answerTo(once.is.id);
+  await hasIt(W, res.id);
+  // its next round names its folders too, so its approval covers them
+  assert.match((await tool("bridge_review", { round_of: once.is.id, request: "Fixed." })).text, /name the folders or files in `paths`/);
+  const next = await tool("bridge_review", { round_of: once.is.id, request: "Fixed.", paths: [repo] });
+  assert.ok(request(next.is.id).text.includes(fs.realpathSync(repo)) || request(next.is.id).text.includes(repo), "with the folder to look at");
+  await call("advise", { endpoint: G, requestId: request(next.is.id).id, decision: "approved" });
+  await answerTo(next.is.id);
+  assert.match(calls().findLast((x) => x.id === W.id).text, /^CODEX: The review you asked for: [\s\S]*FIX-IT[\s\S]*bridge_review\(round_of="L\d+"\)/);
+  // auto mode: a turn doesn't end with what its reviewer hasn't approved, once
+  assert.match((await tool("bridge_auto", { on: true, paths: [repo], thread_id: G.id })).text, /Auto mode is on, with ChatGPT chat gpt-new-\d+ as the reviewer/);
+  assert.ok(!auto().everyTurn);
+  fs.writeFileSync(path.join(repo, "a.js"), "two\n");
+  const end = () => stop(W);
+  assert.deepEqual(end().decision, "continue");
+  assert.match(end().decision ?? "", /^$/, "said once for the same changes");
+  const step = await tool("bridge_review", { request: "A step.", paths: [repo] });
+  assert.match(step.text, /sent to (auto mode's reviewer|ChatGPT thread gpt-new-)/);
+  assert.equal(end().decision, undefined, "not while its review waits");
+  await call("advise", { endpoint: G, requestId: request(step.is.id).id, decision: "approved" });
+  await hasIt(W, (await answerTo(step.is.id)).id);
+  assert.equal(end().decision, undefined, "approved: it ends");
+  await tool("bridge_auto", { on: false });
+  await app.close();
+  await kill(side);
+  fs.rmSync(repo, { recursive: true, force: true });
+  console.log("9 the other way round: a Gemini chat in the App asks ChatGPT for reviews, the answer wakes it there, and auto mode's end-of-turn check holds its turns");
 }
 
 console.log("antigravity tests passed");

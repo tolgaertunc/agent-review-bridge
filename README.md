@@ -162,7 +162,8 @@ This adds a plugin of the bridge's own to the App, which loads it by itself. The
 - **A chat you name or that joins keeps its own model and permissions.** It is told to review read-only, but nothing enforces that; with the App's "Auto" preset it may run commands outside the sandbox without asking.
 - **The model** is checked: the bridge needs the Antigravity CLI (`agy`) to know the names, and uses a new chat only if its first turn really ran on the model asked for. Without a model, the App's own choice is used.
 - **A busy chat** gets the request at its next step, not after its turn. A deleted chat, a turn that fails or one that ends without an answer is told to the agent with the reason.
-- **The App has to be open;** if it isn't, you are asked first. After an update of the bridge, restart it like the other two. A Gemini chat there can't ask for reviews yet.
+- **The App has to be open;** if it isn't, you are asked first. After an update of the bridge, restart it like the other two.
+- **The other way round:** a Gemini chat in the App can ask ChatGPT or Claude for reviews, once or in auto mode, as a Claude chat does: *"auto mode, with gpt-6.2-sol high"*. The answer arrives in that chat and wakes it, and auto mode's end-of-turn check holds its turns. It has to name its folders (`paths`), since the App doesn't tell the bridge, and auto mode there doesn't review every turn on its own yet.
 - Checked on macOS with Antigravity 2.38.0. It relies on the App's documented plugins, hooks, sidecars and permission rules, and on the chat's id in its tool calls and the project file's form, which aren't documented.
 
 ### Every turn

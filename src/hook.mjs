@@ -82,9 +82,19 @@ async function antigravityHook() {
   // by itself when it ends)
   if (event === "stop" && id && input.fullyIdle !== false) {
     const at = Date.now();
+    // auto mode in this chat, as in the other apps: the turn goes on once
+    // with what the reviewer hasn't approved yet (nothing is ended by it)
+    const me = { app, id: String(id) };
+    const state = readState();
+    const auto = !fs.existsSync(PENDING_FILE) && autoFor(state, me);
+    const waiting = activeLinks(state).some((l) => l.mode === "review" && l.advisor && sameEndpoint(l.primary, me));
     const failed = !["NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "TERMINAL_CUSTOM_HOOK", "INJECTED_RESPONSE"].includes(input.terminationReason);
+    const reason = !failed && auto && !auto.everyTurn && !waiting && autoCheck(state, me, auto, false);
+    if (reason) {
+      await answer({ decision: "continue", reason });
+      process.exit(0);
+    }
     seedEnded(input, failed);
-    const me = { app, id };
     const behind = fs.existsSync(PENDING_FILE);
     const open = (readState()?.messages ?? []).filter((m) => sameEndpoint(m.toEndpoint, me) && !m.settledAt && !m.failure && !m.answeredAt && !m.dropped);
     // a chat that has nothing of the bridge's isn't looked at
@@ -115,9 +125,8 @@ const input = await readStdin();
 // diagnostics: with <data dir>/debug-hooks present, log every invocation
 if (fs.existsSync(path.join(DATA_DIR, "debug-hooks")))
   hookLog({ debug: true, session_id: input.session_id ?? null, turn_id: input.turn_id ?? null, keys: Object.keys(input), argv: process.argv.slice(2) });
-if (app === "antigravity") await antigravityHook();
 const endpoint = input.session_id ? { app, id: input.session_id } : null;
-if (!endpoint || !["claude", "openai"].includes(app)) process.exit(0);
+if (app !== "antigravity" && (!endpoint || !["claude", "openai"].includes(app))) process.exit(0);
 const t0 = Date.now();
 // The bridge keeps its state beside state.json while state.json can't be
 // replaced (Windows: another process has it open), so state.json may be
@@ -170,6 +179,48 @@ const involved = (state) =>
 // would be cut off)
 function answer(obj) {
   return new Promise((resolve) => process.stdout.write(JSON.stringify(obj), resolve));
+}
+
+if (app === "antigravity") await antigravityHook();
+
+// Auto mode at key moments: a turn doesn't end with changes the reviewer
+// hasn't approved. Once for the same changes (stopping again goes through: the
+// agent may be waiting for the user or have to stop). The reason to give, or
+// null. (`chained`: a ChatGPT turn this check continued)
+function autoCheck(state, endpoint, auto, chained) {
+  const unreviewed = [];
+  const unchecked = [];
+  for (const [p, v] of Object.entries(auto.paths ?? {})) {
+    // never approved and gone: nothing is left for the reviewer to judge
+    if (v.approved == null && gone(p)) continue;
+    const fp = fingerprint(p);
+    if (fp.error) unchecked.push(`${p} (${fp.error})`);
+    else if (fp.hash !== v.approved) unreviewed.push(p);
+  }
+  // auto mode's first review waits for a chat to join with its code: said so
+  // once per code, instead of asking for another review
+  const joining = activeLinks(state).find((l) => l.mode === "review" && l.autoReviewer && !l.advisor && l.joinCode && sameEndpoint(l.primary, endpoint));
+  const key = JSON.stringify([unreviewed.map((p) => [p, fingerprint(p).hash]), unchecked, joining?.joinCode ?? null]);
+  // a tracked folder that was deleted is a change too: said so
+  const named = unreviewed.map((p) => (fs.existsSync(p) ? p : `${p} (no longer there)`));
+  const keyIn = (file) => {
+    try {
+      return JSON.parse(fs.readFileSync(file, "utf8")).key;
+    } catch {
+      return null; // not told yet
+    }
+  };
+  const told = keyIn(guardFile(endpoint));
+  const before = chained ? keyIn(chainFile(endpoint)) : null;
+  if (!unreviewed.length && !unchecked.length) {
+    fs.rmSync(guardFile(endpoint), { force: true });
+    return null;
+  }
+  if (told === key || before === key) return null;
+  fs.writeFileSync(guardFile(endpoint), JSON.stringify({ key, at: Date.now() }));
+  if (endpoint.app === "openai") fs.writeFileSync(chainFile(endpoint), JSON.stringify({ key, at: Date.now() }));
+  hookLog({ autoGuard: unreviewed, unchecked });
+  return joining && unreviewed.length ? [autoJoinWait(joining.id, joining.joinCode, endpoint.app), unchecked.length && autoGuard([], unchecked)].filter(Boolean).join(" ") : autoGuard(named, unchecked);
 }
 
 if (event === "stop") {
@@ -232,37 +283,9 @@ if (event === "stop") {
   // (every turn reviewed on its own: no check needed; nor while state.json
   // may be behind what the bridge keeps: see stateBehind)
   if (auto && !everyTurn && !reviewPending(state) && !stateBehind()) {
-    const unreviewed = [];
-    const unchecked = [];
-    for (const [p, v] of Object.entries(auto.paths ?? {})) {
-      // never approved and gone: nothing is left for the reviewer to judge
-      if (v.approved == null && gone(p)) continue;
-      const fp = fingerprint(p);
-      if (fp.error) unchecked.push(`${p} (${fp.error})`);
-      else if (fp.hash !== v.approved) unreviewed.push(p);
-    }
-    // auto mode's first review waits for a chat to join with its code: said so
-    // once per code, instead of asking for another review
-    const joining = activeLinks(state).find((l) => l.mode === "review" && l.autoReviewer && !l.advisor && l.joinCode && sameEndpoint(l.primary, endpoint));
-    const key = JSON.stringify([unreviewed.map((p) => [p, fingerprint(p).hash]), unchecked, joining?.joinCode ?? null]);
-    // a tracked folder that was deleted is a change too: said so
-    const named = unreviewed.map((p) => (fs.existsSync(p) ? p : `${p} (no longer there)`));
-    const keyIn = (file) => {
-      try {
-        return JSON.parse(fs.readFileSync(file, "utf8")).key;
-      } catch {
-        return null; // not told yet
-      }
-    };
-    const told = keyIn(guardFile(endpoint));
-    const chained = app === "openai" && input.stop_hook_active ? keyIn(chainFile(endpoint)) : null;
-    if (!unreviewed.length && !unchecked.length) fs.rmSync(guardFile(endpoint), { force: true });
-    else if (told !== key && chained !== key) {
-      fs.writeFileSync(guardFile(endpoint), JSON.stringify({ key, at: Date.now() }));
-      if (app === "openai") fs.writeFileSync(chainFile(endpoint), JSON.stringify({ key, at: Date.now() }));
-      const reason = joining && unreviewed.length ? [autoJoinWait(joining.id, joining.joinCode, app), unchecked.length && autoGuard([], unchecked)].filter(Boolean).join(" ") : autoGuard(named, unchecked);
+    const reason = autoCheck(state, endpoint, auto, app === "openai" && input.stop_hook_active);
+    if (reason) {
       await answer({ decision: "block", reason });
-      hookLog({ autoGuard: unreviewed, unchecked, ms: Date.now() - t0 });
       process.exit(0); // the turn goes on: it hasn't ended yet
     }
   }
