@@ -873,6 +873,11 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   // (a watch from an earlier step can finish at any moment: not this read's doing)
   const stateNow = () => JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")), (k, v) => (k === "watch" ? undefined : v));
   const state = stateNow();
+  // where two states differ, so a failure names the field (CI cuts long diffs)
+  const changes = (a, b, at = "") =>
+    a && b && typeof a === "object" && typeof b === "object"
+      ? [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap((k) => changes(a[k], b[k], `${at}.${k}`))
+      : JSON.stringify(a) === JSON.stringify(b) ? [] : [`${at}: ${JSON.stringify(a)?.slice(0, 120)} -> ${JSON.stringify(b)?.slice(0, 120)}`];
   const links = (await call(claude, "bridge_status")).content[0].text.match(/"id": "L\d+"/g)?.length;
   let t = textOf(await reader({ name: "release checklist" }));
   assert.match(t, /^\[AGENT-REVIEW-BRIDGE\] Chat "Release checklist" \(Claude Code, [^)]*sub[^)]*\): 2 messages, the newest/);
@@ -955,7 +960,8 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   else fs.writeFileSync(cfg, had);
   // no way to tell who is asking on the shared ChatGPT server: no read
   assert.match(textOf(await call(openai, "bridge_read_chat", { id: "c-notes-1" })), /Can't tell which chat this is/);
-  assert.equal(stateNow(), state, "reading changes no bridge state");
+  const after = stateNow();
+  assert.ok(after === state, `reading changes no bridge state; changed:\n${changes(JSON.parse(state), JSON.parse(after)).slice(0, 20).join("\n")}`);
   assert.equal((await call(claude, "bridge_status")).content[0].text.match(/"id": "L\d+"/g)?.length, links, "and makes no link");
   console.log("5i bridge_read_chat over MCP: each side reads only the other app; a list when ambiguous, where it looked when nothing matches, the caller's folder, cursors checked, reviewers refused; no state change");
 }
