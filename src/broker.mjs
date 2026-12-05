@@ -45,7 +45,7 @@ const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 28);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 29);
 
 export const SIDES = ["claude", "openai"];
 // Chats a listener hands their messages to, and whose hooks report the end of
@@ -64,11 +64,15 @@ const MID_TURN = "Added by the user while the turn was running:";
 const MAX_ANSWER = 10_000;
 const DECISIONS = ["approved", "changes_requested"];
 // Emergency stop for two agents stuck in a fix loop: rounds in a row without
-// approval. The primary decides when it's stuck well before this.
+// approval. The requester is told to ask the user well before this.
 const MAX_ROUNDS = () => {
   const n = Number(process.env.AGENT_REVIEW_BRIDGE_MAX_ROUNDS);
-  return Number.isInteger(n) && n > 0 ? n : 20; // a typo mustn't turn the stop off
+  return Number.isInteger(n) && n > 0 ? n : 6; // a typo mustn't turn the stop off
 };
+// After this many [CHANGES REQUESTED] in a row the requester asks the user
+// instead of another round (an instruction, not a refusal: the user may want
+// more); auto mode reviewing every turn stops its loop there
+const SOFT_STOP = 3;
 const DAY = 24 * 3600_000;
 // bridge_status shows closed links only from the last hour, at most this many
 const STATUS_RECENT = { ms: 3600_000, count: 5 };
@@ -357,11 +361,15 @@ export function nextStep(m) {
   if (m.kind === "review-result") {
     const step =
       m.decision === "approved" && m.group && !m.plan
-        ? `Approved by all; the nits are optional. ${GROUP_SCOPE}`
+        ? `Approved by all. ${AFTER_APPROVAL} ${GROUP_SCOPE}`
+        : m.decision === "approved" && m.plan
+        ? "Approved. Fold any should_fix items into the plan, or say why not, before you show it or act on it; the nits are optional."
         : m.decision === "approved"
-        ? "Approved; the nits are optional."
+        ? `Approved. ${AFTER_APPROVAL}`
         : m.lastRound
           ? "Changes requested, and that was the last round allowed: stop and ask the user how to proceed."
+          : m.softStop && m.decision === "changes_requested"
+            ? `Changes requested for the ${ordinal(m.softStop === true ? SOFT_STOP : m.softStop)} round in a row: don't ask for another round. Tell the user, in their language, what is still disputed and what each side says, and ask how to proceed.`
           : m.decision === "failed" && m.group
             ? `Not every reviewer answered, so nothing is approved: tell the user, in their language. To ask all of them again, use bridge_review(round_of="${m.linkId}"), once; if it fails again, ask the user how to proceed.`
           : m.decision === "changes_requested"
@@ -373,9 +381,24 @@ export function nextStep(m) {
   return `It is a message, not a review request: if it needs a reply, send one with bridge_send and reply_to "${m.id}" (not bridge_advise).`;
 }
 
+// What an approval leaves: should_fix items and nits, with no round of their own
+const AFTER_APPROVAL =
+  "Fix any should_fix items, or say why not; the nits are optional. Neither needs a round of its own: the next review you'd ask for anyway covers them. " +
+  "If there is none (this was the last one before committing or saying you're done) and you change files for them: in auto mode, ask for one short review of just those edits " +
+  "with a new bridge_review (no round_of); outside auto mode, tell the user what you changed.";
+const ordinal = (n) => ["first", "second", "third", "fourth", "fifth"][n - 1] ?? `${n}th`;
+
 // Several reviewers for one review: not in auto mode reviewing every turn
 // (a review of a turn has one reviewer)
 export const NO_GROUP_EVERY_TURN = "several reviewers work with the reviews you ask for at the moments that matter, not in auto mode reviewing every turn";
+
+// What a later round checks, in its heading
+const LATER_ROUND =
+  "Check that the open blocking items are fixed and what the fixes touched; judge new or substantially changed parts as usual, and reopen parts you accepted only on serious new evidence. " +
+  "Once the blocking items are closed, approve, listing what's left in should_fix and nits.";
+const LATER_ROUND_GROUP =
+  "Check that the earlier blocking items (yours and the other reviewers') are fixed and that the fixes broke nothing; judge new or substantially changed parts as usual, " +
+  "and reopen parts accepted earlier only on serious new evidence. Once they are closed, approve, listing what's left in should_fix and nits.";
 
 // Heads an approval that answers an earlier [CHANGES REQUESTED] (auto mode
 // reviewing every turn)
@@ -402,13 +425,14 @@ export const SWITCHED_NOTE =
 export const withoutCitations = (note) => (typeof note === "string" ? note.replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/g, "").trim() : note);
 
 // The one way an answer reads, in every chat: the decision first, then what
-// must change, then the nits, which never block approval
-export function renderAnswer({ decision, note, blocking = [], nits = [] }) {
+// must change, then what should, then the nits; only the first blocks approval
+export function renderAnswer({ decision, note, blocking = [], shouldFix = [], nits = [] }) {
   const item = (f) => `- ${f.title}${f.file ? ` (${f.file}${f.line ? `:${f.line}` : ""})` : ""}${f.detail ? `: ${withoutCitations(f.detail)}` : ""}`;
   return [
     decision === "approved" ? "[APPROVED]" : "[CHANGES REQUESTED]",
     note?.trim(),
     blocking.length && "Must fix:\n" + blocking.map(item).join("\n"),
+    shouldFix.length && "Should fix (in this change, or say why not; doesn't block approval):\n" + shouldFix.map(item).join("\n"),
     nits.length && "Nits (optional, don't block approval):\n" + nits.map(item).join("\n"),
   ]
     .filter(Boolean)
@@ -1068,8 +1092,8 @@ class BrokerState {
       let why = error ?? r.error;
       if (r.answer)
         try {
-          const { decision, note, blocking, nits } = r.answer;
-          this.op_advise({ endpoint: m.toEndpoint, requestId: m.id, decision, note, blocking, nits });
+          const { decision, note, blocking, should_fix: shouldFix, nits } = r.answer;
+          this.op_advise({ endpoint: m.toEndpoint, requestId: m.id, decision, note, blocking, shouldFix, nits });
           continue;
         } catch (e) {
           why = `its answer couldn't be used (${e.message || e})`;
@@ -1920,7 +1944,7 @@ class BrokerState {
       heading: failed
         ? `Retry of round ${round} of review ${this.firstRound(failed).id}: the previous attempt (${failed.id}) got no answer.`
         : prev
-          ? `Round ${round} of review ${this.firstRound(prev).id}: this turn answers your changes requested in ${prev.id}. Answer each point the agent disagrees with: accept it or hold, and say why.`
+          ? `Round ${round} of review ${this.firstRound(prev).id}: this turn answers your changes requested in ${prev.id}. Answer each point the agent disagrees with: accept it or hold, and say why. ${LATER_ROUND}`
           : null,
       previous: failed ? (failed.roundOf ? this.lastAnswer(failed) : null) : prev ? this.lastAnswer(prev) : null,
       lastMessage: job.lastMessage,
@@ -2026,7 +2050,7 @@ class BrokerState {
   // nits or when it ends a fix loop; an answer about a turn before the user's
   // latest prompt is a note too. Past the round cap the chat is told to stop,
   // and turns aren't reviewed until the user writes.
-  everyTurnAnswer(link, endpoint, { decision, text, nits }) {
+  everyTurnAnswer(link, endpoint, { decision, text, shouldFix, nits }) {
     Object.assign(link, { active: false, closedAt: Date.now(), decision });
     delete link.turn; // answered: it won't be sent again
     // a note that the answer waited for an approval: not after the answer
@@ -2038,8 +2062,9 @@ class BrokerState {
     if (decision === "approved") this.approvePaths(link);
     const entry = this.s.auto?.[autoKey(link.primary)];
     const key = autoKey(link.primary);
-    // an approval without nits is one line, so every turn's outcome is seen
-    const plain = decision === "approved" && !nits.length;
+    // an approval with nothing left to fix or weigh is one line, so every
+    // turn's outcome is seen
+    const plain = decision === "approved" && !nits.length && !shouldFix.length;
     const said = (full, when = "") => (plain ? `Your reviewer approved the turn in review ${link.id}${when}.` : full);
     // auto mode no longer reviews every turn (switched to key moments; turned
     // off, its reviews were closed): the answer still comes, with the next
@@ -2074,7 +2099,7 @@ class BrokerState {
       return { delivered: "next prompt", text };
     }
     entry.rounds = (entry.rounds ?? 0) + 1;
-    if (entry.rounds >= MAX_ROUNDS()) {
+    if (entry.rounds >= Math.min(SOFT_STOP, MAX_ROUNDS())) {
       Object.assign(entry, { stopped: true, chain: null });
       const stop = `${entry.rounds} rounds in a row without approval.\n\n${text}`;
       return { delivered: "now", text, stopped: true, ...this.post({ from: endpoint.app, toEndpoint: link.primary, kind: "stop", linkId: link.id, text: stop }) };
@@ -2276,7 +2301,8 @@ class BrokerState {
     if (!lead || lead.groupDone || members.some((l) => l.active)) return;
     const all = members.map((l) => l.decision);
     const decision = all.every((d) => d === "approved") ? "approved" : all.includes("changes_requested") ? "changes_requested" : "failed";
-    Object.assign(lead, { groupDone: true, groupDecision: decision });
+    // rejections in a row count the group's verdicts, not its members' rounds
+    Object.assign(lead, { groupDone: true, groupDecision: decision, rejections: this.rejectionsBefore(lead) + (decision === "changes_requested" ? 1 : 0) });
     this.dropUnheard((w) => w.linkId === gid, "the review ended");
     const short = decision === "approved" && this.rosterShort(lead);
     if (decision === "approved" && !lead.plan && !short) this.approvePaths(lead);
@@ -2309,7 +2335,8 @@ class BrokerState {
     });
     const text = [top, ...answers].join("\n\n");
     const lastRound = decision === "changes_requested" && Math.max(...members.map((l) => l.round ?? 1)) >= MAX_ROUNDS();
-    this.post({ from: "bridge", toEndpoint: lead.primary, kind: "review-result", linkId: gid, text, decision, lastRound, group: true, short });
+    const softStop = decision === "changes_requested" && lead.rejections >= SOFT_STOP && lead.rejections;
+    this.post({ from: "bridge", toEndpoint: lead.primary, kind: "review-result", linkId: gid, text, decision, lastRound, softStop, group: true, short });
     logEvent({ op: "group_settled", id: gid, decision });
   }
 
@@ -2408,6 +2435,19 @@ class BrokerState {
     }
   }
 
+  // [CHANGES REQUESTED] in a row before this round of a review: kept on each
+  // round that ended with a verdict (a group's on its first link); a round
+  // with no answer adds none, so its retry carries the count on; a round saved
+  // by an older version without it counts by its verdict
+  rejectionsBefore(link) {
+    const prev = link.roundOf && this.s.links[link.roundOf];
+    if (!prev) return 0;
+    if (prev.rejections != null) return prev.rejections;
+    // a failed round, or one from before the count was kept: its verdict
+    const verdict = prev.group ? prev.groupDecision : prev.decision;
+    return this.rejectionsBefore(prev) + (verdict === "changes_requested" ? 1 : 0);
+  }
+
   // The next round, or a retry of a round that got no answer (it keeps its
   // number: a failure isn't a verdict and doesn't count toward the cap)
   nextRound(prev) {
@@ -2446,7 +2486,7 @@ class BrokerState {
     prev.continuedBy = id;
     const heading = retry
       ? `Retry of round ${round} of review ${this.firstRound(prev).id}: the previous attempt (${roundOf}) got no answer.`
-      : `Round ${round} of review ${roundOf} (earlier rounds ended with [CHANGES REQUESTED]). Answer each point the requester disagrees with: accept it or hold, and say why.`;
+      : `Round ${round} of review ${roundOf} (earlier rounds ended with [CHANGES REQUESTED]). Answer each point the requester disagrees with: accept it or hold, and say why. ${LATER_ROUND}`;
     const link = { id, mode: "review", name: prev.name ?? null, active: true, createdAt: Date.now(), primary, advisor: prev.advisor, advisories: [], round, roundOf };
     if (prev.plan) link.plan = true;
     if (prev.noGate) link.noGate = true;
@@ -2478,7 +2518,7 @@ class BrokerState {
       l.continuedBy = id;
       const heading = retry
         ? `Retry of round ${round} of review ${this.firstRound(l).id}: your previous attempt (${l.id}) got no answer.`
-        : `Round ${round} of review ${l.id} (it has ${n} reviewers, and is approved only once all approve; the requester changed the work since the last round). Answer each point the requester disagrees with: accept it or hold, and say why.`;
+        : `Round ${round} of review ${l.id} (it has ${n} reviewers, and is approved only once all approve; the requester changed the work since the last round). Answer each point the requester disagrees with: accept it or hold, and say why. ${LATER_ROUND_GROUP}`;
       const link = { id, mode: "review", name: l.name ?? null, active: true, createdAt: Date.now(), primary, advisor: l.advisor, advisories: [], round, roundOf: l.id };
       if (prev.plan) link.plan = true;
       if (prev.noGate) link.noGate = true;
@@ -2627,10 +2667,11 @@ class BrokerState {
   // agent asked for: the answer always goes back and the link closes; changes
   // requested can be continued with the next round (bridge_review round_of).
   // A turn auto mode sent on its own: see everyTurnAnswer.
-  op_advise({ endpoint, requestId, decision, note, blocking = [], nits = [] }) {
+  op_advise({ endpoint, requestId, decision, note, blocking = [], shouldFix, nits = [] }) {
+    shouldFix ??= []; // (null too: nothing may throw once the request is marked answered)
     if (!DECISIONS.includes(decision)) throw new Error(`decision must be one of ${DECISIONS.join("|")}`);
-    if (decision === "approved" && blocking.length) throw new Error("an approval can't have must-fix items; put minor points in nits, or request changes");
-    if (decision === "changes_requested" && !blocking.length) throw new Error("changes requested needs at least one must-fix item; if only nits are left, approve");
+    if (decision === "approved" && blocking.length) throw new Error("an approval can't have must-fix items; put real problems not worth another round in should_fix and minor points in nits, or request changes");
+    if (decision === "changes_requested" && !blocking.length) throw new Error("changes requested needs at least one must-fix item; if only should_fix items or nits are left, approve");
     if (!requestId) throw new Error("request_id is required: the id of the review request you answer (e.g. m9)");
     const req = this.s.messages.find((m) => m.id === requestId && sameEndpoint(m.toEndpoint, endpoint));
     if (!req) throw new Error(`no review request ${requestId} for this chat`);
@@ -2643,21 +2684,22 @@ class BrokerState {
     this.answered(req.id);
     const text =
       (late ? `(This answer came after the bridge told you none was coming for ${link.id}; it replaces that notice.)\n\n` : "") +
-      renderAnswer({ decision, note: withoutCitations(note), blocking, nits });
+      renderAnswer({ decision, note: withoutCitations(note), blocking, shouldFix, nits });
     link.advisories.push({ at: Date.now(), decision, text });
     const from = HEADLESS[endpoint.app] ? `\n\n(From the ${this.fullName(endpoint)}.)` : "";
-    if (link.everyTurn) return this.everyTurnAnswer(link, endpoint, { decision, text: text + from, nits });
+    if (link.everyTurn) return this.everyTurnAnswer(link, endpoint, { decision, text: text + from, shouldFix, nits });
     if (link.group) {
       Object.assign(link, { active: false, closedAt: Date.now(), decision });
       this.settleGroup(link.group);
       return { delivered: "group", text };
     }
     const lastRound = decision === "changes_requested" && (link.round ?? 1) >= MAX_ROUNDS();
-    Object.assign(link, { active: false, closedAt: Date.now(), decision });
+    Object.assign(link, { active: false, closedAt: Date.now(), decision, rejections: this.rejectionsBefore(link) + (decision === "changes_requested" ? 1 : 0) });
+    const softStop = decision === "changes_requested" && link.rejections >= SOFT_STOP && link.rejections;
     const short = decision === "approved" && this.rosterShort(link);
     if (decision === "approved" && !link.plan && !short) this.approvePaths(link);
     const shown = (short ? `${SHORT_NOTE}\n\n${text}` : text) + from;
-    const r = this.post({ from: endpoint.app, toEndpoint: link.primary, kind: "review-result", linkId: link.id, text: shown, decision, lastRound, short });
+    const r = this.post({ from: endpoint.app, toEndpoint: link.primary, kind: "review-result", linkId: link.id, text: shown, decision, lastRound, softStop, short });
     return { delivered: "now", text, ...r };
   }
 
@@ -2838,13 +2880,13 @@ class BrokerState {
     logEvent({ op: "waiting", id: m.id, maybe: true });
   }
 
-  post({ from, toEndpoint, kind, linkId, text, decision, lastRound, about, retry, auto, retried, maybe, everyTurn, group, short }) {
+  post({ from, toEndpoint, kind, linkId, text, decision, lastRound, softStop, about, retry, auto, retried, maybe, everyTurn, group, short }) {
     const msg = { id: "m" + ++this.s.seq, from, to: toEndpoint.app, toEndpoint, kind, linkId, text: text.slice(0, MAX_TEXT), ts: Date.now(), readAt: null };
     // a review's request and result say whether it is a plan, and whether
     // its plan waits for the user, as its link decided (each message is
     // rendered on its own later, by the hooks too)
     const link = ["review-request", "review-result"].includes(kind) ? this.s.links[linkId] : null;
-    Object.assign(msg, link?.plan && { plan: true }, link?.plan && link.noGate && !short && { noGate: true }, decision && { decision }, lastRound && { lastRound: true }, about && { about }, retry && { retry }, auto && { auto: true }, retried && { retried: true }, maybe && { maybe: true }, everyTurn && { everyTurn: true }, group && { group: true }, short && { short: true });
+    Object.assign(msg, link?.plan && { plan: true }, link?.plan && link.noGate && !short && { noGate: true }, decision && { decision }, lastRound && { lastRound: true }, softStop && { softStop }, about && { about }, retry && { retry }, auto && { auto: true }, retried && { retried: true }, maybe && { maybe: true }, everyTurn && { everyTurn: true }, group && { group: true }, short && { short: true });
     this.s.messages.push(msg);
     logEvent({ op: "send", id: msg.id, from, to: toEndpoint, kind, linkId, len: msg.text.length });
     return { id: msg.id };
@@ -3010,7 +3052,7 @@ class BrokerState {
     logEvent({ op: "receive", side, endpoint, ids: out.map((m) => m.id) });
     // everything nextStep reads goes along, so the instruction is the same as in a wake
     return {
-      messages: out.map(({ id, from, kind, linkId, text, ts, plan, noGate, decision, lastRound, about, retry, auto, retried, maybe, everyTurn, group, short }) => ({
+      messages: out.map(({ id, from, kind, linkId, text, ts, plan, noGate, decision, lastRound, softStop, about, retry, auto, retried, maybe, everyTurn, group, short }) => ({
         id,
         from,
         kind,
@@ -3021,6 +3063,7 @@ class BrokerState {
         noGate,
         decision,
         lastRound,
+        softStop,
         about,
         retry,
         auto,

@@ -424,7 +424,8 @@ server.registerTool(
       "The reviewer reads the changes itself: `paths` names the folders or files (git or not; default: this chat's folder), and the request tells it where and how to look. " +
       "For a plan (before implementing), use kind='plan': no paths unless you name some, and once it's reviewed you show the user the plan and verdict and wait for their approval (in auto mode, a plan you consult on by your own choice goes on once approved: own_initiative). " +
       "After [CHANGES REQUESTED], ask for the next round with round_of (the previous review's link id): same reviewer and kind, and say what you changed and where you disagree; " +
-      "after a review that got no answer, round_of asks the same reviewer again. " +
+      "after the third [CHANGES REQUESTED] in a row, ask the user how to proceed instead of another round. " +
+      "After a review that got no answer, round_of asks the same reviewer again. " +
       `reviewer='openai' opens a new ChatGPT thread for it (pick the model and effort; ${MODEL_CHOICE}), or continues in an earlier one (thread_id), which keeps that chat's context. ` +
       "Use thread_id only to go on with the same work (a later round, or a follow-up of it); for other work open a new thread, even with the same model. " +
       "A reviewer the user names by model (\"ask Astra\") means a new thread with that model, unless they point to an earlier chat. " +
@@ -891,19 +892,21 @@ server.registerTool(
     title: "Answer a review request",
     description:
       "Reviewer only: answer a review request with approved or changes_requested. Call exactly once per request, with its id as request_id, then write the text it returns as your reply. " +
+      "Only must-fix items block (blocking); a real problem not worth another round goes in should_fix, a minor point in nits. " +
       "A plain message (kind=message) is not a review request: answer it with bridge_send.",
     inputSchema: {
       request_id: z.string().describe("Id of the review request you answer (e.g. m9)"),
-      decision: z.enum(["approved", "changes_requested"]).describe("approved: nothing must change (nits allowed). changes_requested: at least one blocking item"),
+      decision: z.enum(["approved", "changes_requested"]).describe("approved: nothing must change (should_fix and nits allowed). changes_requested: at least one blocking item"),
       note: z.string().optional().describe("Short summary for the other agent"),
       blocking: z.array(FINDING).optional().describe("Must-fix items; required for changes_requested, none for approved"),
+      should_fix: z.array(FINDING).optional().describe("Real problems worth fixing in this change but not worth another round; they don't block approval"),
       nits: z.array(FINDING).optional().describe("Minor points; they never block approval"),
     },
     annotations: LOCAL,
   },
   async (a, extra) => {
-    const { request_id, ...rest } = a;
-    const r = await call("advise", { endpoint: await self(extra), requestId: request_id, ...rest });
+    const { request_id, should_fix, ...rest } = a;
+    const r = await call("advise", { endpoint: await self(extra), requestId: request_id, shouldFix: should_fix, ...rest });
     const how = { none: "Recorded; nothing sent.", "next prompt": "Will reach the other chat with its next prompt.", now: "Sent; the other chat is being woken.", group: "Recorded; it goes to the other chat together with the other reviewers' answers, once they are all in." };
     // the user can't see tool calls, so the answer goes into the chat too
     return withRules(`${how[r.delivered]} The user can't see tool calls: write this as your reply, unchanged:\n\n${r.text}`, r, { first: true });

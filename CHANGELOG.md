@@ -7,6 +7,7 @@ There are no tagged releases yet; the history below is by pull request on `main`
 - The README is rewritten for first-time users; the tools, internals and detailed limits move to [docs/reference.md](docs/reference.md).
 - Gemini can review, for either app, alone or as one of several reviewers. The bridge runs it through Google's Antigravity CLI (`agy`), read-only, with web search on by default (`geminiWebSearch`).
 - Gemini chats in the Antigravity App: as reviewers (one the bridge makes, read-only, or an open one by its id), and as working chats that ask ChatGPT or Claude for reviews, once or in auto mode. Set up with `node scripts/install.mjs --antigravity`.
+- Review loops end sooner. Reviewers block only on must-fix items (concrete harm or an unmet requirement if approved as it is) and put real problems not worth another round in a new `should_fix` list, which doesn't block approval. A later round checks the fixes rather than starting over. After the third "changes requested" in a row the agent asks the user instead of another round (in every-turn auto mode, turns aren't reviewed until the user writes), and the emergency cap drops from 20 rounds to 6.
 
 ## 2026-11-30: several reviewers and busy Claude sessions (#27, #31)
 

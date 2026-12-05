@@ -173,8 +173,8 @@ console.log(`5 one-off review ${rev.id}: request with diff → answer back → l
 const again = (await call(claude, "bridge_review", { reviewer: "openai", thread_id: REVIEWER, include_diff: false, request: "And now with quotes handled?" })).structuredContent;
 assert.equal(again.threadId, REVIEWER);
 const againReq = await deliveredTo(REVIEWER, /And now with quotes handled\?/);
-await call(openai, "bridge_advise", { request_id: againReq.match(/Review request (m\d+)/)[1], decision: "approved" }, asGpt(REVIEWER));
-assert.match(await receiveUntil(claude, undefined, /kind=review-result/), /\[APPROVED\][\s\S]*Approved; the nits are optional\./);
+await call(openai, "bridge_advise", { request_id: againReq.match(/Review request (m\d+)/)[1], decision: "approved", should_fix: [{ title: "Quoted newlines aren't handled." }] }, asGpt(REVIEWER));
+assert.match(await receiveUntil(claude, undefined, /kind=review-result/), /\[APPROVED\]\n\nShould fix \(in this change, or say why not; doesn't block approval\):\n- Quoted newlines aren't handled\.[\s\S]*Approved\. Fix any should_fix items, or say why not; the nits are optional\. Neither needs a round of its own/);
 console.log(`5a review ${again.id} continued in the earlier reviewer thread`);
 
 // 5a2. a plan review: no diff by default, the reviewer is told it's a plan,
@@ -227,7 +227,7 @@ assert.match(r2req, /This is a plan, not finished work/);
 const again2 = await claude.callTool({ name: "bridge_review", arguments: { round_of: planRev.id, request: "twice" } });
 assert.ok(again2.isError && /already continued/.test(textOf(again2)), textOf(again2));
 await call(openai, "bridge_advise", { request_id: r2req.match(/Plan review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-thread-planner"));
-assert.match(await receiveUntil(claude, undefined, new RegExp(`kind=review-result plan decision=approved link=${round2.id}`)), /Approved; the nits are optional\. This was a plan review/);
+assert.match(await receiveUntil(claude, undefined, new RegExp(`kind=review-result plan decision=approved link=${round2.id}`)), /Approved\. Fold any should_fix items into the plan, or say why not, before you show it or act on it; the nits are optional\. This was a plan review/);
 console.log(`5a4 round 2 (${round2.id}) of plan review ${planRev.id}: same reviewer, still a plan, approved; a second continuation refused`);
 
 // 5b. bridge_send goes to the linked chat (and so wakes it); a plain message

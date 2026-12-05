@@ -78,6 +78,25 @@ for (const P of [C, G]) {
 }
 console.log("1 a Gemini reviewer, from either side: one round and the next in the same conversation, read-only, with the user's rules; its run folders go");
 
+// 1a. should_fix: asked for, and carried into the answer; an answer without
+// the field (as test 1's approvals are) still counts
+{
+  will("shouldfix");
+  const a = await call("link_create", { primary: C, advisor: gemini(), request: "Review." });
+  const res = await answerTo(a.id);
+  assert.equal(res.decision, "approved");
+  assert.match(res.text, /Should fix \(in this change, or say why not; doesn't block approval\):\n- GEMINI-SHOULD \(a\.js:5\): Handle the empty case\./);
+  assert.match(runs().at(-1).prompt, /decision, note, blocking, should_fix and nits/);
+  // should_fix given but null: refused like any malformed answer, and told as a failure
+  will("nullshould");
+  const b = await call("link_create", { primary: C, advisor: gemini(), request: "Review." });
+  const bad = await answerTo(b.id);
+  assert.equal(bad.kind, "failed");
+  assert.match(bad.text, /a field is missing or malformed/);
+  assert.equal(state().links[b.id].active, false, "the review doesn't stay open");
+}
+console.log("1a a Gemini reviewer's should_fix items reach the requester; answers without them still count");
+
 // 1b. web search: on unless the user turned it off, from the next review on. A
 // conversation keeps its tools, so a change starts a new one
 {

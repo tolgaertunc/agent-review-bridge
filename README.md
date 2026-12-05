@@ -91,7 +91,7 @@ To see the whole exchange, open the reviewer's chat: requests arrive there start
 
 ## How reviews work
 
-Every answer is a decision, a short note, must-fix items, and nits:
+Every answer is a decision, a short note, and up to three kinds of findings:
 
 ```text
 [CHANGES REQUESTED]
@@ -101,13 +101,18 @@ The empty list case breaks the page.
 Must fix:
 - prices=[] throws in reduce (price.js:3): handle the empty list first.
 
+Should fix (in this change, or say why not; doesn't block approval):
+- No test covers a single price.
+
 Nits (optional, don't block approval):
 - Name the function averagePriceCents.
 ```
 
-- **Always a clear decision:** an approval with must-fix items, or a rejection without any, is refused. Nits never block approval.
+- **Only real problems block:** a must-fix item is something that would do concrete harm, or miss an explicit requirement, if approved as it is: a bug in conditions that realistically happen, a regression that matters, data loss, a security hole, or work that doesn't do what was asked. A real problem not worth another round is a should-fix item, and style or wording is a nit. Neither blocks approval.
+- **Always a clear decision:** an approval with must-fix items, or a rejection without any, is refused.
 - **The reviewer reads the changes itself:** the request says what to review and what deviated from the plan. For git paths it gives a short status and a read-only `git diff` command; for paths outside git it lists files for the reviewer to read directly. Nothing is pasted unless the reviewer says it can't read them.
-- **The fix loop:** after `[CHANGES REQUESTED]` the agent is told to fix what holds up, say why when a finding is wrong, and ask for the next round, which goes to the same reviewer with its previous answer. After 20 rounds without approval the loop stops and the agent asks you (`AGENT_REVIEW_BRIDGE_MAX_ROUNDS`).
+- **The fix loop:** after `[CHANGES REQUESTED]` the agent is told to fix what holds up, say why when a finding is wrong, and ask for the next round, which goes to the same reviewer with its previous answer. A later round checks that the must-fix items are fixed and what the fixes touched, rather than starting over. After the third `[CHANGES REQUESTED]` in a row the agent stops and asks you what to do; after 6 rounds the bridge refuses more (`AGENT_REVIEW_BRIDGE_MAX_ROUNDS`).
+- **After an approval:** the agent fixes the should-fix items or says why not. They get no round of their own: the next review covers them, and after the last one (before committing or saying it's done) one short review of just those edits.
 - **Plan reviews:** the reviewer's `[APPROVED]` is not your approval; the agent waits for your go-ahead.
 
 ## Auto mode
@@ -180,7 +185,7 @@ Auto mode can also review **every turn**, deterministically: the reviews don't d
 <details>
 <summary><b>Every turn in detail</b></summary>
 
-- **The fix loop:** after "changes requested", the agent's next turn is reviewed as the next round. An approval comes with the next prompt as one line, or in full with its nits or when it ends a fix loop. The agent still asks for a plan review before settling a direction.
+- **The fix loop:** after "changes requested", the agent's next turn is reviewed as the next round. After the third "changes requested" in a row, turns aren't reviewed until you write. An approval comes with the next prompt as one line, or in full with its should-fix items or nits, or when it ends a fix loop. The agent still asks for a plan review before settling a direction.
 - **Reviews wait their turn:** one review per chat is out at a time and the next waits for it. While ChatGPT is closed or at its usage limit, reviews wait and go once it can answer, and a review that fails is sent again. Past ten waiting turns the oldest are dropped, and said (their changes are in the next review). A turn you stopped isn't reviewed on its own: its changes are in the next review too.
 - **A reviewer's own turns aren't reviewed,** so two chats that review each other don't go round.
 - The full rules (queues, retries, what is dropped and when) are in the [reference](docs/reference.md#every-turn-in-detail). Every-turn auto mode replaced the earlier advisor mode; see the [changelog](CHANGELOG.md).
@@ -239,7 +244,7 @@ Run `npm run doctor` first; it prints a fix for each problem it finds.
 - **The installer can't find the Claude Code CLI:** it prints the `claude mcp add-json` command to run yourself, or set `AGENT_REVIEW_BRIDGE_CLAUDE_BIN` and run it again.
 - **The bundled `codex` isn't found:** set `AGENT_REVIEW_BRIDGE_CODEX_BIN` to ChatGPT Desktop's own `codex`; `doctor` shows which one is used.
 
-Other settings: `AGENT_REVIEW_BRIDGE_AGY_BIN` (Antigravity CLI), `AGENT_REVIEW_BRIDGE_CONFIG_DIR` (where `rules.md` and `config.json` live), `AGENT_REVIEW_BRIDGE_DIR` (state), `AGENT_REVIEW_BRIDGE_PORT` (broker port, default 7457), `AGENT_REVIEW_BRIDGE_MAX_ROUNDS` (default 20).
+Other settings: `AGENT_REVIEW_BRIDGE_AGY_BIN` (Antigravity CLI), `AGENT_REVIEW_BRIDGE_CONFIG_DIR` (where `rules.md` and `config.json` live), `AGENT_REVIEW_BRIDGE_DIR` (state), `AGENT_REVIEW_BRIDGE_PORT` (broker port, default 7457), `AGENT_REVIEW_BRIDGE_MAX_ROUNDS` (default 6).
 
 ## Known limits
 
