@@ -237,7 +237,7 @@ const CODEX_HOOKS = {
       (c.plugins ??= {})[PLUGIN] = { ...c.plugins[PLUGIN], enabled: true };
       (c.sidecars ??= {})[SIDECAR] = { ...c.sidecars[SIDECAR], enabled: true };
     });
-    console.log(`set up in the Antigravity App (${plugin}); it loads by itself, no restart needed`);
+    console.log(had ? `updated in the Antigravity App (${plugin}): quit the App and open it again to load the change` : `set up in the Antigravity App (${plugin}); it loads by itself, no restart needed`);
   }
 }
 

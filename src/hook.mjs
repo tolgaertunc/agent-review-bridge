@@ -32,6 +32,7 @@ import { baseline, fingerprint, withinBudget } from "./git.mjs";
 import { autoFor, AUTO_RULES, AUTO_RULES_SHORT, AUTO_RULES_EVERY, AUTO_RULES_EVERY_SHORT, AUTO_REMINDER, REMIND_AFTER, autoGuard, autoJoinWait, standingReviewer, GUARD_HEAD } from "./auto.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { bridgeMessages, messageKey, MCP_NAME } from "./antigravity.mjs";
+import { seedEnded } from "./appchats.mjs";
 
 const args = process.argv.slice(2);
 const opt = (name) => {
@@ -81,12 +82,13 @@ async function antigravityHook() {
   // by itself when it ends)
   if (event === "stop" && id && input.fullyIdle !== false) {
     const at = Date.now();
+    const failed = !["NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "TERMINAL_CUSTOM_HOOK", "INJECTED_RESPONSE"].includes(input.terminationReason);
+    seedEnded(input, failed);
     const me = { app, id };
     const behind = fs.existsSync(PENDING_FILE);
     const open = (readState()?.messages ?? []).filter((m) => sameEndpoint(m.toEndpoint, me) && !m.settledAt && !m.failure && !m.answeredAt && !m.dropped);
     // a chat that has nothing of the bridge's isn't looked at
     if (open.length || behind) {
-      const failed = !["NO_TOOL_CALL", "TERMINAL_STEP_TYPE", "TERMINAL_CUSTOM_HOOK", "INJECTED_RESPONSE"].includes(input.terminationReason);
       const seen = bridgeMessages(input.transcriptPath).filter((m) => behind || open.some((o) => messageKey(o) === m.key));
       // one it read with bridge_receive isn't in the transcript as a message
       const fetched = open.filter((m) => m.fetchedAt && m.fetchedAt <= at).map((m) => ({ key: messageKey(m) }));

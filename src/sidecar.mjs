@@ -7,10 +7,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { DATA_DIR, PENDING_FILE, readState, writeOutbox, listenerFile, inlineText, advisorLeftover } from "./broker.mjs";
+import { DATA_DIR, PENDING_FILE, PROTOCOL, readState, writeOutbox, listenerFile, inlineText, advisorLeftover } from "./broker.mjs";
 import { bridgeMessages, mark, messageKey, transcriptOf } from "./antigravity.mjs";
 import { commandOf } from "./headless.mjs";
+import { keepReadOnly, madeIn, makeChats } from "./appchats.mjs";
 import { rulesBlock } from "./rules.mjs";
+import { readConfig } from "./config.mjs";
 
 const BIN = process.env.AGENT_REVIEW_BRIDGE_AGENTAPI_BIN || "agentapi";
 // how long a message whose handing over was cut off is looked for in the chat
@@ -23,7 +25,7 @@ const CLAIMS = path.join(DATA_DIR, "antigravity");
 const claimOf = (m) => path.join(CLAIMS, messageKey(m));
 fs.mkdirSync(CLAIMS, { recursive: true, mode: 0o700 });
 
-const beat = () => fs.writeFileSync(beatFile, JSON.stringify({ pid: process.pid, beat: Date.now() }));
+const beat = () => fs.writeFileSync(beatFile, JSON.stringify({ pid: process.pid, beat: Date.now(), protocol: PROTOCOL }));
 const newer = () => {
   try {
     return JSON.parse(fs.readFileSync(beatFile, "utf8")).pid !== process.pid;
@@ -48,27 +50,35 @@ const failed = (m, why, maybe = false) => {
   writeOutbox("wake_failed", { key: messageKey(m), why, maybe });
 };
 
-function send(m) {
-  // as the user's side of the chat, as a ChatGPT thread gets it: a message of
-  // the App's own kind would give another agent's text the App's authority
-  const text = [inlineText(m), rulesBlock(), mark(m)].filter(Boolean).join("\n\n");
-  const [cmd, args] = commandOf(BIN, ["send-message", "--as-user", m.toEndpoint.id, text]);
+// agentapi: { out }, { error } in the App's words, or { cut } when it was
+// stopped in the middle
+function api(args) {
+  const [cmd, argv] = commandOf(BIN, args);
   return new Promise((resolve) =>
-    execFile(cmd, args, { encoding: "utf8", timeout: 60_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, out, errOut) => {
-      let said = null;
+    execFile(cmd, argv, { encoding: "utf8", timeout: 60_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, errOut) => {
+      let out = null;
       try {
-        said = JSON.parse(out).error;
+        out = JSON.parse(stdout);
       } catch {
         // nothing it could say
       }
-      if (!err && !said) delivered(m);
-      // stopped in the middle: looked for in the chat below
-      else if (err?.killed || err?.signal) return resolve();
-      else if (/not.?found/i.test(said ?? "")) failed(m, "Antigravity has no chat with this id (it may have been deleted)");
-      else failed(m, `Antigravity didn't take the message (${String(said || errOut || err.message).trim().replace(/\s+/g, " ").slice(0, 300)})`);
-      resolve();
+      if (!err && !out?.error) resolve({ out });
+      else if (err?.killed || err?.signal) resolve({ cut: true, error: "it was stopped" });
+      else resolve({ error: String(out?.error || errOut || err.message).trim().replace(/\s+/g, " ").slice(0, 300) });
     }),
   );
+}
+
+async function send(m) {
+  // as the user's side of the chat, as a ChatGPT thread gets it: a message of
+  // the App's own kind would give another agent's text the App's authority
+  const noSearch = readConfig().geminiWebSearch === "off" && madeIn(m.toEndpoint.id) && "(The user doesn't want web searches for this.)";
+  const text = [inlineText(m), noSearch, rulesBlock(), mark(m)].filter(Boolean).join("\n\n");
+  const r = await api(["send-message", "--as-user", m.toEndpoint.id, text]);
+  if (r.cut) return; // looked for in the chat below
+  if (!r.error) delivered(m);
+  else if (/not.?found/i.test(r.error)) failed(m, "Antigravity has no chat with this id (it may have been deleted)");
+  else failed(m, `Antigravity didn't take the message (${r.error})`);
 }
 
 // A claim without a result: the one who made it was stopped while sending
@@ -92,20 +102,28 @@ function open() {
   return state && state.messages.filter((m) => m.toEndpoint?.app === "antigravity" && !m.readAt && !m.answeredAt && !m.failure && !m.dropped && !advisorLeftover(state, m));
 }
 
-// Made here: it is ours to send. Made before: its outcome is looked for.
+// Made here: it is ours to send
 function claim(m) {
   try {
     fs.writeFileSync(claimOf(m), String(process.pid), { flag: "wx", mode: 0o600 });
     return true;
   } catch {
-    look(m);
     return false;
   }
 }
 
+// chats asked for: on its own, so one being made doesn't hold up the messages
+setInterval(() => !newer() && makeChats(api, process.env.ANTIGRAVITY_PROJECT_ID), 300);
+
 for (let pruned = 0; ; ) {
   await new Promise((r) => setTimeout(r, 500));
-  for (let m; (m = open()?.find((x) => !told.has(claimOf(x)) && claim(x))); ) {
+  const due = (x) => !told.has(claimOf(x)) && (!fs.existsSync(claimOf(x)) || look(x));
+  for (let m; (m = open()?.find(due)); ) {
+    // a chat the bridge made is kept from changing files: first, and what was
+    // closed or taken by another meanwhile isn't sent
+    const project = madeIn(m.toEndpoint.id);
+    if (project) await keepReadOnly(project);
+    if (!open()?.some((x) => messageKey(x) === messageKey(m)) || !claim(m)) continue;
     // (tests: stopped right after the claim, or after the message went out)
     if (process.env.AGENT_REVIEW_BRIDGE_TEST_SIDECAR_DIES === "before") process.exit(9);
     await send(m);

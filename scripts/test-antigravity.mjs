@@ -24,11 +24,15 @@ Object.assign(process.env, {
   AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR: path.join(dir, "gemini"),
   ANTIGRAVITY_APP_DATA_DIR: path.join(dir, "app"),
   AGENT_REVIEW_BRIDGE_TEST_LOOK_MS: "1500",
+  AGENT_REVIEW_BRIDGE_AGY_BIN: path.resolve(import.meta.dirname, "fake-agy.mjs"),
+  ANTIGRAVITY_PROJECT_ID: "p-ours",
+  AGENT_REVIEW_BRIDGE_TEST_RULES_MS: "50",
+  AGENT_REVIEW_BRIDGE_TEST_CHAT_WAIT_MS: "6000",
 });
 fs.mkdirSync(path.join(dir, "config"));
 fs.writeFileSync(path.join(dir, "config", "rules.md"), "RULE-FROM-THE-USER\n");
 const { call, writeOutbox } = await import("../src/broker.mjs");
-const { bridgeMessages, mark, messageKey, transcriptOf, MCP_NAME } = await import("../src/antigravity.mjs");
+const { bridgeMessages, mark, messageKey, transcriptOf, MCP_NAME, SIDECAR } = await import("../src/antigravity.mjs");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const state = () => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
@@ -44,7 +48,15 @@ const answerTo = (linkId) => until(() => about(linkId), 10_000, `for the answer 
 const request = (linkId) => state().messages.find((m) => m.linkId === linkId && m.kind === "review-request");
 const calls = () => (fs.existsSync(path.join(dir, "agentapi.log")) ? fs.readFileSync(path.join(dir, "agentapi.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
 const sentTimes = (id) => calls().filter((c) => c.text.includes(`request ${id} `)).length;
-const mode = (m) => fs.writeFileSync(path.join(dir, "agentapi.json"), JSON.stringify({ mode: m }));
+const mode = (m, seed = null) => fs.writeFileSync(path.join(dir, "agentapi.json"), JSON.stringify({ mode: m, seed }));
+// the App's settings, and the project it has for the sidecar
+const settings = (user) => fs.writeFileSync(path.join(dir, "gemini", "config.json"), JSON.stringify({ userSettings: { enableTerminalSandbox: true, globalPermissionGrants: { allow: [] }, ...user } }));
+const projectFile = path.join(dir, "gemini", "projects", "p-ours.json");
+const project = () => JSON.parse(fs.readFileSync(projectFile, "utf8"));
+const freshProject = () => fs.writeFileSync(projectFile, JSON.stringify({ id: "p-ours", name: SIDECAR, projectResources: {}, permissionGrants: { permissionGrants: {}, v2Migrated: true }, sidecar: { sidecarId: SIDECAR } }));
+fs.mkdirSync(path.dirname(projectFile), { recursive: true });
+settings({});
+freshProject();
 
 // a chat in the App, and what its transcript gets
 const chat = () => {
@@ -313,7 +325,7 @@ console.log("6 only the bridge's own tools are approved by its hook");
   assert.match((await tool("bridge_review", ask)).text, /Nothing was sent: the bridge isn't set up in the Antigravity App/);
   fs.mkdirSync(path.join(dir, "gemini", "plugins", "agent-review-bridge"), { recursive: true });
   fs.writeFileSync(path.join(dir, "gemini", "plugins", "agent-review-bridge", "plugin.json"), "{}");
-  for (const [more, why] of [[{ thread_id: undefined }, /needs thread_id, the id of an open Gemini chat/], [{ thread_id: "--model=x" }, /isn't the id of a chat/], [{ model: "neon" }, /keeps its own model/]])
+  for (const [more, why] of [[{ thread_id: "--model=x" }, /isn't the id of a chat/], [{ model: "neon" }, /keeps its own model/]])
     assert.match((await tool("bridge_review", { ...ask, ...more })).text, why);
   assert.match((await tool("bridge_review", { ...ask, reviewer: "gemini" })).text, /use reviewer='antigravity'/);
   assert.ok(!Object.values(state().links).some((l) => l.primary.id === P.id));
@@ -381,6 +393,175 @@ console.log("6 only the bridge's own tools are approved by its hook");
   await app.close();
   fs.rmSync(repo, { recursive: true, force: true });
   console.log("7 over MCP: reviewer's tools only, the chat known from the call; by its id, by code, read with the tool, as auto mode's reviewer alone and beside ChatGPT; the App closed is asked about");
+}
+
+// 8. the bridge makes the chat itself: read-only before anything is told to it,
+// with the model asked for, and kept so before every message
+{
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-antigravity-repo-"));
+  const c = new Client({ name: "claude", version: "0" });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve(import.meta.dirname, "../src/server.mjs"), "--side", "claude"], env: { ...process.env, CLAUDE_CODE_SESSION_ID: "claude-makes", CLAUDE_PROJECT_DIR: repo, CLAUDE_CONFIG_DIR: path.join(dir, "claude") }, stderr: "ignore" }));
+  const tool = async (name, args) => {
+    const r = await c.callTool({ name, arguments: args });
+    return { text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent };
+  };
+  const P = { app: "claude", id: "claude-makes" };
+  const auto = () => state().auto[`claude:${P.id}`];
+  const made = () => calls().filter((x) => x.cmd === "new-conversation");
+  const links = () => Object.values(state().links).filter((l) => l.primary.id === P.id).length;
+  const ask = { reviewer: "antigravity", model: "neon", effort: "high", request: "Look at\nthis.", paths: [repo] };
+  const told = async (args, why) => {
+    const before = [links(), made().length];
+    assert.match((await tool("bridge_review", { ...ask, ...args })).text, why);
+    assert.equal(links(), before[0], "no review was made");
+    return made().length - before[1];
+  };
+  const answer = async (id, by, decision = "approved") => {
+    await hasIt(by, request(id).id);
+    await call("advise", { endpoint: by, requestId: request(id).id, decision, ...(decision === "approved" ? {} : { blocking: [{ title: "B" }] }) });
+    return answerTo(id);
+  };
+  // the App closed, or an older version of the bridge in it
+  assert.equal(await told({}, /the Antigravity App isn't open\. Ask the user/), 0);
+  fs.writeFileSync(path.join(dir, "listeners", "antigravity.json"), JSON.stringify({ pid: 1, beat: Date.now() }));
+  assert.equal(await told({}, /still runs an older version of the bridge/), 0);
+  side = sidecar();
+  await until(() => JSON.parse(fs.readFileSync(path.join(dir, "listeners", "antigravity.json"), "utf8")).pid === side.pid);
+  assert.equal(await told({ model: "gemini-9" }, /isn't one it offers/), 0);
+  // a first turn that fails, never ends, or ran another model: not used
+  for (const [seed, why] of [["fails", /first turn in the Antigravity App failed \(ERROR: RESOURCE_EXHAUSTED\)/], ["other", /used gemini-4-hydrogen-tiered-high instead of gemini-4-neon-high/], ["never", /didn't (end|finish) in time/]]) {
+    mode(null, seed);
+    assert.equal(await told({}, why), 1, seed);
+  }
+  mode(null);
+  // made, with the rules there first
+  const one = await tool("bridge_review", ask);
+  const chatMade = made().at(-1);
+  assert.deepEqual([chatMade.model, chatMade.title], ["gemini-4-neon-high", "Agent review bridge · Review: Look at this."]);
+  assert.match(chatMade.text, /^\(bridge chat [0-9a-f-]{36}\) You are a one-off reviewer[\s\S]*There is nothing to review yet/);
+  assert.ok(!chatMade.text.includes("Look at"), "nothing of the request in the first turn");
+  const R = { app: "antigravity", id: chatMade.id };
+  assert.match(one.text, new RegExp(`sent to the Gemini chat ${R.id} \\(gemini-4-neon-high\\) in Antigravity\\.[\\s\\S]*thread_id ${R.id}`));
+  const isReadOnly = () => {
+    const { permissionGrants: g, settings: t } = project();
+    return ["write_file(*)", `write_file(${fs.realpathSync.native(os.tmpdir())})`].every((r) => g.permissionGrants.deny?.includes(r)) && t?.permissionPreset === "AGENT_PERMISSION_PRESET_DEFAULT";
+  };
+  assert.ok(isReadOnly());
+  assert.equal(project().name, SIDECAR);
+  await answer(one.is.id, R, "changes_requested");
+  // the next round in the same chat: the rules are put back if they are gone,
+  // and what the user allowed in it stays; nothing is written otherwise
+  fs.writeFileSync(projectFile, JSON.stringify({ ...project(), settings: {}, permissionGrants: { permissionGrants: { allow: ["command(npm test)"] } } }));
+  const two = await tool("bridge_review", { round_of: one.is.id, request: "Fixed.", paths: [repo] });
+  assert.equal((await answer(two.is.id, R)).decision, "approved");
+  assert.ok(isReadOnly());
+  assert.deepEqual(project().permissionGrants.permissionGrants.allow, ["command(npm test)"]);
+  const written = fs.statSync(projectFile).mtimeMs;
+  const again = { reviewer: "antigravity", thread_id: R.id, request: "More.", paths: [repo] };
+  await answer((await tool("bridge_review", again)).is.id, R);
+  assert.equal(fs.statSync(projectFile).mtimeMs, written);
+  // the sandbox off, or the project gone: it goes on all the same; without a
+  // sandbox the user's own preset holds; another's project is never touched
+  settings({ enableTerminalSandbox: false });
+  await answer((await tool("bridge_review", again)).is.id, R);
+  assert.deepEqual([project().settings.permissionPreset, project().permissionGrants.permissionGrants.deny.includes("write_file(*)")], [undefined, true]);
+  settings({});
+  const foreign = JSON.stringify({ id: "p-ours", name: "mine", sidecar: { sidecarId: "other/x" } });
+  for (const change of [() => fs.writeFileSync(projectFile, foreign), () => fs.rmSync(projectFile)]) {
+    change();
+    await answer((await tool("bridge_review", again)).is.id, R);
+    if (fs.existsSync(projectFile)) assert.equal(fs.readFileSync(projectFile, "utf8"), foreign);
+  }
+  freshProject();
+  // closed while the rules are being put back: not sent
+  await kill(side);
+  side = sidecar({ AGENT_REVIEW_BRIDGE_TEST_RULES_MS: "2500" });
+  const closed = await tool("bridge_review", again);
+  await until(isReadOnly, 5000, "for the rules to be put back");
+  await call("link_close", { linkId: closed.is.id });
+  await sleep(3500);
+  assert.equal(sentTimes(request(closed.is.id).id), 0);
+  await kill(side);
+  side = sidecar();
+  // no web searches: told with the message, as the setting is then
+  fs.writeFileSync(path.join(dir, "config", "config.json"), '{ "geminiWebSearch": "off" }');
+  const off = await tool("bridge_review", again);
+  await answer(off.is.id, R);
+  assert.match(calls().findLast((x) => x.text.includes(`request ${request(off.is.id).id} `)).text, /doesn't want web searches/);
+  fs.rmSync(path.join(dir, "config", "config.json"));
+  // auto mode: its chat is made at once, kept while the same is asked for,
+  // beside a ChatGPT chat as well, and not used if auto mode changed meanwhile
+  const on = { on: true, every_turn: false, paths: [repo], reviewer: "antigravity", model: "neon", effort: "high" };
+  const n = made().length;
+  assert.match((await tool("bridge_auto", on)).text, /with Gemini chat [0-9a-f-]{36} \(gemini-4-neon-high\) in Antigravity as the reviewer/);
+  const first = auto().reviewer;
+  assert.equal(auto().model ?? null, null, "its model isn't taken for a ChatGPT chat's");
+  await tool("bridge_auto", on);
+  await tool("bridge_auto", { on: true, reviewer: "antigravity" });
+  assert.deepEqual([made().length, auto().reviewer], [n + 1, first]);
+  const step = await tool("bridge_review", { request: "A step.", paths: [repo] });
+  assert.match(step.text, /sent to auto mode's reviewer, the Gemini chat/);
+  await answer(step.is.id, first);
+  await tool("bridge_auto", { ...on, new_reviewer: true });
+  const second = auto().reviewer;
+  assert.notEqual(second.id, first.id);
+  await tool("bridge_auto", { on: true, new_reviewer: true });
+  assert.ok(auto().reviewer.app === "antigravity" && auto().reviewer.id !== second.id && auto().reviewer.model === second.model, "a new one, of the same kind and model");
+  const both = { on: true, thread_id: "gpt-main", also: [{ reviewer: "antigravity", model: "hydrogen", effort: "medium" }] };
+  await tool("bridge_auto", both);
+  const extra = auto().extra[0].endpoint;
+  await tool("bridge_auto", both);
+  assert.deepEqual([auto().reviewer.id, auto().extra[0].endpoint, extra.model], ["gpt-main", extra, "gemini-4-hydrogen-medium"]);
+  await tool("bridge_auto", { on: true, also: [{ reviewer: "antigravity", thread_id: extra.id }, { reviewer: "antigravity", model: "hydrogen", effort: "medium" }] });
+  const pair = auto().extra.map((x) => x.endpoint.id);
+  assert.ok(pair[0] === extra.id && pair[1] !== extra.id, "one named by its id isn't taken for the other place too");
+  await tool("bridge_auto", both);
+  const l = await tool("bridge_review", { request: "Both.", paths: [repo] });
+  assert.deepEqual(l.is.group.map((g) => g.advisor.app), ["openai", "antigravity"]);
+  await tool("bridge_unlink", {});
+  const oneOff = await tool("bridge_review", { ...ask, also: [{ reviewer: "antigravity" }] });
+  assert.equal(new Set(oneOff.is.group.map((g) => g.advisor.id)).size, 2, "each gets a chat of its own");
+  await tool("bridge_unlink", {});
+  mode(null, "never");
+  const slow = tool("bridge_auto", { ...on, new_reviewer: true });
+  await sleep(1500);
+  await call("auto_set", { endpoint: P, on: false });
+  mode(null);
+  assert.match((await slow).text, /Nothing changed/);
+  assert.ok(!auto().on);
+  // ... also when the chat does get made, after auto mode was turned off
+  // ... nor one kept from before, while only the models are being listed
+  await tool("bridge_auto", on);
+  fs.writeFileSync(path.join(dir, "fake-agy.json"), '{ "modelsMs": 2000 }');
+  const listing = tool("bridge_auto", on);
+  await sleep(1200);
+  await call("auto_set", { endpoint: P, on: false });
+  assert.match((await listing).text, /Nothing changed|auto mode's setting changed/);
+  assert.ok(!auto().on);
+  fs.rmSync(path.join(dir, "fake-agy.json"));
+  const held = made().length;
+  await kill(side);
+  fs.writeFileSync(path.join(dir, "listeners", "antigravity.json"), JSON.stringify({ pid: 1, beat: Date.now() + 60_000, protocol: 999 }));
+  const late = tool("bridge_auto", on);
+  await sleep(1000);
+  await call("auto_set", { endpoint: P, on: true, paths: [] });
+  await call("auto_set", { endpoint: P, on: false });
+  fs.rmSync(path.join(dir, "listeners", "antigravity.json"));
+  side = sidecar();
+  assert.match((await late).text, /auto mode's setting changed while its reviewer chat was being made/);
+  assert.deepEqual([made().length, !!auto().on], [held + 1, false]);
+  // asked for while no sidecar is there, then given up: not made later
+  await kill(side);
+  fs.writeFileSync(path.join(dir, "listeners", "antigravity.json"), JSON.stringify({ pid: 1, beat: Date.now() + 60_000, protocol: 999 }));
+  assert.equal(await told({}, /didn't make the chat in time/), 0);
+  fs.rmSync(path.join(dir, "listeners", "antigravity.json"));
+  side = sidecar();
+  await sleep(1000);
+  assert.equal(made().length, held + 1);
+  await kill(side);
+  await c.close();
+  fs.rmSync(repo, { recursive: true, force: true });
+  console.log("8 the bridge makes the chat in the App, with the model asked for, its rules first and then the review; nothing is held back when they can't be set; as auto mode's reviewer, kept, replaced, one of several, and not used once auto mode changed");
 }
 
 console.log("antigravity tests passed");

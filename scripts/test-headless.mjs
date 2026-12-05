@@ -355,6 +355,8 @@ console.log("1 a Gemini reviewer, from either side: one round and the next in th
     const id = auto().reviewer.id;
     await tool("bridge_auto", { on: true, reviewer: "gemini", model: "neon" });
     assert.equal(auto().reviewer.id, id, "asked for again, it stays, with its context");
+    await tool("bridge_auto", { on: true, new_reviewer: true });
+    assert.ok(auto().reviewer.app === "gemini" && auto().reviewer.id !== id && auto().reviewer.model === "gemini-4-neon-high", "a new one, of the same kind and model");
     will("changes");
     const step = await tool("bridge_review", { request: "Another step.", paths: [repo] });
     assert.match(step.text, /sent to auto mode's reviewer, the Gemini reviewer/);

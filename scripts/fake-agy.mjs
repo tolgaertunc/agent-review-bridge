@@ -19,6 +19,7 @@ const read = (name, otherwise) => {
 };
 
 if (args[0] === "models") {
+  await new Promise((r) => setTimeout(r, read("fake-agy.json", {}).modelsMs ?? 0)); // slow to list
   console.error("Fetching available models...");
   for (const m of ["Neon", "Hydrogen"]) for (const e of ["High", "Medium"]) console.log(`gemini-4-${m.toLowerCase()}-${e.toLowerCase()}\tGemini 4 ${m} (${e})`);
   console.log("claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)");

@@ -313,7 +313,14 @@ const listening = (ep) => {
     }
     const on = cfg.plugins?.[PLUGIN]?.enabled && cfg.sidecars?.[SIDECAR]?.enabled;
     on ? ok(A, "turned on", "plugin and sidecar") : fail(A, "turned on", "the plugin or its sidecar is off in the App's settings", `Turn it on there, or: ${again}`);
-    if (on) listening({ app: "antigravity" }) ? ok(A, "sidecar", "running") : warn(A, "sidecar", "not running", "Normal while the Antigravity App is closed; otherwise turn the plugin off and on in the App's settings.");
+    let beat = null;
+    try {
+      beat = readJson(listenerFile({ app: "antigravity" }));
+    } catch {
+      // never ran
+    }
+    if (on && listening({ app: "antigravity" }) && (beat?.protocol ?? 0) < PROTOCOL) warn(A, "sidecar", "runs an older version of the bridge", "Quit the Antigravity App and open it again.");
+    else if (on) listening({ app: "antigravity" }) ? ok(A, "sidecar", "running") : warn(A, "sidecar", "not running", "Normal while the Antigravity App is closed; otherwise turn the plugin off and on in the App's settings.");
   }
 }
 

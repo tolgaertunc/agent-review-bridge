@@ -67,15 +67,13 @@ const real = (p) => {
     return [p];
   }
 };
-const agySettings = () => {
-  const temp = [...new Set([os.tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp", "/var/tmp"])].flatMap(real))];
-  return {
-    agentMode: "",
-    toolPermission: "proceed-in-sandbox",
-    enableTerminalSandbox: true,
-    permissions: { allow: ["read_file(*)"], ask: [], deny: ["write_file(*)", ...temp.map((p) => `write_file(${p})`), "mcp(*)", "read_url(*)", "execute_url(*)"] },
-  };
-};
+export const tempFolders = () => [...new Set([os.tmpdir(), ...(process.platform === "win32" ? [] : ["/tmp", "/var/tmp"])].flatMap(real))];
+const agySettings = () => ({
+  agentMode: "",
+  toolPermission: "proceed-in-sandbox",
+  enableTerminalSandbox: true,
+  permissions: { allow: ["read_file(*)"], ask: [], deny: ["write_file(*)", ...tempFolders().map((p) => `write_file(${p})`), "mcp(*)", "read_url(*)", "execute_url(*)"] },
+});
 
 // The only tools it gets: web search (the user's setting), subagents and the
 // like have no permission rule of their own, so what isn't listed here isn't

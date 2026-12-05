@@ -45,7 +45,7 @@ const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 27);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 28);
 
 export const SIDES = ["claude", "openai"];
 // Chats a listener hands their messages to, and whose hooks report the end of
@@ -248,7 +248,7 @@ const autoView = ({ jobs, turn, facts, parked, told, closedLooks, ...e }) => ({ 
 // (a reviewer the bridge runs itself has no chat in an app: its model names it)
 export const chatName = (e) => {
   if (HEADLESS[e.app]) return `${HEADLESS[e.app].name} reviewer (${[e.model ?? "its default model", e.conversation && `open it in a terminal: ${HEADLESS[e.app].open(e.conversation)}`].filter(Boolean).join("; ")})`;
-  if (e.app === "antigravity") return `Gemini chat ${e.id} in Antigravity`;
+  if (e.app === "antigravity") return `Gemini chat ${e.id}${e.model ? ` (${e.model})` : ""} in Antigravity`;
   return e.app === "openai" ? `ChatGPT chat ${e.id}` : `Claude Code session ${e.id}`;
 };
 const safeName = (endpoint) => `${endpoint.app}-${endpoint.id.replace(/[^\w.-]/g, "_")}`;
@@ -2952,7 +2952,10 @@ class BrokerState {
   // BUSY_MS). Its Stop arms the listener, so what's sent meanwhile reaches it
   // when that turn ends.
   op_reach({ endpoint }) {
-    const listening = !!listenerAlive(endpoint);
+    const l = listenerAlive(endpoint);
+    const listening = !!l;
+    // one from before an update: the App still runs the old version
+    if (l && endpoint?.app === "antigravity" && (l.protocol ?? 0) < PROTOCOL) return { listening, old: true };
     // (in Antigravity the listener is there whenever the App is, busy or not)
     return { listening, busy: !listening && endpoint?.app === "claude" && this.busy(endpoint), hostId: this.s.hosts?.[endpoint?.id] ?? null };
   }
