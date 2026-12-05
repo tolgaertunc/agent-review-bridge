@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { shellArg } from "../src/git.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-install-"));
 const claudeDir = path.join(root, "claude");
@@ -112,18 +113,39 @@ console.log("uninstall: only our entries removed");
 // Windows volume without 8.3 names: the PowerShell call-operator form is
 // written instead, and it runs the hook
 if (process.platform === "win32") {
-  execFileSync(process.execPath, [path.resolve(import.meta.dirname, "install.mjs")], { env: { ...env, AGENT_REVIEW_BRIDGE_NO_SHORT_NAMES: "1" }, encoding: "utf8" });
+  // the form is only needed for a node whose path has a space (as under
+  // Program Files); a runner's own node may have none, so a copy that does is used
+  let node = process.execPath;
+  if (!/\s/.test(node)) {
+    const spaced = path.join(root, "node with space");
+    fs.mkdirSync(spaced);
+    node = path.join(spaced, path.basename(process.execPath));
+    fs.copyFileSync(process.execPath, node);
+  }
+  execFileSync(node, [path.resolve(import.meta.dirname, "install.mjs")], { env: { ...env, AGENT_REVIEW_BRIDGE_NO_SHORT_NAMES: "1" }, encoding: "utf8" });
   const w = flat(read(path.join(codexDir, "hooks.json"))).Stop[0].commandWindows;
-  assert.ok(w.startsWith('& "') && w.includes(process.execPath), `fallback form expected, got: ${w}`);
+  assert.ok(w.startsWith('& "') && w.includes(node), `fallback form expected, got: ${w}`);
   const dataDir = path.join(root, "data");
-  execFileSync("powershell.exe", ["-NoProfile", "-Command", `'{"session_id":"fallback-probe"}' | ${w}; exit $LASTEXITCODE`], {
-    env: { ...env, AGENT_REVIEW_BRIDGE_DIR: dataDir },
-  });
+  // the hook input comes from a file: JSON's double quotes don't survive
+  // being passed to powershell.exe on its command line
+  const probe = path.join(root, "probe.json");
+  fs.writeFileSync(probe, '{"session_id":"fallback-probe"}');
+  const readProbe = `Get-Content -Raw -LiteralPath ${shellArg(probe, "powershell")}`;
+  const runProbe = () =>
+    execFileSync("powershell.exe", ["-NoProfile", "-Command", `${readProbe} | ${w}; exit $LASTEXITCODE`], {
+      env: { ...env, AGENT_REVIEW_BRIDGE_DIR: dataDir },
+    });
+  runProbe();
   fs.writeFileSync(path.join(dataDir, "debug-hooks"), "");
-  execFileSync("powershell.exe", ["-NoProfile", "-Command", `'{"session_id":"fallback-probe"}' | ${w}; exit $LASTEXITCODE`], {
-    env: { ...env, AGENT_REVIEW_BRIDGE_DIR: dataDir },
-  });
-  assert.match(fs.readFileSync(path.join(dataDir, "hooks.jsonl"), "utf8"), /"session_id":"fallback-probe"/, "fallback command must reach the hook");
+  runProbe();
+  const log = fs.readFileSync(path.join(dataDir, "hooks.jsonl"), "utf8");
+  if (!/"session_id":"fallback-probe"/.test(log)) {
+    // what a node started the same way reads on its stdin, to say why
+    const echo = path.join(root, "echo.mjs");
+    fs.writeFileSync(echo, 'let d = ""; for await (const c of process.stdin) d += c; console.log(JSON.stringify({ text: d, codes: [...d.slice(0, 4)].map((ch) => ch.charCodeAt(0)) }));');
+    const seen = execFileSync("powershell.exe", ["-NoProfile", "-Command", `${readProbe} | & ${shellArg(node, "powershell")} ${shellArg(echo, "powershell")}; exit $LASTEXITCODE`], { encoding: "utf8" });
+    assert.fail(`fallback command must reach the hook. Hook log: ${log.trim()}. A node started the same way read: ${seen.trim()}`);
+  }
   install("--uninstall");
   console.log("no 8.3 names: PowerShell call-operator fallback written and runs the hook");
 }

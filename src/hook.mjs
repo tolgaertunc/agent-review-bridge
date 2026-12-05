@@ -57,7 +57,8 @@ async function readStdin() {
   let raw = "";
   for await (const chunk of process.stdin) raw += chunk;
   try {
-    return JSON.parse(raw || "{}");
+    // (Windows PowerShell can put a byte order mark in front of what it pipes)
+    return JSON.parse(raw.replace(/^\uFEFF/, "") || "{}");
   } catch {
     return {};
   }
