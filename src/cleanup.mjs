@@ -128,13 +128,15 @@ export async function runCleanup(keys, { names = {}, kids = {}, prefix, token })
       done(`gemini-cli:${id}`, { error: "Google's Antigravity CLI (agy) isn't found" });
       continue;
     }
-    const [cmd, args] = commandOf(bin, ["conversations", "clean", id, "--yes"]);
+    // flags first: after an id, agy takes "--yes" for another id (measured)
+    const [cmd, args] = commandOf(bin, ["conversations", "clean", "--yes", id]);
     try {
       await promisify(execFile)(cmd, args, { timeout: 30_000 });
       done(`gemini-cli:${id}`, { ok: true });
     } catch (e) {
       const why = `${e.stderr ?? ""}${e.stdout ?? ""}${e.message ?? ""}`;
-      done(`gemini-cli:${id}`, /not found/i.test(why) ? { gone: true } : { error: why.trim().slice(0, 300) });
+      // gone only when agy says so of this very id
+      done(`gemini-cli:${id}`, why.includes(`"${id}" not found`) ? { gone: true } : { error: why.trim().slice(0, 300) });
     }
   }
   for (const id of of("gemini-app")) done(`gemini-app:${id}`, await askToDelete(id, token));
