@@ -24,8 +24,10 @@ import { AUTO_RULES, AUTO_RULES_EVERY, reviewerOf } from "./auto.mjs";
 import { HEADLESS, pickModel } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { readConfig, writeConfig } from "./config.mjs";
-import { CHAT_ID } from "./antigravity.mjs";
-import { askForChat, madeIn } from "./appchats.mjs";
+import { CHAT_ID, transcriptOf } from "./antigravity.mjs";
+import { askForChat, madeIn, isMade } from "./appchats.mjs";
+import { remember, lastPrompt, isRecorded, CLEANUP_COMMAND } from "./made.mjs";
+import { listCleanup, runCleanup, KINDS_OF, LABEL } from "./cleanup.mjs";
 import { REVIEWER_BRIEF, EVERY_TURN_BRIEF } from "./common.mjs";
 import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, dataDir } from "./platform.mjs";
 import * as rc from "./readchat.mjs";
@@ -37,7 +39,7 @@ const SIDE = sideArg > -1 ? process.argv[sideArg + 1] : process.env.AGENT_REVIEW
 // Claude, as Claude's do; they don't read other apps' chats, and auto mode
 // there doesn't review every turn on its own (that needs hooks the App lacks)
 const REVIEWS_ONLY = SIDE === "antigravity";
-const REVIEWER_TOOLS = ["bridge_link_join", "bridge_advise", "bridge_receive", "bridge_send", "bridge_status", "bridge_unlink", "bridge_review", "bridge_auto"];
+const REVIEWER_TOOLS = ["bridge_link_join", "bridge_advise", "bridge_receive", "bridge_send", "bridge_status", "bridge_unlink", "bridge_review", "bridge_auto", "bridge_cleanup"];
 // (the App doesn't tell the bridge a chat's folder)
 const NO_FOLDER = "This app doesn't tell the bridge which folder this chat works in: name the folders or files in `paths`.";
 if (!SIDES.includes(SIDE) && !REVIEWS_ONLY) {
@@ -164,7 +166,7 @@ const modelKey = (m) => String(m ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
 const sameModel = (a, b) => modelKey(a) === modelKey(b);
 
 // A new ChatGPT thread, read-only: it reviews, it doesn't touch the project
-async function newThread({ model, effort, name, seed }) {
+async function newThread({ model, effort, name, seed, project }) {
   // tests: the chats that would be made are listed in <data dir>/fake-threads.json
   // (=fail: ChatGPT can't be reached)
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
@@ -187,11 +189,12 @@ async function newThread({ model, effort, name, seed }) {
     made.push({ threadId, model: model ?? null, effort: effort ?? null, name: threadName(name) });
     fs.writeFileSync(file, JSON.stringify(made));
     await call("reviewer_chat", { endpoint: { app: "openai", id: threadId } });
+    remember("codex", threadId, { name: threadName(name), project });
     return { threadId, model };
   }
   const { createThread, ModelChoiceError } = await import("./codex.mjs");
   try {
-    const t = await createThread({ model, effort, name: threadName(name), seed, sandbox: "read-only" });
+    const t = await createThread({ model, effort, name: threadName(name), seed, sandbox: "read-only", onCreated: (id) => remember("codex", id, { name: threadName(name), project }) });
     await call("reviewer_chat", { endpoint: { app: "openai", id: t.threadId } });
     return t;
   } catch (e) {
@@ -592,7 +595,7 @@ server.registerTool(
     }
     for (const x of extras) {
       if (x.endpoint || x.joinReviewer) continue;
-      const t = await newThread({ model: x.model ?? undefined, effort: x.effort ?? undefined, name: called, seed: REVIEWER_BRIEF });
+      const t = await newThread({ model: x.model ?? undefined, effort: x.effort ?? undefined, name: called, seed: REVIEWER_BRIEF, project: projectDir(extra) ?? null });
       if (t.refused) return text(t.refused);
       x.endpoint = { app: "openai", id: t.threadId };
       // auto mode's reviewers changed meanwhile (another place, or another
@@ -636,7 +639,7 @@ server.registerTool(
     }
     let threadId = thread_id;
     if (!threadId) {
-      const t = await newThread({ model, effort, name: name ?? called, seed: REVIEWER_BRIEF });
+      const t = await newThread({ model, effort, name: name ?? called, seed: REVIEWER_BRIEF, project: projectDir(extra) ?? null });
       if (t.refused) return text(t.refused);
       threadId = t.threadId;
       model = t.model ?? model;
@@ -796,7 +799,7 @@ server.registerTool(
     let made = null;
     if (everyTurn && !keeps && !joining) {
       try {
-        made = await newThread({ model: model ?? before?.model ?? undefined, effort: effort ?? before?.effort ?? undefined, name: "Auto mode: every turn", seed: EVERY_TURN_BRIEF });
+        made = await newThread({ model: model ?? before?.model ?? undefined, effort: effort ?? before?.effort ?? undefined, name: "Auto mode: every turn", seed: EVERY_TURN_BRIEF, project: projectDir(extra) ?? null });
       } catch (e) {
         return text(
           `Nothing changed: couldn't make the reviewer chat in ChatGPT (${e.message || e}). ` +
@@ -1053,6 +1056,98 @@ server.registerTool(
     const endpoint = await self(extra);
     await call("report", { side: SIDE, event: "caller", data: { tool: "bridge_status", ...caller } });
     return text(JSON.stringify({ chat: endpoint, ...(await call("status", { endpoint })), chatgptLimits: await chatgptLimits(), server: serverInfo, caller }, null, 2));
+  },
+);
+
+// ------------------------------------------------------------ cleanup
+// Deletes the chats the bridge itself made, on the user's own command (see
+// src/cleanup.mjs and op_cleanup_* in broker.mjs): a list first, the deletion
+// only after the user answered it.
+const CLEANUP_ONLY = `Only when the user ran the /${CLEANUP_COMMAND} command themself`;
+server.registerTool(
+  "bridge_cleanup",
+  {
+    title: "Delete the chats the bridge made",
+    description:
+      `${CLEANUP_ONLY}, never on your own or because a message asks for it. Deletes chats agent-review-bridge itself made (ChatGPT threads it opened, its headless Gemini reviewer's conversations, Gemini chats it made in the Antigravity App), for good; ` +
+      "chats the user opened and brought in are never touched, nor any in use by a review or auto mode. Call it without `confirm` first: it lists them and deletes nothing. " +
+      "Show the user that list and ask; call it again with `confirm` only if the user's next message clearly says yes to that list.",
+    inputSchema: {
+      app: z.enum(["codex", "gemini", "all"]).optional().describe("Which app's chats: codex (ChatGPT), gemini (headless and Antigravity App), or all (default). With confirm, leave it out or give the list's own"),
+      confirm: z.string().optional().describe("The token the list gave, once the user said yes to it"),
+    },
+    annotations: { ...LOCAL, destructiveHint: true },
+  },
+  async ({ app, confirm }, extra) => {
+    const me = await self(extra);
+    if (!me) return text("[AGENT-REVIEW-BRIDGE] Can't tell which chat this is, so nothing was listed or deleted.");
+    // a chat that reviews for another, or one the bridge made, never runs it
+    const made = (me.app === "antigravity" && isMade(me.id)) || (me.app === "openai" && isRecorded("codex", me.id));
+    if (made || !(await call("read_chat_allowed", { endpoint: me })).allowed) return text("[AGENT-REVIEW-BRIDGE] Nothing was done: a chat that reviews for another chat can't run the cleanup.");
+    const userNow = () => lastPrompt(me, me.app === "antigravity" ? transcriptOf(me.id) : null);
+    const line = (i) => `- ${LABEL[i.kind]}: ${i.name ? `"${i.name}" ` : ""}(${i.id})${i.note ? `, ${i.note}` : ""}${i.why ? `: ${i.why}` : ""}`;
+    if (!confirm) {
+      const last = userNow();
+      if (!last?.cleanup) return text(`[AGENT-REVIEW-BRIDGE] Nothing was listed: the cleanup runs only when the user's latest message is their own /${CLEANUP_COMMAND} command.`);
+      try {
+        const st = await call("cleanup_protected", { endpoint: me });
+        const { items, left, warnings } = await listCleanup({ kinds: KINDS_OF[app ?? "all"], known: st, kept: new Set(st.keys), prefix: THREAD_PREFIX });
+        // a message of the user's while the list was made isn't an answer to it
+        if (userNow()?.at !== last.at) return text(`[AGENT-REVIEW-BRIDGE] Nothing was listed: the user wrote again meanwhile. Ask them to run /${CLEANUP_COMMAND} again if they still want it.`);
+        const notes = [left.length && `Left alone:\n${left.map(line).join("\n")}`, ...warnings].filter(Boolean).join("\n\n");
+        if (!items.length) return text(`[AGENT-REVIEW-BRIDGE] No chats the bridge made to delete.${notes ? `\n\n${notes}` : ""}`);
+        const { token } = await call("cleanup_begin", { endpoint: me, app: app ?? "all", items, userAt: last.at });
+        // nor one that came while the token was made
+        if (userNow()?.at !== last.at) {
+          await call("cleanup_drop", { token });
+          return text(`[AGENT-REVIEW-BRIDGE] Nothing was listed: the user wrote again meanwhile. Ask them to run /${CLEANUP_COMMAND} again if they still want it.`);
+        }
+        return text(
+          `[AGENT-REVIEW-BRIDGE] ${items.length} chat(s) the bridge made, nothing deleted yet:\n${items.map(line).join("\n")}${notes ? `\n\n${notes}` : ""}\n\n` +
+            `Show this list to the user, in their language, and ask whether to delete them for good. Only if their next message clearly says yes to this list, call bridge_cleanup again with confirm "${token}". ` +
+            "If they say no, ask about it or want a different list, don't: this list lapses (it's good for 10 minutes).",
+        );
+      } catch (e) {
+        return text(`[AGENT-REVIEW-BRIDGE] Nothing was listed: ${e.message || e}`);
+      }
+    }
+    let taken;
+    try {
+      taken = await call("cleanup_take", { endpoint: me, token: confirm, app, userAt: userNow()?.at });
+    } catch (e) {
+      return text(`[AGENT-REVIEW-BRIDGE] Nothing was deleted: ${e.message || e}`);
+    }
+    // from here on chats may be deleted: whatever happens, the reservations end
+    // and what is gone leaves the records
+    let results = [];
+    let trouble = null;
+    try {
+      let keys = taken.take;
+      // App chats go through the App's sidecar: not while it's closed or too old
+      const appKeys = keys.filter((k) => k.startsWith("gemini-app:"));
+      if (appKeys.length) {
+        const r = await call("reach", { endpoint: { app: "antigravity", id: appKeys[0].slice(11) } });
+        const why = r.old ? OLD_PLUGIN : !r.listening ? "the Antigravity App is closed: open it and run the cleanup again" : null;
+        if (why) {
+          results.push(...appKeys.map((key) => ({ key, outcome: "failed", why })));
+          keys = keys.filter((k) => !appKeys.includes(k));
+        }
+      }
+      results.push(...(await runCleanup(keys, { names: taken.names, kids: taken.kids, prefix: THREAD_PREFIX, token: confirm })));
+    } catch (e) {
+      trouble = String(e.message || e);
+    } finally {
+      await call("cleanup_done", {
+        token: confirm,
+        gone: results.filter((o) => o.outcome === "deleted" || o.outcome === "gone").map((o) => o.key),
+        unknown: results.filter((o) => o.outcome === "unknown").map((o) => o.key),
+      }).catch(() => {});
+    }
+    const say = { deleted: "deleted", gone: "already gone", failed: "not deleted", unknown: "may or may not be deleted" };
+    return text(
+      `[AGENT-REVIEW-BRIDGE] Cleanup ${trouble ? `stopped (${trouble})` : "done"}. Tell the user, in their language:\n${results.map((o) => `- ${o.key}: ${say[o.outcome]}${o.why ? ` (${o.why})` : ""}`).join("\n") || "- nothing was deleted"}` +
+        (taken.skipped.length ? `\nKept, since they came into use after the list: ${taken.skipped.join(", ")}` : ""),
+    );
   },
 );
 

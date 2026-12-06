@@ -26,6 +26,17 @@ if (args[0] === "models") {
   process.exit(0);
 }
 
+// the cleanup: `conversations clean <id> --yes`; ids in fake-agy-gone.json are "not found"
+if (args[0] === "conversations" && args[1] === "clean") {
+  const id = args[2];
+  if (read("fake-agy-gone.json", []).includes(id)) {
+    console.error(`Error: conversation "${id}" not found`);
+    process.exit(1);
+  }
+  fs.writeFileSync(path.join(dir, "fake-agy-cleaned.json"), JSON.stringify([...read("fake-agy-cleaned.json", []), id]));
+  process.exit(0);
+}
+
 const opt = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
 const prompt = JSON.parse(fs.readFileSync(0, "utf8")).message.content;
 const model = opt("--model");

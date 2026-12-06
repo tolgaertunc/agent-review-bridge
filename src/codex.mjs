@@ -180,7 +180,7 @@ export function createThread(args, opts) {
 }
 
 // (on a given app-server session, so tests can stand one in)
-export async function createThreadOn(s, { model, effort, cwd, name, seed, sandbox }) {
+export async function createThreadOn(s, { model, effort, cwd, name, seed, sandbox, onCreated }) {
   if (model) model = pickModel(await listModels(s), model, effort);
   const r = await s.rpc("thread/start", {
     model: model ?? null,
@@ -189,6 +189,7 @@ export async function createThreadOn(s, { model, effort, cwd, name, seed, sandbo
     ...(effort && { config: { model_reasoning_effort: effort } }),
   });
   const threadId = r.thread.id;
+  onCreated?.(threadId); // on record before anything else can fail
   if (effort) await s.rpc("thread/settings/update", { threadId, effort });
   const text = seed ?? "This thread is driven by agent-review-bridge.";
   await s.rpc("thread/inject_items", { threadId, items: [{ type: "message", role: "developer", content: [{ type: "input_text", text }] }] });
@@ -458,6 +459,38 @@ export async function chatgptMeta(s, id) {
   } catch (e) {
     if (e.code === -32600 && NO_SUCH_THREAD.test(e.message ?? "")) throw new NoSuchThread();
     throw cantList(e);
+  }
+}
+
+// For the cleanup command: every thread, archived ones too, as listed (id,
+// name, forkedFromId, parentThreadId), and deleting one. A thread a fork
+// still references can't be deleted (measured: the app refuses); one already
+// gone answers "no rollout found".
+export async function allThreads(s) {
+  const out = [];
+  try {
+    // spawned threads are listed only when asked for by their kind
+    for (const [archived, spawned] of [[false, false], [true, false], [false, true], [true, true]]) {
+      let cursor = null;
+      do {
+        const r = await s.rpc("thread/list", { limit: 100, ...(archived && { archived: true }), ...(spawned && { sourceKinds: ["subAgentThreadSpawn"] }), ...(cursor && { cursor }) });
+        for (const t of r.data ?? []) if (!out.some((o) => o.id === t.id)) out.push({ id: t.id, name: t.name ?? "", forkedFromId: t.forkedFromId ?? null, parentThreadId: t.parentThreadId ?? null });
+        cursor = r.nextCursor ?? null;
+      } while (cursor);
+    }
+  } catch (e) {
+    throw cantList(e);
+  }
+  return out;
+}
+
+export async function deleteThread(s, id) {
+  try {
+    await s.rpc("thread/delete", { threadId: id });
+    return { ok: true };
+  } catch (e) {
+    const why = String(e.message || e);
+    return /no rollout found/i.test(why) ? { gone: true } : { error: why.slice(0, 300) };
   }
 }
 

@@ -9,6 +9,7 @@ There are no tagged releases yet; the history below is by pull request on `main`
 - Gemini chats in the Antigravity App: as reviewers (one the bridge makes, read-only, or an open one by its id), and as working chats that ask ChatGPT or Claude for reviews, once or in auto mode. Set up with `node scripts/install.mjs --antigravity`.
 - Review loops end sooner. Reviewers block only on must-fix items (concrete harm or an unmet requirement if approved as it is) and put real problems not worth another round in a new `should_fix` list, which doesn't block approval. A later round checks the fixes rather than starting over. After the third "changes requested" in a row the agent asks the user instead of another round (in every-turn auto mode, turns aren't reviewed until the user writes), and the emergency cap drops from 20 rounds to 6.
 - A review's next round asked without `paths` reviews the paths the earlier round named, not the chat's own folder.
+- A cleanup command (`/agent-review-bridge-cleanup`, a skill in ChatGPT) deletes the chats the bridge made, after showing them and only on the user's answer: ChatGPT threads, the headless Gemini reviewer's conversations and Gemini chats in the Antigravity App. Chats the user brought in, renamed or forked are never touched, nor any in use.
 - A chat waiting for your approval is told with the warning alone on the first line of the agent's reply, starting with ❗❗❗.
 - Every approval wait is told, not only the first in a review request: a reviewer that asks again in the same request no longer waits unnoticed.
 

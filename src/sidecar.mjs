@@ -10,7 +10,7 @@ import { execFile } from "node:child_process";
 import { DATA_DIR, PENDING_FILE, PROTOCOL, readState, writeOutbox, listenerFile, inlineText, advisorLeftover } from "./broker.mjs";
 import { bridgeMessages, mark, messageKey, transcriptOf } from "./antigravity.mjs";
 import { commandOf } from "./headless.mjs";
-import { keepReadOnly, madeIn, makeChats } from "./appchats.mjs";
+import { keepReadOnly, madeIn, makeChats, deleteChats } from "./appchats.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { readConfig } from "./config.mjs";
 
@@ -114,6 +114,42 @@ function claim(m) {
 
 // chats asked for: on its own, so one being made doesn't hold up the messages
 setInterval(() => !newer() && makeChats(api, process.env.ANTIGRAVITY_PROJECT_ID), 300);
+
+// The cleanup command's deletions, through the App's own server: not part of
+// the sidecar's documented interface (agentapi can't delete), so the outcome
+// is checked with agentapi afterwards. (tests: AGENT_REVIEW_BRIDGE_FAKE_LS_DELETE)
+// the cleanup that asked still holds the chat, with time to spare for the call
+const held = (id, token) => {
+  const r = readState()?.reserved?.[`gemini-app:${id}`];
+  return !!token && r?.token === token && r.until - Date.now() > 30_000;
+};
+async function removeChat(id, token) {
+  if (!held(id, token)) return { error: "no cleanup holds this chat any more (its time ran out): nothing was done" };
+  const fake = process.env.AGENT_REVIEW_BRIDGE_FAKE_LS_DELETE;
+  if (fake) return fake === "ok" ? { ok: true } : fake === "gone" ? { gone: true } : { error: "the App refused (test)" };
+  if (!process.env.ANTIGRAVITY_LS_ADDRESS) return { error: "the App didn't give the sidecar its server's address" };
+  const before = await api(["get-conversation-metadata", id]);
+  if (/not.?found/i.test(before.error ?? "")) return { gone: true };
+  if (before.error) return { error: `the chat couldn't be looked up first (${before.error})` };
+  if (!held(id, token)) return { error: "no cleanup holds this chat any more (its time ran out): nothing was done" };
+  // once the request is out, no answer in time isn't a "no": the App may still delete it
+  let r;
+  try {
+    r = await fetch(`http://${process.env.ANTIGRAVITY_LS_ADDRESS}/exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Connect-Protocol-Version": "1", "x-codeium-csrf-token": process.env.ANTIGRAVITY_CSRF_TOKEN ?? "" },
+      body: JSON.stringify({ cascadeId: id }),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (e) {
+    return { unknown: `the App's server didn't answer (${String(e.message || e).slice(0, 120)}); the chat may still be deleted` };
+  }
+  if (!r.ok) return { error: `the App's server answered ${r.status}` };
+  const after = await api(["get-conversation-metadata", id]);
+  if (/not.?found/i.test(after.error ?? "")) return { ok: true };
+  return after.error ? { unknown: `the App took the request, but the chat couldn't be looked up afterwards (${after.error})` } : { error: "the App said it deleted the chat, but the chat is still there" };
+}
+setInterval(() => !newer() && deleteChats(removeChat), 500);
 
 for (let pruned = 0; ; ) {
   await new Promise((r) => setTimeout(r, 500));

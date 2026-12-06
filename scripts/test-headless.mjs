@@ -97,6 +97,21 @@ console.log("1 a Gemini reviewer, from either side: one round and the next in th
 }
 console.log("1a a Gemini reviewer's should_fix items reach the requester; answers without them still count");
 
+// 1c. the cleanup: each conversation the bridge started is on record, and
+// `agy conversations clean` deletes it; one already gone counts as gone
+{
+  const { madeOf } = await import("../src/made.mjs");
+  const { runCleanup } = await import("../src/cleanup.mjs");
+  const ids = madeOf("gemini-cli").map((m) => m.id);
+  assert.ok(ids.length >= 2 && ids.every((id) => runs().some((r) => r.conversation === id)), "every conversation it started is on record");
+  fs.writeFileSync(path.join(dir, "fake-agy-gone.json"), JSON.stringify([ids[1]]));
+  const out = await runCleanup([`gemini-cli:${ids[0]}`, `gemini-cli:${ids[1]}`], { prefix: "x" });
+  assert.deepEqual(out.map((o) => o.outcome), ["deleted", "gone"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "fake-agy-cleaned.json"), "utf8")), [ids[0]]);
+  assert.ok(!madeOf("gemini-cli").some((m) => ids.slice(0, 2).includes(m.id)), "both leave the record");
+}
+console.log("1c the cleanup: the headless reviewer's conversations are on record; agy clean deletes one, an already gone one counts as gone");
+
 // 1b. web search: on unless the user turned it off, from the next review on. A
 // conversation keeps its tools, so a change starts a new one
 {

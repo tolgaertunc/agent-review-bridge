@@ -29,6 +29,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
 import { baseline, fingerprint, withinBudget } from "./git.mjs";
+import { stampPrompt } from "./made.mjs";
 import { autoFor, AUTO_RULES, AUTO_RULES_SHORT, AUTO_RULES_EVERY, AUTO_RULES_EVERY_SHORT, AUTO_REMINDER, REMIND_AFTER, autoGuard, autoJoinWait, standingReviewer, GUARD_HEAD } from "./auto.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { bridgeMessages, messageKey, MCP_NAME } from "./antigravity.mjs";
@@ -346,6 +347,8 @@ if (event === "prompt") {
   // ChatGPT goes on with as a new prompt.
   const fromUser = (p) => !/^\s*<task-notification>/.test(p) && !p.includes(GUARD_HEAD) && !bridgePrompt(state, endpoint, p);
   const user = !!input.prompt && fromUser(input.prompt);
+  // the cleanup command's check: the user's latest prompt, and whether it was that command
+  if (user) stampPrompt(endpoint, input.prompt);
   // (while state.json may be behind, so may its auto mode: what the user
   // asked is written down all the same, and the broker takes it or leaves it)
   const behind = stateBehind();

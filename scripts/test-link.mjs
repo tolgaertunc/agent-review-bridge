@@ -1935,5 +1935,52 @@ console.log("25 host ids: only Claude Desktop's local_… ids, only for Claude c
   console.log("51 every turn: a should_fix-only approval comes in full; the third rejection in a row stops the loop until the user writes");
 }
 
+// 52. the cleanup's broker side: a list's token for one chat, used once,
+// only after a newer prompt of the user's; a chat that came into use after
+// the list is kept; the chats being deleted can't be taken by any review
+// meanwhile; once done they leave the bridge's records
+{
+  const U = { app: "claude", id: "claude-cleans" };
+  const G1 = { app: "openai", id: "gpt-made-1" };
+  const G2 = { app: "openai", id: "gpt-made-2" };
+  await call("reviewer_chat", { endpoint: G1 });
+  await call("reviewer_chat", { endpoint: G2 });
+  const st = await call("cleanup_protected", { endpoint: U });
+  assert.ok(st.codex.includes("gpt-made-1") && st.codex.includes("gpt-made-2"), "the ChatGPT threads the bridge made are remembered");
+  const items = [{ kind: "codex", id: "gpt-made-1" }, { kind: "codex", id: "gpt-made-2" }];
+  const { token } = await call("cleanup_begin", { endpoint: U, items, userAt: 100 });
+  await assert.rejects(call("cleanup_take", { endpoint: { app: "claude", id: "other" }, token, userAt: 200 }), /made in another chat/);
+  await assert.rejects(call("cleanup_take", { endpoint: U, token, userAt: 100 }), /hasn't answered since the list/);
+  // G2 comes into use after the list
+  const busy = await call("link_create", { primary: { app: "claude", id: "someone" }, advisor: G2, request: "Look." });
+  const t = await call("cleanup_take", { endpoint: U, token, userAt: 200 });
+  assert.deepEqual([t.take, t.skipped], [["codex:gpt-made-1"], ["codex:gpt-made-2"]]);
+  await assert.rejects(call("cleanup_take", { endpoint: U, token, userAt: 300 }), /unknown/, "used once");
+  // being deleted: no review may take it
+  await assert.rejects(call("link_create", { primary: { app: "claude", id: "someone" }, advisor: G1, request: "x" }), /being deleted by the cleanup command/);
+  await assert.rejects(call("auto_set", { endpoint: { app: "claude", id: "someone-auto" }, on: true, reviewer: G1 }), /being deleted/);
+  const code = await call("link_create", { primary: { app: "claude", id: "someone" }, request: "by code" });
+  await assert.rejects(call("link_join", { code: code.joinCode, endpoint: G1 }), /being deleted/);
+  await call("cleanup_done", { token, gone: ["codex:gpt-made-1"] });
+  assert.ok(!state().reviewerChats["openai:gpt-made-1"] && state().reviewerChats["openai:gpt-made-2"], "only what went leaves the records");
+  await call("link_join", { code: code.joinCode, endpoint: G1 }); // free again
+  // a ChatGPT thread goes with its spawned threads: kept if one of them is in
+  // use, and they are reserved with it; one whose outcome isn't known stays reserved
+  const K = { app: "openai", id: "gpt-kid" };
+  const kidBusy = await call("link_create", { primary: { app: "claude", id: "someone" }, advisor: K, request: "Look." });
+  const t2 = (await call("cleanup_begin", { endpoint: U, app: "codex", items: [{ kind: "codex", id: "gpt-parent", name: "p", kids: ["gpt-kid"] }], userAt: 400 })).token;
+  assert.deepEqual((await call("cleanup_take", { endpoint: U, token: t2, userAt: 500 })).skipped, ["codex:gpt-parent"]);
+  await call("link_close", { linkId: kidBusy.id });
+  const t3 = (await call("cleanup_begin", { endpoint: U, app: "codex", items: [{ kind: "codex", id: "gpt-parent", name: "p", kids: ["gpt-kid"] }], userAt: 600 })).token;
+  await assert.rejects(call("cleanup_take", { endpoint: U, token: t3, app: "gemini", userAt: 700 }), /that list was for codex, not gemini/);
+  const took = await call("cleanup_take", { endpoint: U, token: t3, userAt: 700 });
+  assert.deepEqual([took.take, took.kids], [["codex:gpt-parent"], { "gpt-parent": ["gpt-kid"] }]);
+  await assert.rejects(call("link_create", { primary: { app: "claude", id: "someone" }, advisor: K, request: "x" }), /being deleted/, "its spawned thread is reserved too");
+  await call("cleanup_done", { token: t3, unknown: ["codex:gpt-parent"] });
+  await assert.rejects(call("link_create", { primary: { app: "claude", id: "someone" }, advisor: { app: "openai", id: "gpt-parent" }, request: "x" }), /being deleted/, "not known: still reserved");
+  for (const l of [busy.id, code.id]) await call("link_close", { linkId: l });
+  console.log("52 cleanup in the broker: a token per chat and list, once, after the user's answer; in-use chats kept; reserved chats refused by every review path; records pruned after");
+}
+
 console.log("\nhooks log:\n" + fs.readFileSync(path.join(dir, "hooks.jsonl"), "utf8"));
 process.exit(0);
