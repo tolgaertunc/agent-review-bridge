@@ -462,19 +462,21 @@ export async function chatgptMeta(s, id) {
   }
 }
 
-// For the cleanup command: every thread, archived ones too, as listed (id,
-// name, forkedFromId, parentThreadId), and deleting one. A thread a fork
-// still references can't be deleted (measured: the app refuses); one already
-// gone answers "no rollout found".
-export async function allThreads(s) {
+// For the cleanup command. Listing every thread can hang on a machine with
+// many (measured: the app server stops answering a few pages in), so the
+// bridge's threads are found by a search for their name, and any other one
+// is read on its own. A thread a fork still references can't be deleted
+// (measured: the app refuses); one already gone answers "no rollout found".
+const shape = (t) => ({ id: t.id, name: t.name ?? "", forkedFromId: t.forkedFromId ?? null, parentThreadId: t.parentThreadId ?? null });
+
+export async function threadsNamed(s, term) {
   const out = [];
   try {
-    // spawned threads are listed only when asked for by their kind
-    for (const [archived, spawned] of [[false, false], [true, false], [false, true], [true, true]]) {
+    for (const archived of [false, true]) {
       let cursor = null;
       do {
-        const r = await s.rpc("thread/list", { limit: 100, ...(archived && { archived: true }), ...(spawned && { sourceKinds: ["subAgentThreadSpawn"] }), ...(cursor && { cursor }) });
-        for (const t of r.data ?? []) if (!out.some((o) => o.id === t.id)) out.push({ id: t.id, name: t.name ?? "", forkedFromId: t.forkedFromId ?? null, parentThreadId: t.parentThreadId ?? null });
+        const r = await s.rpc("thread/list", { limit: 100, searchTerm: term, ...(archived && { archived: true }), ...(cursor && { cursor }) });
+        for (const t of r.data ?? []) if (!out.some((o) => o.id === t.id)) out.push(shape(t));
         cursor = r.nextCursor ?? null;
       } while (cursor);
     }
@@ -482,6 +484,35 @@ export async function allThreads(s) {
     throw cantList(e);
   }
   return out;
+}
+
+// the threads spawned under one, at any depth, active and archived (the
+// list's ancestor filter answers at once where a full listing hangs)
+export async function threadsUnder(s, id) {
+  const out = new Set();
+  try {
+    for (const archived of [false, true]) {
+      let cursor = null;
+      do {
+        const r = await s.rpc("thread/list", { limit: 100, ancestorThreadId: id, ...(archived && { archived: true }), ...(cursor && { cursor }) });
+        for (const t of r.data ?? []) if (t.id !== id) out.add(t.id);
+        cursor = r.nextCursor ?? null;
+      } while (cursor);
+    }
+  } catch (e) {
+    throw cantList(e);
+  }
+  return [...out].sort();
+}
+
+// one thread as it is now, or null when it's gone
+export async function threadInfo(s, id) {
+  try {
+    return shape((await s.rpc("thread/read", { threadId: id })).thread);
+  } catch (e) {
+    if (e.code === -32600 && NO_SUCH_THREAD.test(e.message ?? "")) return null;
+    throw cantList(e);
+  }
 }
 
 export async function deleteThread(s, id) {

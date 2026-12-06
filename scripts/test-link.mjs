@@ -1965,7 +1965,8 @@ console.log("25 host ids: only Claude Desktop's local_… ids, only for Claude c
   assert.ok(!state().reviewerChats["openai:gpt-made-1"] && state().reviewerChats["openai:gpt-made-2"], "only what went leaves the records");
   await call("link_join", { code: code.joinCode, endpoint: G1 }); // free again
   // a ChatGPT thread goes with its spawned threads: kept if one of them is in
-  // use, and they are reserved with it; one whose outcome isn't known stays reserved
+  // use, and they are reserved with it; a list is for one app; one whose
+  // outcome isn't known stays reserved
   const K = { app: "openai", id: "gpt-kid" };
   const kidBusy = await call("link_create", { primary: { app: "claude", id: "someone" }, advisor: K, request: "Look." });
   const t2 = (await call("cleanup_begin", { endpoint: U, app: "codex", items: [{ kind: "codex", id: "gpt-parent", name: "p", kids: ["gpt-kid"] }], userAt: 400 })).token;

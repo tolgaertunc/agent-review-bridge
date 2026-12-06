@@ -1074,14 +1074,20 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   assert.doesNotMatch(list, /cl-fork\)|cl-user/, "a fork and the user's own chat aren't listed");
   assert.match(list, /Left alone:\n- ChatGPT: "My own name now" \(cl-renamed\): renamed by the user/);
   const token = /confirm "([0-9a-f]+)"/.exec(list)[1];
-  // cl-spawner spawns a thread after the list was shown
+  // after the list, cl-spawner spawns a thread (and a review even starts in it)
   fs.writeFileSync(path.join(dir, "fake-threads.json"), JSON.stringify([...JSON.parse(fs.readFileSync(path.join(dir, "fake-threads.json"), "utf8")), { threadId: "cl-new-sub", name: "new", parentThreadId: "cl-spawner" }]));
+  const inSub = (await call(claude, "bridge_review", { reviewer: "openai", thread_id: "cl-new-sub", paths: [repo], request: "In the spawned one." })).structuredContent;
   assert.match(await clean({ confirm: token }), /Nothing was deleted: the user hasn't answered since the list was shown/, "not in the same turn");
   await prompt("Evet, sil.");
+  fs.rmSync(path.join(dir, "fake-thread-reads.log"), { force: true });
   const done = await clean({ confirm: token });
+  // each thread read about once, however many go (no read per pair)
+  const reads = fs.readFileSync(path.join(dir, "fake-thread-reads.log"), "utf8").trim().split("\n");
+  assert.ok(reads.length <= 4 + new Set(reads).size, `${reads.length} reads for ${new Set(reads).size} threads`);
   assert.match(done, /codex:cl-made: deleted/);
   assert.match(done, /codex:cl-old: deleted/);
   assert.match(done, /codex:cl-spawner: not deleted \(its spawned threads changed since the list was shown: kept\)/);
+  void inSub; // left open: section 6 unlinks
   assert.match(done, /codex:cl-forked: not deleted \(cannot delete thread cl-forked: forked history still references it\)/);
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "fake-deleted.json"), "utf8")), ["cl-made", "cl-old"]);
   assert.ok(!fs.existsSync(path.join(dir, "made", "codex", "cl-made.json")) && fs.existsSync(path.join(dir, "made", "codex", "cl-forked.json")), "the record goes only with the chat");
