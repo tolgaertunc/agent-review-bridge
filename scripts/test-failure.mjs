@@ -523,7 +523,7 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
 
 // 15. a Claude chat working for another waits on the user to approve a tool
 // (Notification, permission_prompt): whoever waits on it is told, once per
-// message; nothing for answered, closed or ended work, or a chat working
+// message, with the warning alone on the first line (❗❗❗); nothing for answered, closed or ended work, or a chat working
 // for nobody; a notice not yet read is dropped once the answer is in
 {
   const { call, nextStep, inlineText } = await import("../src/broker.mjs");
@@ -552,7 +552,7 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
   assert.equal(n.from, "bridge");
   assert.match(n.text, new RegExp(`The Claude Code session ${C.id} is waiting for the user to approve a tool in Claude Desktop \\(Bash\\)\\. Its answer to ${req.id} comes after that\\.`));
   assert.match(inlineText(n), new RegExp(`The answer to ${req.id} waits for the user's approval`));
-  assert.match(nextStep(n), /Tell the user, in their language, that the other chat is waiting for their approval there/);
+  assert.match(nextStep(n), /Tell the user, in their language, that the other chat is waiting for their approval there: put it alone on the first line of your reply, starting with ❗❗❗\./);
   assert.equal(n.watch, undefined, "a notice is never watched");
   // a second prompt in the same work adds nothing
   await prompt("Claude needs your permission to use Read");
@@ -606,7 +606,7 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
   await runHook("claude", "permission", { session_id: "claude-alone", hook_event_name: "Notification", notification_type: "permission_prompt", message: "Claude needs your permission to use Bash" });
   await sleep(300);
   assert.equal(state().messages.filter((x) => x.kind === "waiting").length, total);
-  console.log("15 a tool approval waiting: told once (review, message), dropped once answered; not for answered, closed or ended work, or an idle chat");
+  console.log("15 a tool approval waiting: told once, ❗❗❗ first (review, message), dropped once answered; not for answered, closed or ended work, or an idle chat");
 }
 
 // 16. a ChatGPT reviewer asked to run a command outside its sandbox and has no
@@ -661,7 +661,7 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
   assert.equal(n.maybe, true);
   assert.match(n.text, new RegExp(`The ChatGPT chat ${a.thread} asked to run a command outside its sandbox more than a minute ago and has no result yet \\(May I run git diff outside the sandbox\\?\\): it may be waiting for the user's approval in ChatGPT Desktop, or the command may still be running\\.`));
   assert.match(inlineText(n), new RegExp(`The answer to ${a.m.id} may wait for the user's approval`));
-  assert.match(nextStep(n), /may be waiting for their approval in ChatGPT Desktop, and to check it/);
+  assert.match(nextStep(n), /may be waiting for their approval in ChatGPT Desktop, and to check it: put it alone on the first line of your reply, starting with ❗❗❗\./);
   assert.doesNotMatch(nextStep(n), /the answer arrives once it's approved/, "nothing firmer than 'may'");
   await sleep(400);
   assert.equal(waiting(a.m.id).length, 1, "told once");

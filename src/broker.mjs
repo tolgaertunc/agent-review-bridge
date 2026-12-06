@@ -325,6 +325,9 @@ function listenerAlive(endpoint) {
   }
 }
 
+// How a wait for the user's approval is told, so it isn't lost mid-message
+const WAIT_LINE = "put it alone on the first line of your reply, starting with ❗❗❗.";
+
 // The bridge's own rule after a plan review, never the reviewer's words: the
 // reviewer's verdict is not the user's approval.
 export const PLAN_GATE =
@@ -345,8 +348,8 @@ export function nextStep(m) {
       );
     return `${told} Ask again only if the user wants to (after the reset time, if one is given)${again}`;
   }
-  if (m.kind === "waiting" && m.maybe) return "Tell the user, in their language, that the other chat may be waiting for their approval in ChatGPT Desktop, and to check it. Don't ask again.";
-  if (m.kind === "waiting") return "Tell the user, in their language, that the other chat is waiting for their approval there. Don't ask again: the answer arrives once it's approved.";
+  if (m.kind === "waiting" && m.maybe) return `Tell the user, in their language, that the other chat may be waiting for their approval in ChatGPT Desktop, and to check it: ${WAIT_LINE} Don't ask again.`;
+  if (m.kind === "waiting") return `Tell the user, in their language, that the other chat is waiting for their approval there: ${WAIT_LINE} Don't ask again: the answer arrives once it's approved.`;
   if (m.kind === "unheard")
     return (
       "Tell the user, in their language, that this reviewer hasn't picked up the request and it isn't known whether it will. The review stays open: don't ask for it again " +
@@ -2846,8 +2849,9 @@ class BrokerState {
   // is reviewed again), else by a notice that wakes it
   // (a plain message to a chat in every-turn mode: a note too, as fail() does)
   tellWaiting(m, to, text, extra = {}) {
-    if (this.s.links[m.linkId]?.everyTurn) this.note(to, `${m.linkId}:waiting`, text);
-    else if (m.kind === "message" && this.everyTurn(to)) this.note(to, `${m.id}:waiting`, text);
+    const note = `${text} Tell the user: ${WAIT_LINE}`;
+    if (this.s.links[m.linkId]?.everyTurn) this.note(to, `${m.linkId}:waiting`, note);
+    else if (m.kind === "message" && this.everyTurn(to)) this.note(to, `${m.id}:waiting`, note);
     else this.post({ from: "bridge", toEndpoint: to, kind: "waiting", linkId: m.linkId, text, about: m.id, ...extra });
   }
 

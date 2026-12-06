@@ -1199,7 +1199,7 @@ console.log("25 host ids: only Claude Desktop's local_… ids, only for Claude c
     const r3 = await until(() => state().messages.filter((m) => m.kind === "review-request" && sameTo(m.toEndpoint, R) && state().links[m.linkId]?.everyTurn && state().links[m.linkId].active).at(-1), 15000);
     await call("wake_ack", { ids: [r3.id], at: Date.now() });
     await runHook("claude", "permission", { session_id: R.id, message: "Claude needs your permission to use Bash" });
-    await until(() => notesFor().some((n) => /waiting for the user to approve a tool/.test(n.text)));
+    await until(() => notesFor().some((n) => /waiting for the user to approve a tool[\s\S]*alone on the first line of your reply, starting with ❗❗❗/.test(n.text)));
     assert.equal(state().messages.filter((m) => sameTo(m.toEndpoint, W) && m.kind === "waiting").length, 0, "no waiting wake");
     // the reviewer has every-turn auto mode too, reviewed by this chat: the
     // turn it spends answering a review isn't reviewed, so they don't go round
