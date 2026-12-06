@@ -228,7 +228,11 @@ Messages the bridge sends on its own don't ask. A message for a closed Claude se
 ## Compatibility
 
 - **Apps:** Claude Desktop (its Code tab) and Codex in ChatGPT Desktop, on macOS and Windows. Optionally the Antigravity App for Gemini chats, checked on macOS only.
-- **CLIs:** the Claude Code CLI uses the same setup and should work, but hasn't been tested; the bridge can reopen only sessions that run in Claude Desktop. The Codex CLI isn't supported: messages for the Codex side wake ChatGPT Desktop, not a terminal.
+- **CLIs:** the Claude Code CLI uses the same setup as Claude Desktop. On Windows (December 2026), checked by hand:
+  - the bridge's wake reaches an idle CLI session;
+  - a message for a closed session waits, and arrives when the session is resumed.
+
+  The bridge reopens a closed session itself only when Claude Desktop's own record ties it to Desktop. Otherwise it asks you to open it in Claude Desktop, or gives the command that resumes it in its folder: `claude --resume '<id>'`, run only once the shell is in that folder, which is taken literally. `bridge_status` and `doctor` show where each linked chat was last seen calling from (`app` or `cli`). That is an observation, not who has the chat open now. None of this has been checked on macOS. The Codex CLI isn't supported yet: messages for the Codex side wake ChatGPT Desktop, not a terminal.
 - **Gemini:** a reviewer run by the bridge needs Google's Antigravity CLI (`agy`), checked on macOS. The Antigravity App side relies partly on things the App doesn't document (see [A Gemini chat in the Antigravity App](#a-gemini-chat-in-the-antigravity-app)), so an App update can affect it.
 - **The Codex side** uses the Codex App Server bundled with ChatGPT Desktop, which OpenAI documents as experimental. Delivering a message also uses the app's own thread queue and its `codex://threads/wake/<id>` link, and the notice that a reviewer may be waiting for your approval reads the app's local rollout records. These aren't public interfaces, so a ChatGPT Desktop update can affect the bridge.
 
@@ -243,6 +247,8 @@ Run `npm run doctor` first; it prints a fix for each problem it finds.
 - **A Gemini chat in the App never answers:** run `node scripts/install.mjs --antigravity` and restart the App; `doctor` checks its plugin and sidecar.
 - **The installer can't find the Claude Code CLI:** it prints the `claude mcp add-json` command to run yourself, or set `AGENT_REVIEW_BRIDGE_CLAUDE_BIN` and run it again.
 - **The bundled `codex` isn't found:** set `AGENT_REVIEW_BRIDGE_CODEX_BIN` to ChatGPT Desktop's own `codex`; `doctor` shows which one is used.
+
+A `config.json` that is there but can't be read, or isn't valid JSON, is never taken for no settings. The settings last read from it stay in force, or the defaults until one was read. `bridge_status` (`configError`) and `doctor` say what's wrong, and the bridge doesn't write over it. No `config.json` at all means the defaults.
 
 Other settings: `AGENT_REVIEW_BRIDGE_AGY_BIN` (Antigravity CLI), `AGENT_REVIEW_BRIDGE_CONFIG_DIR` (where `rules.md` and `config.json` live), `AGENT_REVIEW_BRIDGE_DIR` (state), `AGENT_REVIEW_BRIDGE_PORT` (broker port, default 7457), `AGENT_REVIEW_BRIDGE_MAX_ROUNDS` (default 6).
 
