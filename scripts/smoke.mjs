@@ -329,7 +329,13 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     const byHand = await connect("claude", { CLAUDE_CODE_SESSION_ID: id, CLAUDE_PROJECT_DIR: repo, ...extra });
     const bh = (await call(byHand, "bridge_review", { reviewer: "join", request: "Open review to send on." })).structuredContent;
     await call(openai, "bridge_link_join", { code: bh.joinCode }, asGpt(`gpt-sends-to-${id}`));
-    assert.match(textOf(await openai.callTool({ name: "bridge_send", arguments: { text: "hi", open: true }, _meta: asGpt(`gpt-sends-to-${id}`) })), new RegExp(`doesn't know how to open the Claude Code session ${id}`));
+    // (Desktop or the CLI: which one isn't known, so both are given; with or
+    // without open=true, since there's no leave to ask for)
+    for (const open of [true, false])
+      assert.match(
+        textOf(await openai.callTool({ name: "bridge_send", arguments: { text: "hi", open }, _meta: asGpt(`gpt-sends-to-${id}`) })),
+        new RegExp(`^Nothing was sent: the Claude Code session ${id} isn't open, and the bridge can't open it itself\\. Ask the user to open it in Claude Desktop, or, if it's a Claude Code CLI session, run this in a terminal: claude --resume '${id}'`),
+      );
     await byHand.close();
   }
   // what a server reports of its own Desktop id: before Desktop has written
@@ -743,7 +749,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   // a message of its own while the working chat isn't listening: it waits for that chat's next turn, nothing is opened
   fs.rmSync(path.join(dir, "listeners", "claude-claude-channel-worker.json"), { force: true });
   const own = textOf(await call(openai, "bridge_send", { text: "One more thing: the CSV test." }, asGpt(Rv)));
-  assert.match(own, /to claude chat claude-channel-worker \(auto mode\)\. [\s\S]*That chat isn't listening right now \(it's in the middle of a turn, or not open in Claude Desktop\): it gets the message when that turn ends, or once it's open again\./);
+  assert.match(own, /to claude chat claude-channel-worker \(auto mode\)\. [\s\S]*That chat isn't listening right now \(it's in the middle of a turn, or not open in Claude Desktop or the Claude Code CLI\): it gets the message when that turn ends, or once it's open again\./);
   await receiveUntil(cw, undefined, /the CSV test/);
   // told to always open closed apps, but the bridge doesn't know how to open
   // this one (no Desktop id): sent all the same, and it waits, as under "ask"

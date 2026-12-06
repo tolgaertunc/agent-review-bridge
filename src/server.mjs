@@ -16,7 +16,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { call, keepOwner, SIDES, HOST_ID, nextStep, chatName, NO_GROUP_EVERY_TURN } from "./broker.mjs";
+import { call, keepOwner, SIDES, HOST_ID, nextStep, chatName, NO_GROUP_EVERY_TURN, CLAUDE_WHERE } from "./broker.mjs";
 import { reviewRequest } from "./request.mjs";
 import { identify, endpointOf } from "./caller.mjs";
 import { pathInfo, fingerprint } from "./git.mjs";
@@ -27,9 +27,10 @@ import { readConfig, writeConfig } from "./config.mjs";
 import { CHAT_ID } from "./antigravity.mjs";
 import { askForChat, madeIn } from "./appchats.mjs";
 import { REVIEWER_BRIEF, EVERY_TURN_BRIEF } from "./common.mjs";
-import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, dataDir } from "./platform.mjs";
+import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, dataDir, serverSurface } from "./platform.mjs";
 import * as rc from "./readchat.mjs";
-import { lookupClaude, readClaudePage, findClaude } from "./chats.mjs";
+import { lookupClaude, readClaudePage, findClaude, claudeMeta } from "./chats.mjs";
+import { resumeCommand } from "./shell.mjs";
 
 const sideArg = process.argv.indexOf("--side");
 const SIDE = sideArg > -1 ? process.argv[sideArg + 1] : process.env.AGENT_REVIEW_BRIDGE_SIDE;
@@ -81,7 +82,22 @@ async function self(extra) {
       () => (hostReported = false),
     );
   }
+  if (endpoint && !REVIEWS_ONLY) seen(endpoint);
   return endpoint;
+}
+
+// Where the chats this server serves run (looked up once, in the
+// background), told to the broker as where each was last seen calling from:
+// again after SEEN_AGAIN_MS, so a chat moved between the app and the CLI
+// shows it without a write per call
+const SURFACE = serverSurface(SIDE).catch(() => "unknown");
+const SEEN_AGAIN_MS = 10 * 60_000;
+const seenAt = new Map();
+function seen(endpoint) {
+  const key = `${endpoint.app}:${endpoint.id}`;
+  if (Date.now() - (seenAt.get(key) ?? 0) < SEEN_AGAIN_MS) return;
+  seenAt.set(key, Date.now());
+  SURFACE.then((surface) => call("seen", { endpoint, surface })).catch(() => seenAt.delete(key));
 }
 
 const NO_PLUGIN =
@@ -94,6 +110,16 @@ const OLD_PLUGIN = "the Antigravity App still runs an older version of the bridg
 // opened first. A Claude chat still busy with a turn the bridge handed a
 // message to is open: what's sent reaches it when that turn ends (busy is a
 // guess: with open=true it is opened all the same, if the bridge knows how).
+// How the user opens a closed Claude Code session the bridge can't open: in
+// Claude Desktop, or, for one that ran in the CLI, by resuming it in its own
+// folder. Which of the two it is isn't known (no Desktop record ties it to
+// Desktop), so both are given.
+async function openClaudeByHand(id) {
+  const s = (await lookupClaude(id).catch(() => null))?.session;
+  const folder = s ? (await claudeMeta(s, { inScope: () => false }).catch(() => null))?.folder : null;
+  return `open it in Claude Desktop, or, if it's a Claude Code CLI session, run this in a terminal: ${resumeCommand(["claude", "--resume"], id, folder)}`;
+}
+
 // Returns a tool result to stop with, or null to go on.
 async function reach(target, { open, remember }) {
   if (open && remember) writeConfig({ openClosedApps: "always" });
@@ -104,9 +130,13 @@ async function reach(target, { open, remember }) {
     if (!antigravityPlugin()) return text(`Nothing was sent: ${NO_PLUGIN}`);
     if ((await call("reach", { endpoint: target })).old) return text(`Nothing was sent: ${OLD_PLUGIN}`);
   }
-  const isOpen = target.app === "openai" ? chatgptRunning() === true : await call("reach", { endpoint: target }).then((r) => r.listening || (r.busy && (!open || !r.hostId)));
+  const r = target.app === "openai" ? null : await call("reach", { endpoint: target });
+  const isOpen = r ? r.listening || (r.busy && (!open || !r.hostId)) : chatgptRunning() === true;
   if (isOpen) return null;
   const what = { openai: "ChatGPT Desktop", antigravity: "the Antigravity App" }[target.app] ?? `the Claude Code session ${target.id}`;
+  // a Claude session the bridge can't open itself: there's nothing to ask
+  // the user's leave for, only how they open it
+  if (target.app === "claude" && !r.hostId) return text(`Nothing was sent: ${what} isn't open, and the bridge can't open it itself. Ask the user to ${await openClaudeByHand(target.id)}, then try again.`);
   if (!open && readConfig().openClosedApps !== "always")
     return text(
       `Nothing was sent: ${what} isn't open. Ask the user whether to open it. If they agree, call this tool again with the same arguments and open=true; ` +
@@ -115,11 +145,7 @@ async function reach(target, { open, remember }) {
   try {
     if (target.app === "openai") openChatgpt();
     else if (target.app === "antigravity") openAntigravity();
-    else {
-      const { hostId } = await call("reach", { endpoint: target });
-      if (!hostId) return text(`Nothing was sent: the bridge doesn't know how to open ${what}. Ask the user to open it in Claude Desktop, then try again.`);
-      openUrl(claudeSessionUrl(hostId));
-    }
+    else openUrl(claudeSessionUrl(r.hostId));
   } catch (e) {
     return text(`Nothing was sent: opening ${what} failed (${e.message || e}). Ask the user to open it, then try again.`);
   }
@@ -285,7 +311,8 @@ server.registerTool(
     const f = r.lastFailure;
     return text(
       `Sent ${r.id} to ${r.to.app} chat ${r.to.id} (${r.linkId ? `link ${r.linkId}` : "auto mode"}). The user can't see tool calls: write what you sent in your reply.` +
-        (waits ? " That chat isn't listening right now (it's in the middle of a turn, or not open in Claude Desktop): it gets the message when that turn ends, or once it's open again." : busy) +
+        (waits ? ` That chat isn't listening right now (it's in the middle of a turn, or not open in ${CLAUDE_WHERE}): it gets the message when that turn ends, or once it's open again.` : busy) +
+        (waits && !peer.hostId && !peer.busy ? ` The bridge can't open it itself: if the user wants it now, ask them to ${await openClaudeByHand(target.to.id)}.` : "") +
         (f ? ` Note: that chat's last turn, at ${when(f.at)}, ended with an error (${f.error}${f.details ? `: ${f.details}` : ""}); it may not answer until it recovers.` : ""),
       r,
     );
@@ -1063,7 +1090,8 @@ server.registerTool(
     const caller = await identify(SIDE, extra);
     const endpoint = await self(extra);
     await call("report", { side: SIDE, event: "caller", data: { tool: "bridge_status", ...caller } });
-    return text(JSON.stringify({ chat: endpoint, ...(await call("status", { endpoint })), chatgptLimits: await chatgptLimits(), server: serverInfo, caller }, null, 2));
+    const configError = readConfig().error;
+    return text(JSON.stringify({ chat: endpoint, ...(await call("status", { endpoint })), chatgptLimits: await chatgptLimits(), server: serverInfo, caller, ...(configError && { configError }) }, null, 2));
   },
 );
 

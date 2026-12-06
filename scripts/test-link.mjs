@@ -604,6 +604,22 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
   console.log("25 host ids: only Claude Desktop's local_… ids, only for Claude chats, only as Desktop's own record has them");
 }
 
+// 25b. where a chat was last seen calling from: kept per chat, shown with its
+// links, replaced by the next report; nothing else is taken
+{
+  const P = { app: "claude", id: "seen-primary" };
+  const link = await call("link_create", { primary: P, request: "seen" });
+  const lastSeen = async () => (await call("status", { endpoint: P })).links.find((l) => l.id === link.id).lastSeen;
+  assert.deepEqual(await lastSeen(), { primary: null });
+  await call("seen", { endpoint: P, surface: "cli" });
+  assert.equal((await lastSeen()).primary.surface, "cli");
+  await call("seen", { endpoint: P, surface: "app" });
+  assert.equal((await lastSeen()).primary.surface, "app", "the newest report wins");
+  await assert.rejects(call("seen", { endpoint: P, surface: "desktop" }), /not a chat and surface/);
+  await call("link_close", { linkId: link.id });
+  console.log("25b last seen: per chat, shown with its links, the newest report wins, only app, cli or unknown");
+}
+
 // 26. bridge_send goes to the link that was checked before sending, even if a
 // newer link appears in between; a link closed meanwhile is refused
 {

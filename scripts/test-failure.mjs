@@ -550,7 +550,7 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
   const n = await until(() => waiting(req.id)[0]);
   assert.deepEqual(n.toEndpoint, P);
   assert.equal(n.from, "bridge");
-  assert.match(n.text, new RegExp(`The Claude Code session ${C.id} is waiting for the user to approve a tool in Claude Desktop \\(Bash\\)\\. Its answer to ${req.id} comes after that\\.`));
+  assert.match(n.text, new RegExp(`The Claude Code session ${C.id} is waiting for the user to approve a tool in Claude Desktop or the Claude Code CLI \\(Bash\\)\\. Its answer to ${req.id} comes after that\\.`));
   assert.match(inlineText(n), new RegExp(`The answer to ${req.id} waits for the user's approval`));
   assert.match(nextStep(n), /Tell the user, in their language, that the other chat is waiting for their approval there/);
   assert.equal(n.watch, undefined, "a notice is never watched");
