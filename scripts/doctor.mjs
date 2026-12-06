@@ -55,6 +55,9 @@ const REINSTALL = "Run `node scripts/install.mjs` from this checkout, then resta
   // it, which this check, a new process, can't see)
   if (cfg.error) warn(A, "closed apps", "unknown while config.json can't be read", "A running bridge keeps the setting it last read; a new one asks first.");
   else ok(A, "closed apps", cfg.openClosedApps === "always" ? "opened without asking (always)" : "the user is asked first (ask)");
+  const wake = { never: "ChatGPT Desktop is never woken; whoever has a Codex chat open runs its messages (never)", auto: "messages for Codex wake ChatGPT Desktop (auto)" }[cfg.codexWake];
+  if (wake) ok(A, "Codex wake", wake);
+  else warn(A, "Codex wake", "unknown until config.json is fixed: messages for ChatGPT chats wait meanwhile", "Set \"codexWake\" to \"auto\" or \"never\".");
 }
 
 // ------------------------------------------------------------------ broker
@@ -204,7 +207,8 @@ function runs(cmd, shell) {
   if (!codex) fail(A, "bundled codex", "not found", "Install ChatGPT Desktop, or set AGENT_REVIEW_BRIDGE_CODEX_BIN.");
   else if (codex.source === "app") ok(A, "bundled codex", cli);
   else if (codex.source === "override") ok(A, "bundled codex", `${cli} (set by AGENT_REVIEW_BRIDGE_CODEX_BIN)`);
-  else warn(A, "bundled codex", `not found, using ${cli} from PATH`, "Its version can differ from the app's; set AGENT_REVIEW_BRIDGE_CODEX_BIN to the app's own codex.");
+  else if (readConfig().codexWake === "never") ok(A, "bundled codex", `not found, using ${cli} from PATH (the Codex CLI's)`);
+  else warn(A, "bundled codex", `not found, using ${cli} from PATH`, "Its version can differ from the app's; set AGENT_REVIEW_BRIDGE_CODEX_BIN to the app's own codex. Using only the Codex CLI? Set \"codexWake\": \"never\" in config.json.");
   const cfgFile = path.join(codexHome(), "config.toml");
   const toml = fs.existsSync(cfgFile) ? fs.readFileSync(cfgFile, "utf8") : "";
   const block = toml.match(/# >>> agent-review-bridge[\s\S]*?# <<< agent-review-bridge/)?.[0];
@@ -219,7 +223,8 @@ function runs(cmd, shell) {
   }
   if (cli && block) {
     try {
-      execFileSync(cli, ["mcp", "get", "agent_review_bridge", "--json"], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] });
+      const [cmd, args] = commandOf(cli, ["mcp", "get", "agent_review_bridge", "--json"]);
+      execFileSync(cmd, args, { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] });
       ok(A, "config", "codex accepts config.toml");
     } catch (e) {
       fail(A, "config", String(e.stderr || e.message).trim().split("\n").slice(-2).join(" "), "Fix the error in config.toml (a backup sits next to it).");

@@ -74,6 +74,17 @@ if (findCodexCli()) {
   console.log(`doctor 2 installed: Claude side clean; Codex hooks flagged as "${stop.detail}"`);
 } else console.log("doctor 2 installed: Claude side clean (no codex here, trust not checked)");
 
+// a codex that is a script (npm's on Windows, without ChatGPT Desktop) is run
+// with node, not taken for a broken config.toml
+{
+  const js = path.join(root, "codex.js");
+  fs.writeFileSync(js, 'process.stdout.write("{}");\n');
+  env.AGENT_REVIEW_BRIDGE_CODEX_BIN = js;
+  assert.equal(doctor().get("ChatGPT Desktop", "config").status, "ok");
+  delete env.AGENT_REVIEW_BRIDGE_CODEX_BIN;
+  console.log("doctor 2b a codex that is a node script is run with node");
+}
+
 // the Antigravity App: nothing to fix when it isn't set up; set up, its parts
 // are checked
 assert.equal(d.get("Antigravity App", "plugin").status, "ok");
