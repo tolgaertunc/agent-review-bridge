@@ -50,18 +50,19 @@ function onPath(name) {
   return null;
 }
 
+// The folders right under d (none if it can't be read)
+function subdirs(d) {
+  try {
+    return fs.readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(d, e.name));
+  } catch {
+    return [];
+  }
+}
+
 // <root>/<version>/<hash>/<file> layouts: newest file wins
 function newestIn(root, depth, file) {
   let dirs = [root];
-  for (let i = 0; i < depth; i++) {
-    dirs = dirs.flatMap((d) => {
-      try {
-        return fs.readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(d, e.name));
-      } catch {
-        return [];
-      }
-    });
-  }
+  for (let i = 0; i < depth; i++) dirs = dirs.flatMap(subdirs);
   return (
     dirs
       .map((d) => path.join(d, file))
@@ -199,6 +200,43 @@ function fakeOpen() {
 
 // What opens a Claude Code session in Claude Desktop, by Desktop's own id for it
 export const claudeSessionUrl = (hostId) => `claude://code/continue?session=${hostId}`;
+// Claude Desktop's session ids, as claude://code/continue?session= accepts them
+export const HOST_ID = /^local_[A-Za-z0-9-]{1,64}$/;
+
+// Claude Desktop keeps a record of each session of its Code tab in
+// claude-code-sessions/<account>/<org>/<host id>.json, naming the Claude Code
+// session it runs (cliSessionId; a session that moved into a worktree also
+// has enteredWorktree.cliSessionId, the same id in every record measured).
+// Undocumented; measured on Windows with Claude Desktop 18.35 (December 2026).
+// The macOS folder follows the app's other files there and hasn't been checked.
+export function claudeDesktopSessionsDir() {
+  if (process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR) return process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR;
+  if (IS_WIN) return path.join(winAppData(), "Claude", "claude-code-sessions");
+  if (IS_MAC) return path.join(macAppSupport, "Claude", "claude-code-sessions");
+  return null;
+}
+
+// Is hostId Claude Desktop's own id for Claude Code session sessionId? Only
+// Desktop's record says so: CLAUDE_CODE_HOST_SESSION_ID is inherited by
+// whatever a Desktop session starts (a CLI run from its shell, or Desktop's own
+// claude binary run by hand), so it alone proves nothing. A record naming two
+// different sessions is ambiguous (which one Desktop opens wasn't measured),
+// so it confirms neither.
+export function desktopHostOf(sessionId, hostId) {
+  const root = claudeDesktopSessionsDir();
+  if (!root || !sessionId || !HOST_ID.test(hostId ?? "")) return false;
+  for (const org of subdirs(root).flatMap(subdirs)) {
+    let rec;
+    try {
+      rec = JSON.parse(fs.readFileSync(path.join(org, `${hostId}.json`), "utf8"));
+    } catch {
+      continue;
+    }
+    const moved = rec?.enteredWorktree?.cliSessionId;
+    if (rec?.sessionId === hostId && rec.cliSessionId === sessionId && (!moved || moved === sessionId)) return true;
+  }
+  return false;
+}
 
 // Hand a URL (codex://…) to the OS protocol handler
 export function openUrl(url) {

@@ -19,7 +19,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { dataDir, openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync } from "./platform.mjs";
+import { dataDir, openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf } from "./platform.mjs";
 import { autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { readConfig } from "./config.mjs";
 import { MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
@@ -53,8 +53,7 @@ export const SIDES = ["claude", "openai"];
 // Antigravity App's chats, one process the App runs (see antigravity.mjs).
 // (A ChatGPT thread is followed through the app itself.)
 const LISTENS = { claude: "Claude Desktop", antigravity: "Antigravity" };
-// Claude Desktop's session ids, as claude://code/continue?session= accepts them
-export const HOST_ID = /^local_[A-Za-z0-9-]{1,64}$/;
+export { HOST_ID };
 const MAX_PROMPT = 6_000;
 // Claude Code's notice that a background task finished, delivered through
 // UserPromptSubmit like a prompt (measured)
@@ -1914,10 +1913,12 @@ class BrokerState {
         this.save();
         return false;
       }
-    } else if (reviewer.app === "claude" && !listenerAlive(reviewer) && readConfig().openClosedApps === "always" && this.s.hosts?.[reviewer.id] && !process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN) {
-      // the user said to open closed apps: Claude Desktop opens the session
+    } else if (reviewer.app === "claude" && !listenerAlive(reviewer) && readConfig().openClosedApps === "always" && !process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN) {
+      // the user said to open closed apps: Claude Desktop opens the session,
+      // if the bridge knows its Desktop id
+      const hostId = this.hostOf(reviewer);
       try {
-        openUrl(claudeSessionUrl(this.s.hosts[reviewer.id]));
+        if (hostId) openUrl(claudeSessionUrl(hostId));
       } catch {
         // it gets the request when it is opened
       }
@@ -2984,13 +2985,30 @@ class BrokerState {
   }
 
   // Claude Desktop's own id for a Claude Code session (claude://code/continue
-  // opens it), reported by that session's own server
+  // opens it), reported by that session's own server. Kept only when
+  // Desktop's own record says it is that session's (see desktopHostOf): the
+  // id a server sees is inherited by anything a Desktop session starts. One
+  // that doesn't hold is refused; what was kept for the session stays only
+  // while it still holds itself.
   op_host({ endpoint, hostId }) {
     if (endpoint?.app !== "claude" || !HOST_ID.test(hostId ?? "")) throw new Error("not a Claude Desktop session id");
-    this.s.hosts = { ...(this.s.hosts ?? {}), [endpoint.id]: hostId };
+    const hosts = { ...(this.s.hosts ?? {}) };
+    const verified = desktopHostOf(endpoint.id, hostId);
+    if (verified) hosts[endpoint.id] = hostId;
+    else if (hosts[endpoint.id] && !this.hostOf(endpoint)) delete hosts[endpoint.id];
+    else return { ok: false };
+    this.s.hosts = hosts;
     const keys = Object.keys(this.s.hosts);
     if (keys.length > 500) delete this.s.hosts[keys[0]];
-    return { ok: true };
+    return { ok: verified };
+  }
+
+  // The kept Desktop id of a Claude chat, checked again with Desktop's record
+  // each time: ids kept before that check, or by a session since removed in
+  // Desktop, are never used to open anything
+  hostOf(endpoint) {
+    const hostId = endpoint?.app === "claude" ? this.s.hosts?.[endpoint.id] : null;
+    return hostId && desktopHostOf(endpoint.id, hostId) ? hostId : null;
   }
 
   // Can a chat with a listener be reached now (its listener is up), and can it be
@@ -3004,7 +3022,7 @@ class BrokerState {
     // one from before an update: the App still runs the old version
     if (l && endpoint?.app === "antigravity" && (l.protocol ?? 0) < PROTOCOL) return { listening, old: true };
     // (in Antigravity the listener is there whenever the App is, busy or not)
-    return { listening, busy: !listening && endpoint?.app === "claude" && this.busy(endpoint), hostId: this.s.hosts?.[endpoint?.id] ?? null };
+    return { listening, busy: !listening && endpoint?.app === "claude" && this.busy(endpoint), hostId: this.hostOf(endpoint) };
   }
 
   // Still in a turn the bridge handed a message to (see BUSY_MS)

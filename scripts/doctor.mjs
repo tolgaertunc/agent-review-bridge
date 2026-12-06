@@ -11,7 +11,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerFile } from "../src/broker.mjs";
 import { readRules, MAX_RULES } from "../src/rules.mjs";
 import { readConfig } from "../src/config.mjs";
-import { IS_WIN, rulesFile, claudeConfigDir, codexHome, findClaudeCli, locateCodexCli, antigravityConfigDir, antigravityPlugin } from "../src/platform.mjs";
+import { IS_WIN, rulesFile, claudeConfigDir, codexHome, findClaudeCli, locateCodexCli, antigravityConfigDir, antigravityPlugin, desktopHostOf } from "../src/platform.mjs";
 import { PLUGIN, SIDECAR } from "../src/antigravity.mjs";
 import { HEADLESS, commandOf } from "../src/headless.mjs";
 
@@ -335,7 +335,7 @@ const listening = (ep) => {
     const problems = [];
     if (l.health && !l.health.ok) problems.push(`last delivery failed: ${l.health.error}`);
     for (const [role, label] of [["primary", "requester"], ["advisor", "reviewer"]])
-      if (l[role]?.app === "claude" && !listening(l[role])) problems.push(`Claude ${label} not listening${state?.hosts?.[l[role].id] ? "" : ", and the bridge can't open it (no Claude Desktop id)"}`);
+      if (l[role]?.app === "claude" && !listening(l[role])) problems.push(`Claude ${label} not listening${desktopHostOf(l[role].id, state?.hosts?.[l[role].id]) ? "" : ", and the bridge can't open it (no Claude Desktop id confirmed by Desktop's own record)"}`);
     if (l.advisor?.app === "antigravity" && !listening(l.advisor)) problems.push("the Antigravity App isn't open");
     problems.length
       ? warn(A, `${l.id} (${l.mode})`, `${ends}; ${problems.join("; ")}`, "Open the Claude Code session in Claude Desktop (it re-arms on its next turn or start); check ChatGPT Desktop is installed and signed in; open the Antigravity App for a reviewer there.")
