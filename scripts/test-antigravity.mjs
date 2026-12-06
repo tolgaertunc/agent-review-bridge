@@ -590,9 +590,8 @@ console.log("6 only the bridge's own tools are approved by its hook");
   await call("advise", { endpoint: G, requestId: request(once.is.id).id, decision: "changes_requested", blocking: [{ title: "FIX-IT" }] });
   const res = await answerTo(once.is.id);
   await hasIt(W, res.id);
-  // its next round names its folders too, so its approval covers them
-  assert.match((await tool("bridge_review", { round_of: once.is.id, request: "Fixed." })).text, /name the folders or files in `paths`/);
-  const next = await tool("bridge_review", { round_of: once.is.id, request: "Fixed.", paths: [repo] });
+  // its next round, without paths, reviews the folders the first one named
+  const next = await tool("bridge_review", { round_of: once.is.id, request: "Fixed." });
   assert.ok(request(next.is.id).text.includes(fs.realpathSync(repo)) || request(next.is.id).text.includes(repo), "with the folder to look at");
   await call("advise", { endpoint: G, requestId: request(next.is.id).id, decision: "approved" });
   await answerTo(next.is.id);

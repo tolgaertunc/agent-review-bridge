@@ -49,6 +49,8 @@ const answer = {
   malformed: { request_id: id, decision: "approved", note: 42, blocking: [], nits: [] },
   finding: { request_id: id, decision: "changes_requested", note: "", blocking: [{ title: "x", detail: {} }], nits: [] },
   inconsistent: { request_id: id, decision: "approved", note: "", blocking: [{ title: "But this" }], nits: [] },
+  nullshould: { request_id: id, decision: "approved", note: "", blocking: [], should_fix: null, nits: [] },
+  shouldfix: { request_id: id, decision: "approved", note: "Fine, one thing.", blocking: [], should_fix: [{ title: "GEMINI-SHOULD", file: "a.js", line: 5, detail: "Handle the empty case." }], nits: [] },
 }[mode];
 const end = (result, code = 0) => {
   say({ event: "result", result: { conversation_id: conversation, ...result } });

@@ -305,9 +305,15 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
   const id = state().messages.find((m) => m.linkId === l.id).id;
   await assert.rejects(call("advise", { endpoint: RV, requestId: id, decision: "approved", blocking: [{ title: "x" }] }), /an approval can't have must-fix items/);
   await assert.rejects(call("advise", { endpoint: RV, requestId: id, decision: "changes_requested", nits: [{ title: "x" }] }), /needs at least one must-fix item/);
+  await assert.rejects(call("advise", { endpoint: RV, requestId: id, decision: "changes_requested", shouldFix: [{ title: "x" }] }), /if only should_fix items or nits are left, approve/);
+  await assert.rejects(call("advise", { endpoint: RV, requestId: id, decision: "approved", blocking: [{ title: "x" }] }), /put real problems not worth another round in should_fix/);
   const a = await call("advise", { endpoint: RV, requestId: id, decision: "changes_requested", note: "Close.", blocking: [{ title: "Off by one", file: "a.js", line: 3, detail: "loop ends early" }], nits: [{ title: "Rename i" }] });
   assert.equal(a.text, "[CHANGES REQUESTED]\n\nClose.\n\nMust fix:\n- Off by one (a.js:3): loop ends early\n\nNits (optional, don't block approval):\n- Rename i");
-  console.log("19 answers start with [APPROVED]/[CHANGES REQUESTED], nits apart; contradictions refused");
+  const l2 = await call("link_create", { primary: RQ, advisor: RV, request: "Again." });
+  const id2 = state().messages.find((m) => m.linkId === l2.id).id;
+  const b = await call("advise", { endpoint: RV, requestId: id2, decision: "approved", shouldFix: [{ title: "Empty input", file: "a.js", line: 7 }], nits: [{ title: "Rename i" }] });
+  assert.equal(b.text, "[APPROVED]\n\nShould fix (in this change, or say why not; doesn't block approval):\n- Empty input (a.js:7)\n\nNits (optional, don't block approval):\n- Rename i");
+  console.log("19 answers start with [APPROVED]/[CHANGES REQUESTED], should_fix and nits apart; contradictions refused");
 }
 
 // 20. review rounds: the next round goes to the same reviewer with the same
@@ -397,10 +403,10 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
     const prev = await call("link_create", { primary: RQ, advisor: A, request: "x" });
     const id = state().messages.find((m) => m.linkId === prev.id).id;
     await call("advise", { endpoint: A, requestId: id, decision: "changes_requested", blocking: [{ title: "x" }] });
-    assert.equal((await call("link_continue", { primary: RQ, roundOf: prev.id, request: "y" })).round, 2, `cap "${bad}" falls back to 20`);
+    assert.equal((await call("link_continue", { primary: RQ, roundOf: prev.id, request: "y" })).round, 2, `cap "${bad}" falls back to 6`);
   }
   delete process.env.AGENT_REVIEW_BRIDGE_MAX_ROUNDS;
-  console.log("22 bridge prompts: exact text, once per delivery, counted while still sending; hook events applied once; a bad cap falls back to 20");
+  console.log("22 bridge prompts: exact text, once per delivery, counted while still sending; hook events applied once; a bad cap falls back to 6");
 }
 
 // 23. an owner that takes over doesn't resend a delivery whose turn already
@@ -1784,6 +1790,149 @@ console.log("25 host ids: only Claude Desktop's local_… ids, only for Claude c
     fs.rmSync(repo, { recursive: true, force: true });
   }
   console.log("48 a save between the pasted diff and the fingerprint leaves the path unverified");
+}
+
+// 49. after the third [CHANGES REQUESTED] in a row the requester is told to
+// ask the user, not for another round (on a wake and on bridge_receive
+// alike); a round with no answer doesn't count, and its retry carries the
+// count on; the hard cap is 6 by default and its message comes first; the
+// next round still goes if the user wants it
+{
+  const RQ = { app: "claude", id: "claude-soft" };
+  const RV = { app: "claude", id: "claude-soft-reviewer" };
+  const requestOf = (linkId) => state().messages.find((m) => m.kind === "review-request" && m.linkId === linkId);
+  const resultOf = (linkId) => state().messages.find((m) => m.kind === "review-result" && m.linkId === linkId);
+  const reject = (linkId) => call("advise", { endpoint: RV, requestId: requestOf(linkId).id, decision: "changes_requested", blocking: [{ title: "fix it" }] });
+  const l1 = await call("link_create", { primary: RQ, advisor: RV, request: "Code." });
+  await reject(l1.id);
+  const l2 = await call("link_continue", { primary: RQ, roundOf: l1.id, request: "Round 2." });
+  assert.match(requestOf(l2.id).text, /Check that the open blocking items are fixed and what the fixes touched/, "a later round says what it checks");
+  // round 2 gets no answer (an error ends the reviewer's turn): a failure, then its retry
+  await call("receive", { side: "claude", endpoint: RV });
+  await call("turn_failed", { endpoint: RV, at: Date.now(), error: "overloaded" });
+  assert.equal(state().links[l2.id].decision, "failed");
+  const l2b = await call("link_continue", { primary: RQ, roundOf: l2.id, request: "Round 2 again." });
+  assert.equal(l2b.round, 2, "a retry keeps the round");
+  await reject(l2b.id);
+  assert.doesNotMatch(nextStep(resultOf(l2b.id)), /don't ask for another round/, "a failed round isn't a rejection");
+  assert.match(nextStep(resultOf(l2b.id)), new RegExp(`round_of="${l2b.id}"`));
+  const l3 = await call("link_continue", { primary: RQ, roundOf: l2b.id, request: "Round 3." });
+  await reject(l3.id);
+  const res3 = resultOf(l3.id);
+  assert.ok(res3.softStop);
+  assert.match(nextStep(res3), /Changes requested for the third round in a row: don't ask for another round\. Tell the user/);
+  assert.doesNotMatch(nextStep(res3), /round_of=/);
+  const got = (await call("receive", { side: "claude", endpoint: RQ })).messages.find((m) => m.id === res3.id);
+  assert.equal(nextStep(got), nextStep(res3), "bridge_receive gives the same step");
+  // the user wants more: rounds 4 to 6 still go, then the hard cap
+  let prev = l3.id;
+  for (const r of [4, 5, 6]) {
+    const l = await call("link_continue", { primary: RQ, roundOf: prev, request: `Round ${r}.` });
+    assert.equal(l.round, r);
+    await reject(l.id);
+    if (r < 6) assert.match(nextStep(resultOf(l.id)), new RegExp(`the ${["fourth", "fifth"][r - 4]} round in a row`));
+    prev = l.id;
+  }
+  assert.match(nextStep(resultOf(prev)), /last round allowed/, "the hard cap's message comes first");
+  assert.equal(resultOf(prev).softStop, 6, "the count travels with the result");
+  await assert.rejects(call("link_continue", { primary: RQ, roundOf: prev, request: "Round 7." }), /6 rounds without approval/);
+  console.log("49 the third [CHANGES REQUESTED] in a row: ask the user (wake and bridge_receive alike); no answer doesn't count; the hard cap is 6");
+}
+
+// 50. the same with several reviewers: the group's verdicts count, not its
+// members' rounds, so a group round with no answer and its retry don't stop
+// it early
+{
+  const P = { app: "claude", id: "claude-soft-group" };
+  const R1 = { app: "openai", id: "gpt-soft-group-1" };
+  const R2 = { app: "openai", id: "gpt-soft-group-2" };
+  const requestOf = (linkId) => state().messages.find((m) => m.kind === "review-request" && m.linkId === linkId);
+  const resultOf = (linkId) => state().messages.find((m) => m.kind === "review-result" && m.linkId === linkId);
+  const say = (to, linkId, decision) => call("advise", { endpoint: to, requestId: requestOf(linkId).id, decision, ...(decision === "changes_requested" && { blocking: [{ title: "fix it" }] }) });
+  const next = (gid, text) => {
+    const ids = state().links[gid].members;
+    return call("link_continue", { primary: P, roundOf: gid, requests: Object.fromEntries(ids.map((id) => [id, text])) });
+  };
+  // round 1: one approves, the other doesn't answer
+  const a = await call("link_create", { primary: P, advisor: R1, request: "Review.", also: [{ advisor: R2 }] });
+  await say(R1, a.id, "approved");
+  await call("link_close", { linkId: a.group[1].id });
+  assert.equal(resultOf(a.id).decision, "failed");
+  // the retry, then two group rejections: the first approver's own round is 2 and then 3 by now
+  const b = await next(a.id, "Again.");
+  await say(R1, b.id, "changes_requested");
+  await say(R2, b.group[1].id, "changes_requested");
+  assert.ok(!resultOf(b.id).softStop);
+  const c = await next(b.id, "Fixed.");
+  assert.match(requestOf(c.group[1].id).text, /Check that the earlier blocking items \(yours and the other reviewers'\) are fixed/);
+  await say(R1, c.id, "changes_requested");
+  await say(R2, c.group[1].id, "approved");
+  assert.ok(!resultOf(c.id).softStop, "two group rejections: not yet");
+  assert.match(nextStep(resultOf(c.id)), new RegExp(`round_of="${c.id}"`));
+  const d = await next(c.id, "Fixed again.");
+  await say(R1, d.id, "changes_requested");
+  await say(R2, d.group[1].id, "changes_requested");
+  assert.ok(resultOf(d.id).softStop, "the third group rejection");
+  assert.match(nextStep(resultOf(d.id)), /third round in a row: don't ask for another round/);
+  console.log("50 several reviewers: the group's rejections count; no answer and its retry don't stop it early");
+}
+
+// 51. auto mode reviewing every turn: an approval with only should_fix
+// items comes in full, not as one line; the third [CHANGES REQUESTED] in a row
+// stops the loop (default cap 6), so the turn that asks the user isn't
+// reviewed as round 4, until the user writes
+{
+  const { execFileSync } = await import("node:child_process");
+  const { fingerprint } = await import("../src/git.mjs");
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-every-soft-"));
+  try {
+    const g = (...a) => execFileSync("git", ["-C", work, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { encoding: "utf8" });
+    g("init", "-q");
+    fs.writeFileSync(path.join(work, "a.js"), "1\n");
+    g("add", ".");
+    g("commit", "-qm", "init");
+    const head = g("rev-parse", "HEAD").trim();
+    const C = { app: "claude", id: "claude-every-51" };
+    const G = { app: "openai", id: "gpt-every-51" };
+    const entry = () => state().auto[`claude:${C.id}`];
+    await call("auto_set", { endpoint: C, on: true, everyTurn: true, reviewer: G, paths: [{ path: work, fp: fingerprint(work).hash, head }] });
+    let turn = 0;
+    const prompt = (p) => runHook("claude", "prompt", { session_id: C.id, cwd: work, prompt: p, prompt_id: `t${++turn}` });
+    const stop = (last) => runHook("claude", "stop", { session_id: C.id, cwd: work, prompt_id: `t${turn}`, last_assistant_message: last });
+    const reviews = () => state().messages.filter((m) => m.kind === "review-request" && sameTo(m.toEndpoint, G) && state().links[m.linkId]?.everyTurn);
+    const reviewOf = (n) => until(() => reviews()[n], 15000);
+    const answer = (m, decision, extra = {}) => call("advise", { endpoint: G, requestId: m.id, decision, ...(decision === "changes_requested" && { blocking: [{ title: "Handle the empty case." }] }), ...extra });
+    const toC = (kind) => state().messages.filter((m) => sameTo(m.toEndpoint, C) && m.kind === kind);
+    const notesFor = () => state().notes.filter((n) => sameTo(n.to, C) && !n.deliveredAt);
+    await prompt("Make a.js print 2.");
+    fs.writeFileSync(path.join(work, "a.js"), "2\n");
+    await stop("Done.");
+    await answer(await reviewOf(0), "approved", { shouldFix: [{ title: "Name the constant." }] });
+    assert.ok(notesFor().some((n) => n.kind === "review" && /Should fix[\s\S]*Name the constant\./.test(n.text)), "should_fix alone: in full");
+    assert.ok(!notesFor().some((n) => /^Your reviewer approved the turn in review L\d+\.$/.test(n.text)), "not one line");
+    // three rejections in a row, each answered by a fix turn
+    await prompt("Now the hard part.");
+    for (const [i, v] of [[1, "3"], [2, "4"], [3, "5"]]) {
+      fs.writeFileSync(path.join(work, "a.js"), `${v}\n`);
+      await stop(`Try ${i}.`);
+      await answer(await reviewOf(i), "changes_requested");
+      if (i < 3) await prompt(`<task-notification>\n<task-id>w${i}</task-id>\n</task-notification>`);
+    }
+    assert.equal(toC("stop").length, 1, "the third rejection stops the loop");
+    assert.equal(entry().stopped, true);
+    assert.match(nextStep(toC("stop")[0]), /Stop the fix loop now: tell the user/);
+    const n = reviews().length;
+    await prompt("<task-notification>\n<task-id>w3</task-id>\n</task-notification>");
+    await stop("Asking the user what to do.");
+    await sleep(1500);
+    assert.equal(reviews().length, n, "the turn that asks the user isn't reviewed as round 4");
+    await prompt("Do it the other way.");
+    await until(() => entry().stopped === false);
+    await call("auto_set", { endpoint: C, on: false });
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+  console.log("51 every turn: a should_fix-only approval comes in full; the third rejection in a row stops the loop until the user writes");
 }
 
 console.log("\nhooks log:\n" + fs.readFileSync(path.join(dir, "hooks.jsonl"), "utf8"));

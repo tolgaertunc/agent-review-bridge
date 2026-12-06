@@ -424,7 +424,8 @@ server.registerTool(
       "The reviewer reads the changes itself: `paths` names the folders or files (git or not; default: this chat's folder), and the request tells it where and how to look. " +
       "For a plan (before implementing), use kind='plan': no paths unless you name some, and once it's reviewed you show the user the plan and verdict and wait for their approval (in auto mode, a plan you consult on by your own choice goes on once approved: own_initiative). " +
       "After [CHANGES REQUESTED], ask for the next round with round_of (the previous review's link id): same reviewer and kind, and say what you changed and where you disagree; " +
-      "after a review that got no answer, round_of asks the same reviewer again. " +
+      "after the third [CHANGES REQUESTED] in a row, ask the user how to proceed instead of another round. " +
+      "After a review that got no answer, round_of asks the same reviewer again. " +
       `reviewer='openai' opens a new ChatGPT thread for it (pick the model and effort; ${MODEL_CHOICE}), or continues in an earlier one (thread_id), which keeps that chat's context. ` +
       "Use thread_id only to go on with the same work (a later round, or a follow-up of it); for other work open a new thread, even with the same model. " +
       "A reviewer the user names by model (\"ask Astra\") means a new thread with that model, unless they point to an earlier chat. " +
@@ -441,11 +442,11 @@ server.registerTool(
     inputSchema: {
       request: z.string().describe("What to review and what you want to know"),
       reviewer: z.enum(REVIEWERS).optional().describe("Where the reviewer runs (not needed with round_of, or in auto mode)"),
-      round_of: z.string().optional().describe("Link id of the previous round (e.g. L7) to ask the same reviewer for the next round, or again after it got no answer"),
+      round_of: z.string().optional().describe("Link id of the previous round (e.g. L7) to ask the same reviewer for the next round, or again after it got no answer; without paths it reviews the previous round's paths"),
       model: z.string().optional().describe("Model for a new ChatGPT reviewer thread, as ChatGPT lists it (id or name), or for a Gemini reviewer"),
       effort: z.string().optional().describe("Reasoning effort for it, e.g. low, medium, high"),
       kind: z.enum(["code", "plan"]).optional().describe("What is reviewed: code (default) or a plan before implementing it"),
-      paths: z.array(z.string()).optional().describe("Folders or files the work changed (default: this chat's folder; none for a plan)"),
+      paths: z.array(z.string()).optional().describe("Folders or files the work changed (default: this chat's folder, or with round_of the previous round's; none for a plan)"),
       include_diff: z.boolean().optional().describe("Also paste the changes as text; only when the reviewer said it can't read the paths"),
       own_initiative: z.boolean().optional().describe("Auto mode, plan reviews you start by your own choice: once approved, go on without waiting for the user. Leave it out if the user asked for the review or you're not sure"),
       name: z.string().optional().describe("Name for a new reviewer thread"),
@@ -547,11 +548,20 @@ server.registerTool(
     const extras = round ? [] : also ? also.map(extraOf) : toAuto ? (auto.extra ?? []).map((x) => ({ ...x, autoExtra: x.slot })) : [];
     // the round's kind comes from the earlier one; the broker refuses a mismatch
     const plan = round && !kind ? round.plan : kind === "plan";
+    // a next round without paths reviews where the earlier round did. Named
+    // paths are made absolute as this request reads them, so a later round
+    // reads the same ones even from a server started in another folder; a
+    // code review that names none is kept with the folder it read, so a
+    // later round doesn't move to the chat's folder of that moment
+    if (round && !paths?.length && round.paths?.length) paths = round.paths;
+    else if (paths?.length) paths = paths.map((p) => path.resolve(p));
+    const folder = projectDir(extra);
+    const askedPaths = paths?.length ? paths : !plan && folder ? [path.resolve(folder)] : undefined;
     // 2. The request, built and size-checked before anything is opened or made
     // (a next round of several reviewers: one text each, with its own earlier
     // answers, from one read of the paths)
     if (REVIEWS_ONLY && !plan && !paths?.length) return text(`Nothing was sent: ${NO_FOLDER}`);
-    const req = reviewRequest({ side: SIDE, request, plan, paths, folder: projectDir(extra), includeDiff: include_diff, auto, previous: round?.previous, each: round?.group?.map((g) => g.previous) });
+    const req = reviewRequest({ side: SIDE, request, plan, paths, folder, includeDiff: include_diff, auto, previous: round?.previous, each: round?.group?.map((g) => g.previous) });
     if (req.error) return text(req.error);
     const reqs = Object.fromEntries((round?.group ?? []).map((g, i) => [g.roundOf, req.texts[i]]));
     // 3. The reviewers' apps open and able to answer; checked before a round is used up
@@ -567,7 +577,7 @@ server.registerTool(
     const busy = await busyNote(target);
     // 4. Sent
     if (round?.group) {
-      const r = await call("link_continue", { primary, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths });
+      const r = await call("link_continue", { primary, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths, askedPaths });
       return withRules(
         `Round ${r.round} (${r.group.map((g) => `${g.id}, the ${chatName(g.advisor)}${g.retry ? ", a retry" : ""}`).join("; ")}) sent to all ${r.group.length} reviewers of ${round_of}: ` +
           `it's approved only once all approve, and their answers arrive together as one result, as a new turn. ${WAIT}`,
@@ -599,7 +609,7 @@ server.registerTool(
     // when the links are made (another chosen meanwhile: nothing is sent)
     const guard = toAuto && extras.some((x) => x.autoExtra != null);
     if (round) {
-      const r = await call("link_continue", { primary, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths });
+      const r = await call("link_continue", { primary, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths, askedPaths });
       return withRules(
         `${r.retry ? `Retry of round ${r.round}` : `Round ${r.round}`} (${r.id}) sent to the reviewer of ${round_of} (${["openai", "claude"].includes(r.advisor.app) ? `${r.advisor.app} chat ${r.advisor.id}` : `the ${chatName(r.advisor)}`}).${busy} The answer arrives as a new turn when it's ready. ${WAIT}`,
         r,
@@ -609,7 +619,7 @@ server.registerTool(
     const noGate = plan && !!own_initiative && !!auto;
     const what = plan ? "Plan review" : "Review";
     if (reviewer === "join") {
-      const r = await call("link_create", { primary, request: req.text, plan, noGate, reqPaths: req.reqPaths, also: alsoArg, ...(autoJoin && { autoReviewer: true }), ...(guard && { autoMain: null }) });
+      const r = await call("link_create", { primary, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths, also: alsoArg, ...(autoJoin && { autoReviewer: true }), ...(guard && { autoMain: null }) });
       if (r.stale) return text(STALE_REVIEWERS);
       return withRules(
         (autoJoin
@@ -620,12 +630,12 @@ server.registerTool(
       );
     }
     if (standing) {
-      const r = await call("link_create", { primary, advisor: standing, request: req.text, plan, noGate, reqPaths: req.reqPaths, also: alsoArg, ...(guard && { autoMain: standing }) });
+      const r = await call("link_create", { primary, advisor: standing, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths, also: alsoArg, ...(guard && { autoMain: standing }) });
       if (r.stale) return text(STALE_REVIEWERS);
       return withRules(`${what} ${r.id} sent to auto mode's reviewer, the ${chatName(standing)}.${busy}${groupNote(r.group)} The answer arrives as a new turn when it's ready. ${WAIT}`, { ...r, reviewer: standing });
     }
     if (main.made) {
-      const r = await call("link_create", { primary, advisor: main.made, request: req.text, plan, noGate, reqPaths: req.reqPaths, also: alsoArg });
+      const r = await call("link_create", { primary, advisor: main.made, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths, also: alsoArg });
       return withRules(`${what} ${r.id} sent to the ${chatName(main.made)}${HEADLESS[main.made.app] ? ", which the bridge runs" : ""}.${groupNote(r.group)} The answer arrives as a new turn when it's ready. ${WAIT}` + (main.slug !== undefined ? ` The bridge made this chat. To continue this work there later, pass reviewer='antigravity' and thread_id ${main.made.id}.` : ""), { ...r, reviewer: main.made });
     }
     let threadId = thread_id;
@@ -637,7 +647,7 @@ server.registerTool(
       if (auto && !separate && (await call("auto_reviewer", { endpoint: primary, reviewer: { app: "openai", id: threadId }, model, effort, ...(guard && { vacant: true }) })).stale)
         return text(STALE_REVIEWERS);
     }
-    const r = await call("link_create", { primary, advisor: { app: "openai", id: threadId }, request: req.text, plan, noGate, reqPaths: req.reqPaths, also: alsoArg, ...(guard && { autoMain: { app: "openai", id: threadId } }) });
+    const r = await call("link_create", { primary, advisor: { app: "openai", id: threadId }, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths, also: alsoArg, ...(guard && { autoMain: { app: "openai", id: threadId } }) });
     if (r.stale) return text(STALE_REVIEWERS);
     const where = thread_id ? `ChatGPT thread ${threadId}` : `a new ChatGPT thread (${threadId}${model ? `, ${model}` : ""}${effort ? `, effort ${effort}` : ""})`;
     return withRules(
@@ -891,19 +901,21 @@ server.registerTool(
     title: "Answer a review request",
     description:
       "Reviewer only: answer a review request with approved or changes_requested. Call exactly once per request, with its id as request_id, then write the text it returns as your reply. " +
+      "Only must-fix items block (blocking); a real problem not worth another round goes in should_fix, a minor point in nits. " +
       "A plain message (kind=message) is not a review request: answer it with bridge_send.",
     inputSchema: {
       request_id: z.string().describe("Id of the review request you answer (e.g. m9)"),
-      decision: z.enum(["approved", "changes_requested"]).describe("approved: nothing must change (nits allowed). changes_requested: at least one blocking item"),
+      decision: z.enum(["approved", "changes_requested"]).describe("approved: nothing must change (should_fix and nits allowed). changes_requested: at least one blocking item"),
       note: z.string().optional().describe("Short summary for the other agent"),
       blocking: z.array(FINDING).optional().describe("Must-fix items; required for changes_requested, none for approved"),
+      should_fix: z.array(FINDING).optional().describe("Real problems worth fixing in this change but not worth another round; they don't block approval"),
       nits: z.array(FINDING).optional().describe("Minor points; they never block approval"),
     },
     annotations: LOCAL,
   },
   async (a, extra) => {
-    const { request_id, ...rest } = a;
-    const r = await call("advise", { endpoint: await self(extra), requestId: request_id, ...rest });
+    const { request_id, should_fix, ...rest } = a;
+    const r = await call("advise", { endpoint: await self(extra), requestId: request_id, shouldFix: should_fix, ...rest });
     const how = { none: "Recorded; nothing sent.", "next prompt": "Will reach the other chat with its next prompt.", now: "Sent; the other chat is being woken.", group: "Recorded; it goes to the other chat together with the other reviewers' answers, once they are all in." };
     // the user can't see tool calls, so the answer goes into the chat too
     return withRules(`${how[r.delivered]} The user can't see tool calls: write this as your reply, unchanged:\n\n${r.text}`, r, { first: true });

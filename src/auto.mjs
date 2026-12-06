@@ -42,6 +42,8 @@ export const AUTO_RULES =
   "Small edits, reading and questions don't need a review on their own; they go into the next one.\n" +
   "In each request say what the goal is, what this step does, and anything that deviated from what was agreed. Name every folder or file you changed for this work in `paths`; " +
   "if you committed work in a path before its first review, say which commits. Don't argue for your solution; if the reviewer asks for changes and you disagree, give your reasons in the next round. " +
+  "After the third [CHANGES REQUESTED] in a row, ask the user how to proceed instead of another round. An approval may list should_fix items: fix them or say why not; " +
+  "like nits they get no round of their own, the next review covers them, and after the last one (before committing or saying you're done) one short review of just those edits does. " +
   "While a review runs, don't change the files under its paths. For a plan you consult on by your own choice, pass own_initiative=true and go on once it's approved; " +
   "if the user asked for the plan review, or you're not sure, leave it out: then you show the user the plan and wait for their approval.";
 
@@ -57,8 +59,9 @@ export const AUTO_RULES_SHORT =
 export const AUTO_RULES_EVERY =
   "[AGENT-REVIEW-BRIDGE] Auto mode is on, reviewing every turn: when one of your turns ends, the bridge sends it to your reviewer chat on its own " +
   "(what the user asked, your final message, the turn's changes). Don't ask for code reviews yourself. " +
-  "A review that requests changes comes back as a new turn: fix what holds up; if a finding is wrong, say why instead of complying. Your next turn is reviewed again. " +
-  "Approvals come with your next prompt, in one line or in full with minor points, and so do notes from the bridge. " +
+  "A review that requests changes comes back as a new turn: fix what holds up; if a finding is wrong, say why instead of complying. Your next turn is reviewed again; " +
+  "after the third request for changes in a row the bridge stops reviewing your turns and tells you to ask the user, until they write. " +
+  "Approvals come with your next prompt, in one line or in full with should_fix items (fix them, or say why not) or minor points, and so do notes from the bridge. " +
   "Before settling a direction you may still ask for a plan review (bridge_review with kind plan). " +
   "The reviewer's approval doesn't replace the user's permission for anything hard to undo (push, deleting data, migrations).";
 

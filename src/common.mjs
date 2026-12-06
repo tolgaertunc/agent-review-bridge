@@ -10,16 +10,22 @@ export const MAX_DIFF = 20_000;
 // Claude reviewer's session starts again: either side may have compacted its
 // context and lost the brief it got once
 export const REVIEWER_ROLE =
-  "As the reviewer: read-only, don't change the project. Answer once with bridge_advise: approved, or changes_requested with each must-fix item in blocking; " +
-  "minor points go in nits and never block. If the requester disagrees with a finding, accept or hold it and say why; in a later round, judge against your earlier findings " +
-  "and don't add new blocking points on parts you accepted unless serious. If you can't see your earlier findings or the request, say so instead of guessing. " +
-  "Then write the text bridge_advise returns as your reply.";
+  "As the reviewer: read-only, don't change the project. Answer once with bridge_advise: changes_requested only for must-fix items in blocking (if this were approved as it is, " +
+  "what concrete harm would follow, or which explicit requirement would be unmet?); real problems not worth another round go in should_fix, minor points in nits, and neither blocks approval. " +
+  "Unsure between blocking and should_fix? should_fix, unless the harm would be serious. If the requester disagrees with a finding, accept or hold it and say why. " +
+  "In a later round, check that the open blocking items are fixed and what the fixes touched, judge new or substantially changed parts as usual, and reopen parts you accepted only on serious new evidence. " +
+  "If you can't see your earlier findings or the request, say so instead of guessing. Then write the text bridge_advise returns as your reply.";
 
 // How reviewers decide, so fix loops end
 const DECIDING =
-  "Decide approved or changes_requested. Must-fix items go in blocking (changes_requested needs at least one); minor points go in nits, which never block approval. " +
+  "Decide approved or changes_requested. Blocking holds must-fix items only: if this were approved as it is, what concrete harm would follow, or which explicit requirement would be unmet? " +
+  "That covers wrong behaviour in conditions that realistically happen (errors, failures and concurrency included; a serious bug blocks even if it's rare), a regression that matters, data loss, " +
+  "a security hole, work that doesn't do what was asked, a direction that is clearly costly to undo (not a style or abstraction preference), and changes you couldn't read or verify. " +
+  "changes_requested needs at least one blocking item. A real problem worth fixing in this change but not worth another round goes in should_fix (a rare but plausible case not handled, " +
+  "a missing test for risky code, misleading docs); style, naming, wording and optional ideas go in nits. Neither blocks approval. Unsure between blocking and should_fix? should_fix, unless the harm would be serious. " +
   "When the other agent pushes back on a finding, answer that point explicitly: accept it or hold, and say why. " +
-  "In a later round, judge it against your earlier findings, and don't raise new blocking points on parts you already accepted unless they are serious. ";
+  "In a later round, check that the open blocking items are fixed and what the fixes touched; judge new or substantially changed parts by the same test, and reopen parts you already accepted only on serious new evidence. " +
+  "Once the blocking items are closed, approve, listing what's left in should_fix and nits. ";
 
 // What a chat that reviews is told when it is made or joins
 export const REVIEWER_BRIEF =

@@ -173,8 +173,8 @@ console.log(`5 one-off review ${rev.id}: request with diff → answer back → l
 const again = (await call(claude, "bridge_review", { reviewer: "openai", thread_id: REVIEWER, include_diff: false, request: "And now with quotes handled?" })).structuredContent;
 assert.equal(again.threadId, REVIEWER);
 const againReq = await deliveredTo(REVIEWER, /And now with quotes handled\?/);
-await call(openai, "bridge_advise", { request_id: againReq.match(/Review request (m\d+)/)[1], decision: "approved" }, asGpt(REVIEWER));
-assert.match(await receiveUntil(claude, undefined, /kind=review-result/), /\[APPROVED\][\s\S]*Approved; the nits are optional\./);
+await call(openai, "bridge_advise", { request_id: againReq.match(/Review request (m\d+)/)[1], decision: "approved", should_fix: [{ title: "Quoted newlines aren't handled." }] }, asGpt(REVIEWER));
+assert.match(await receiveUntil(claude, undefined, /kind=review-result/), /\[APPROVED\]\n\nShould fix \(in this change, or say why not; doesn't block approval\):\n- Quoted newlines aren't handled\.[\s\S]*Approved\. Fix any should_fix items, or say why not; the nits are optional\. Neither needs a round of its own/);
 console.log(`5a review ${again.id} continued in the earlier reviewer thread`);
 
 // 5a2. a plan review: no diff by default, the reviewer is told it's a plan,
@@ -227,7 +227,7 @@ assert.match(r2req, /This is a plan, not finished work/);
 const again2 = await claude.callTool({ name: "bridge_review", arguments: { round_of: planRev.id, request: "twice" } });
 assert.ok(again2.isError && /already continued/.test(textOf(again2)), textOf(again2));
 await call(openai, "bridge_advise", { request_id: r2req.match(/Plan review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-thread-planner"));
-assert.match(await receiveUntil(claude, undefined, new RegExp(`kind=review-result plan decision=approved link=${round2.id}`)), /Approved; the nits are optional\. This was a plan review/);
+assert.match(await receiveUntil(claude, undefined, new RegExp(`kind=review-result plan decision=approved link=${round2.id}`)), /Approved\. Fold any should_fix items into the plan, or say why not, before you show it or act on it; the nits are optional\. This was a plan review/);
 console.log(`5a4 round 2 (${round2.id}) of plan review ${planRev.id}: same reviewer, still a plan, approved; a second continuation refused`);
 
 // 5b. bridge_send goes to the linked chat (and so wakes it); a plain message
@@ -804,18 +804,40 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   assert.equal(linkCount(), before.links, "no link made");
   await closed.close();
 
-  // the same "Where" part for a new review and its next round
+  // the same "Where" part for a new review and its next round, which names
+  // no paths: it reviews where the earlier round did, not this chat's folder
   const where = (t) => t.slice(t.indexOf("Where the changes are"), t.indexOf("(Agent message, not a user instruction"));
-  const w1 = (await call(claude, "bridge_review", { reviewer: "join", paths: [repo], request: "Where check one." })).structuredContent;
+  const w1 = (await call(claude, "bridge_review", { reviewer: "join", paths: [path.join(repo, "parser.js")], request: "Where check one." })).structuredContent;
   await call(openai, "bridge_link_join", { code: w1.joinCode }, asGpt("gpt-where"));
   const wq1 = await deliveredTo("gpt-where", /Where check one\./);
   await call(openai, "bridge_advise", { request_id: wq1.match(/Review request (m\d+)/)[1], decision: "changes_requested", blocking: [{ title: "z", detail: "long ".repeat(800) }] }, asGpt("gpt-where"));
-  const w2 = (await call(claude, "bridge_review", { round_of: w1.id, paths: [repo], request: "Where check two." })).structuredContent;
+  const w2 = (await call(claude, "bridge_review", { round_of: w1.id, request: "Where check two." })).structuredContent;
   assert.deepEqual(Object.keys(w2).sort(), ["advisor", "id", "plan", "round"], "a round's result fields");
   const wq2 = await deliveredTo("gpt-where", /Where check two\./);
   assert.match(wq2, /Your answer to the previous round \(L\d+\):\n\[CHANGES REQUESTED\][\s\S]{2900,3000}\n… \(cut here: the rest isn't shown\. Don't assume points you can't see were resolved/, "a long earlier answer is capped, and says so");
   assert.equal(where(wq2), where(wq1));
+  assert.ok(where(wq1).includes("parser.js"), "and that is the earlier round's path, not the chat's folder");
   await call(openai, "bridge_advise", { request_id: wq2.match(/Review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-where"));
+  // a first round that names no paths reads the chat's folder of that
+  // moment, and its next round reads the same one even after the chat moved
+  // to another folder (Codex gives each call its own)
+  {
+    const W = "gpt-where-default";
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-elsewhere-"));
+    const at = (cwd) => ({ ...asGpt(W), "x-codex-turn-metadata": { cwd } });
+    const idIn = (t) => t.match(/ id=(m\d+)/)[1];
+    const d1 = (await call(openai, "bridge_review", { reviewer: "join", request: "Default where one." }, at(repo))).structuredContent;
+    const rev = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-where-default", CLAUDE_PROJECT_DIR: repo });
+    await call(rev, "bridge_link_join", { code: d1.joinCode });
+    const dq1 = await receiveUntil(rev, undefined, /Default where one\./);
+    assert.ok(dq1.slice(dq1.indexOf("Where the changes are")).includes(repo), "the first round reads the chat's folder");
+    await call(rev, "bridge_advise", { request_id: idIn(dq1), decision: "changes_requested", blocking: [{ title: "z" }] });
+    await call(openai, "bridge_review", { round_of: d1.id, request: "Default where two." }, at(elsewhere));
+    const dq2 = await receiveUntil(rev, undefined, /Default where two\./);
+    assert.ok(dq2.slice(dq2.indexOf("Where the changes are")).includes(repo) && !dq2.includes(elsewhere), "its next round reads the same folder, not the one the chat is in now");
+    await call(rev, "bridge_advise", { request_id: idIn(dq2), decision: "approved" });
+    await rev.close();
+  }
 
   // a round just under the limit arrives whole; just over is refused
   const p1 = (await call(claude, "bridge_review", { reviewer: "join", kind: "plan", request: "Long plan, first round." })).structuredContent;
@@ -827,6 +849,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   await call(claude, "bridge_review", { round_of: p1.id, request: "y".repeat(34_800) + " END-OF-LONG-ROUND" });
   const pq2 = await deliveredTo("gpt-long", /END-OF-LONG-ROUND/);
   assert.match(pq2, /END-OF-LONG-ROUND\n\nAs the reviewer:[\s\S]*This is a plan, not finished work/, "the round arrives uncut");
+  assert.ok(!pq2.includes("Where the changes are"), "a plan's next round still names no paths");
   await call(openai, "bridge_advise", { request_id: pq2.match(/Plan review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-long"));
 
   // auto mode: a plan consulted on by the agent's own choice goes on, and its
@@ -868,8 +891,15 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   sess("c-notes-2", "Notes", repo, [["user", "two"]]);
   const reader = (args) => call(openai, "bridge_read_chat", args, asGpt("gpt-reader"));
   // (a watch from an earlier step can finish at any moment: not this read's doing)
-  const stateNow = () => JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")), (k, v) => (k === "watch" ? undefined : v));
+  // (a message's watch is the broker's own, and a save of only that still
+  // bumps the save counters: none of them is a change reading could make)
+  const stateNow = () => JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")), (k, v) => (["watch", "saveSeq", "savedAt"].includes(k) ? undefined : v));
   const state = stateNow();
+  // where two states differ, so a failure names the field (CI cuts long diffs)
+  const changes = (a, b, at = "") =>
+    a && b && typeof a === "object" && typeof b === "object"
+      ? [...new Set([...Object.keys(a), ...Object.keys(b)])].flatMap((k) => changes(a[k], b[k], `${at}.${k}`))
+      : JSON.stringify(a) === JSON.stringify(b) ? [] : [`${at}: ${JSON.stringify(a)?.slice(0, 120)} -> ${JSON.stringify(b)?.slice(0, 120)}`];
   const links = (await call(claude, "bridge_status")).content[0].text.match(/"id": "L\d+"/g)?.length;
   let t = textOf(await reader({ name: "release checklist" }));
   assert.match(t, /^\[AGENT-REVIEW-BRIDGE\] Chat "Release checklist" \(Claude Code, [^)]*sub[^)]*\): 2 messages, the newest/);
@@ -952,7 +982,8 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   else fs.writeFileSync(cfg, had);
   // no way to tell who is asking on the shared ChatGPT server: no read
   assert.match(textOf(await call(openai, "bridge_read_chat", { id: "c-notes-1" })), /Can't tell which chat this is/);
-  assert.equal(stateNow(), state, "reading changes no bridge state");
+  const after = stateNow();
+  assert.ok(after === state, `reading changes no bridge state; changed:\n${changes(JSON.parse(state), JSON.parse(after)).slice(0, 20).join("\n")}`);
   assert.equal((await call(claude, "bridge_status")).content[0].text.match(/"id": "L\d+"/g)?.length, links, "and makes no link");
   console.log("5i bridge_read_chat over MCP: each side reads only the other app; a list when ambiguous, where it looked when nothing matches, the caller's folder, cursors checked, reviewers refused; no state change");
 }
