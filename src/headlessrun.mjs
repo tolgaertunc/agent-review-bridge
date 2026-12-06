@@ -2,7 +2,7 @@
 // processes: the broker's owner changes whenever an app closes a session, and
 // a review goes on meanwhile. Everything goes through the run's folder, so
 // any owner can follow it:
-//   run.json     what to run { bin, args, cwd, limit }
+//   run.json     what to run { bin, args, cwd, limit, env } (env: see runEnv)
 //   stdin        its input
 //   claim        made once, by this process (with its pid) or by an owner that
 //                found the run never started: whoever makes it decides
@@ -13,7 +13,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { commandOf } from "./headless.mjs";
+import { commandOf, runEnv } from "./headless.mjs";
 
 const dir = process.argv[2];
 const at = (name) => path.join(dir, name);
@@ -33,11 +33,12 @@ const finish = (result) => {
 
 let ended = null; // why it was ended here
 try {
-  const { bin, args, cwd, limit } = JSON.parse(fs.readFileSync(at("run.json"), "utf8"));
+  const { bin, args, cwd, limit, env } = JSON.parse(fs.readFileSync(at("run.json"), "utf8"));
   const started = Date.now();
   const [cmd, argv] = commandOf(bin, args);
   const child = spawn(cmd, argv, {
     cwd,
+    env: runEnv(env),
     windowsHide: true,
     stdio: [fs.openSync(at("stdin"), "r"), fs.openSync(at("out"), "w", 0o600), fs.openSync(at("err"), "w", 0o600)],
   });

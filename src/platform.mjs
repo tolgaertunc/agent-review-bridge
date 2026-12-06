@@ -68,6 +68,19 @@ function* allOnPath(name) {
 }
 export const onPath = (name) => allOnPath(name).next().value ?? null;
 
+// The first of `names` in a folder or any folder above it, as a path, or
+// null. The folders are the real ones (links and junctions followed), from
+// the nearest one that exists: parts not made yet hold nothing.
+export function foundAbove(start, names) {
+  let d = path.resolve(start);
+  while (!fs.existsSync(d) && path.dirname(d) !== d) d = path.dirname(d);
+  for (d = fs.realpathSync.native(d); ; d = path.dirname(d)) {
+    const found = names.map((n) => path.join(d, n)).find((p) => fs.existsSync(p));
+    if (found) return found;
+    if (path.dirname(d) === d) return null;
+  }
+}
+
 // The folders right under d (none if it can't be read)
 function subdirs(d) {
   try {
