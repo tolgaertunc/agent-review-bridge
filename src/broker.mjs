@@ -488,9 +488,16 @@ export function bridgePrompt(state, endpoint, prompt) {
   );
 }
 
+// Does a prompt queued for a Codex thread also wake ChatGPT Desktop? Only with
+// codexWake "auto": with "never" whoever has the thread open (the Codex CLI,
+// or Desktop itself) runs it, and a thread open nowhere keeps it until it's
+// opened. (Unknown, null: nothing is sent; see dispatch.)
+export const codexWakes = (wake = readConfig().codexWake) => wake === "auto";
+
 // `wanted()`: still to be sent? Asked right before it is queued (a delivery
 // can take seconds to get there): a prompt called off meanwhile isn't sent.
-async function deliverToCodex(threadId, text, clientId, wanted) {
+// `wake` is the attempt's own choice (see codexWakes).
+async function deliverToCodex(threadId, text, { clientId, wake }, wanted) {
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "fail") throw new Error("ChatGPT Desktop not reachable (test)");
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "slow") await new Promise((r) => setTimeout(r, 1500));
@@ -503,7 +510,7 @@ async function deliverToCodex(threadId, text, clientId, wanted) {
     // (deliverDelay: the app-server takes that long to come up)
     if (f.deliverDelay) await new Promise((r) => setTimeout(r, f.deliverDelay));
     if (wanted && !wanted()) throw new Error("not sent: called off before it was queued");
-    logEvent({ op: "fake-codex-deliver", threadId, text, clientId });
+    logEvent({ op: "fake-codex-deliver", threadId, text, clientId, wake });
     if (f.deliverHang) await new Promise(() => {});
     if (f.deliverRejectAfter) {
       await new Promise((r) => setTimeout(r, f.deliverRejectAfter));
@@ -512,7 +519,7 @@ async function deliverToCodex(threadId, text, clientId, wanted) {
     return;
   }
   const { sendToThread } = await import("./codex.mjs");
-  await sendToThread(threadId, text, { clientId, deadlineMs: 60_000, wanted });
+  await sendToThread(threadId, text, { clientId, wake, deadlineMs: 60_000, wanted });
 }
 
 // The prompts whose fate the bridge follows: a review's request (its
@@ -890,6 +897,8 @@ class BrokerState {
     this.startRuns();
     const due = [];
     const before = [];
+    // (codexWake, read once, and only when something is to be sent)
+    let wake;
     for (const m of this.s.messages) {
       // a "sending" left behind by an owner that died mid-send is retried,
       // unless its turn already ran (the thread had it after all)
@@ -905,12 +914,19 @@ class BrokerState {
         this.reconcile(m);
         continue;
       }
+      // whether to wake ChatGPT Desktop isn't known (config.json unusable,
+      // nothing valid read before): held, not sent on a guess; it goes with
+      // the first dispatch (any op) once the setting is known
+      if (wake === undefined) wake = readConfig().codexWake;
+      if (wake === null) continue;
       // the id its turn will carry, and the watch, are recorded before the
       // prompt is queued: the turn can fail before queueing even returns. A
       // resend keeps the id, so the turn is still found.
       const clientId = m.dispatch?.clientId ?? crypto.randomUUID();
       before.push([m, m.dispatch, m.watch && { ...m.watch }]);
-      m.dispatch = { state: "sending", at: Date.now(), clientId, attempt: (m.dispatch?.attempt ?? 0) + 1 };
+      // whether ChatGPT Desktop is woken for it (codexWake), chosen once per
+      // attempt and kept with it, so a setting changed meanwhile doesn't split it
+      m.dispatch = { state: "sending", at: Date.now(), clientId, attempt: (m.dispatch?.attempt ?? 0) + 1, wake: codexWakes(wake) };
       if (watched(m) && !m.watch) m.watch = { clientId, since: Date.now(), next: Date.now() + WATCH.first, checks: 0 };
       else if (m.watch) Object.assign(m.watch, { clientId, next: Date.now() + WATCH.first });
       due.push(m);
@@ -934,7 +950,7 @@ class BrokerState {
       const { attempt } = m.dispatch;
       const current = () => !this.retired && m.dispatch.attempt === attempt && m.dispatch.state === "sending";
       // (called off meanwhile, as when auto mode is turned off: not queued at all)
-      deliverToCodex(m.toEndpoint.id, inlineText(m), m.dispatch.clientId, current).then(
+      deliverToCodex(m.toEndpoint.id, inlineText(m), m.dispatch, current).then(
         () => {
           if (!current()) return;
           m.dispatch = { ...m.dispatch, state: "sent", at: Date.now() };
@@ -1903,8 +1919,10 @@ class BrokerState {
     // ChatGPT closed: delivering would open it, so the review waits unless
     // the user said to open closed apps (a Claude reviewer that isn't
     // listening isn't opened either: it gets the request once it's open).
-    // Looked at again later each time, until a new turn or it's open.
-    if (reviewer.app === "openai" && readConfig().openClosedApps !== "always") {
+    // Looked at again later each time, until a new turn or it's open. With
+    // codexWake "never" delivering opens nothing: ChatGPT Desktop being
+    // closed is how the Codex CLI is used, and the review goes to the queue.
+    if (reviewer.app === "openai" && codexWakes() && readConfig().openClosedApps !== "always") {
       const open = await this.chatgptOpen();
       if (!this.liveJob(key, entry, job, since, reviewer)) return false;
       if (open === false) {
@@ -3052,7 +3070,7 @@ class BrokerState {
     // one from before an update: the App still runs the old version
     if (l && endpoint?.app === "antigravity" && (l.protocol ?? 0) < PROTOCOL) return { listening, old: true };
     // (in Antigravity the listener is there whenever the App is, busy or not)
-    return { listening, busy: !listening && endpoint?.app === "claude" && this.busy(endpoint), hostId: this.hostOf(endpoint) };
+    return { listening, busy: !listening && endpoint?.app === "claude" && this.busy(endpoint), hostId: this.hostOf(endpoint), seen: endpoint ? (this.s.endpoints?.[autoKey(endpoint)]?.seen ?? null) : null };
   }
 
   // Still in a turn the bridge handed a message to (see BUSY_MS)
