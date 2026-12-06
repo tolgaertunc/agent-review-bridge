@@ -8,6 +8,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { baseline, snapshotSummary, snapshotCommand, pathInfo, reviewSummary, pathCommand, shellArg, fingerprint, usableBase, withinBudget } from "../src/git.mjs";
+import { resumeCommand } from "../src/shell.mjs";
 import { commandBlocks } from "../src/request.mjs";
 import { runPosix, powershell, runPowershell, gitBash } from "./reviewer-shell.mjs";
 
@@ -327,6 +328,36 @@ const shown = (d, base, end) => runPosix(snapshotCommand(d, base, end));
   assert.equal(shellArg("O’Brien", "powershell"), "'O’’Brien'", "PowerShell takes the curly quote as a quote");
   assert.equal(shellArg("O’Brien"), "'O’Brien'");
   assert.equal(shellArg("$HOME `date`", "powershell"), "'$HOME `date`'", "$ and ` stay literal in single quotes");
+  // the command that reopens a closed CLI session, in its folder when known:
+  // run for real with a stand-in for the CLI that prints where it runs, next
+  // to a folder a wildcard would also match; a folder that's gone runs nothing
+  {
+    assert.equal(resumeCommand(["codex", "resume"], "t-1", null, "posix"), "codex resume 't-1'", "no folder known: the command alone");
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-resume-"));
+    // (a function standing in for the CLI: where it runs, and the id it got)
+    const define = { posix: `stand() { printf '%s|%s\\n' "$PWD" "$1"; }; `, powershell: `function stand { "$((Get-Location).Path)|$($args[0])" }; ` };
+    const run = { posix: (c) => runPosix(define.posix + c), powershell: powershell && ((c) => runPowershell(define.powershell + c)) };
+    for (const name of ["repo[1]", "O'Brien $HOME `x`"]) {
+      fs.mkdirSync(path.join(parent, name));
+      fs.mkdirSync(path.join(parent, name.replace(/[[\]]/g, "")), { recursive: true });
+      for (const sh of ["posix", "powershell"]) {
+        if (!run[sh]) continue;
+        const folder = sh === "posix" && process.platform === "win32" ? runPosix(`cygpath -u ${shellArg(path.join(parent, name))}`).trim() : path.join(parent, name);
+        const out = run[sh](resumeCommand(["stand"], "id-1", folder, sh)).trim();
+        assert.equal(path.basename(out.split("|")[0]), name, `${sh}: ${name} entered as it is`);
+        assert.equal(out.split("|")[1], "id-1");
+        const gone = (c) => {
+          try {
+            return run[sh](c);
+          } catch (e) {
+            return String(e.stdout ?? "");
+          }
+        };
+        assert.equal(gone(resumeCommand(["stand"], "id-1", folder + "-gone", sh)).trim(), "", `${sh}: no folder, nothing resumed`);
+      }
+    }
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
   assert.equal(commandBlocks((sh) => `cmd-${sh}`, ["posix"]), "```sh\ncmd-posix\n```");
   assert.equal(
     commandBlocks((sh) => `cmd-${sh}`, ["posix", "powershell"]),
