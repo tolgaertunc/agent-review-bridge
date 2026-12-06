@@ -310,6 +310,34 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   await failing.close();
   assert.ok(!events().some((e) => e.op === "fake-codex-deliver" && /Check (A|E)\./.test(e.text)), "nothing sent while closed or when opening failed");
 
+  // codexWake "never" (the Codex CLI): ChatGPT Desktop closed is no reason to
+  // ask or wait, nothing is opened, the delivery doesn't wake it, and the
+  // agent hears how the user opens the chat; a new reviewer chat is open
+  // nowhere yet, which it hears too
+  {
+    const cfg = path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "config.json");
+    fs.writeFileSync(cfg, JSON.stringify({ codexWake: "never" }));
+    const cliOnly = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-codex-cli", CLAUDE_PROJECT_DIR: repo, AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "0" });
+    const n2 = opened().length;
+    const sent = textOf(await call(cliOnly, "bridge_review", { reviewer: "openai", thread_id: "gpt-cli", include_diff: false, request: "Check F." }));
+    assert.match(sent, /sent to ChatGPT thread gpt-cli\. ChatGPT Desktop isn't woken for chat gpt-cli \(codexWake is "never"\)\. If that chat is open in the Codex CLI, it runs it there; if it's open nowhere, it waits until the user opens it \(codex resume 'gpt-cli', run in that chat's project folder\)\./);
+    // a new chat: opened from the folder it was made in
+    const inFolder = /\((?:Set-Location -LiteralPath |cd -- )'[^']+'(?:; if \(\$\?\) \{ | && )codex resume 'gpt-new-\d+'/;
+    const made = textOf(await call(cliOnly, "bridge_review", { reviewer: "openai", include_diff: false, request: "Check G." }));
+    assert.match(made, /This new chat is open nowhere yet: ask the user to open it in the Codex CLI \(/);
+    assert.match(made, inFolder);
+    assert.match(made, /reviewer='join'/);
+    // a named reviewer with a new extra one: each is said
+    const both = textOf(await call(cliOnly, "bridge_review", { reviewer: "openai", thread_id: "gpt-cli2", also: [{ reviewer: "openai" }], include_diff: false, request: "Check H." }));
+    assert.match(both, /isn't woken for chat gpt-cli2 [\s\S]*isn't woken for chat gpt-new-\d+ [\s\S]*This new chat is open nowhere yet/);
+    assert.match(both, inFolder);
+    assert.equal(opened().length, n2, "nothing opened");
+    await deliveredTo("gpt-cli", /Check F\./);
+    assert.ok(events().filter((e) => e.op === "fake-codex-deliver" && /Check (F|G)\./.test(e.text)).every((e) => e.wake === false), "queued without the wake link");
+    await cliOnly.close();
+    fs.rmSync(cfg);
+  }
+
   // a closed Claude session: opened through Claude Desktop with the id its own
   // server reported; without one, the user is asked to open it by hand
   const claudeOpen = await connect("claude", { ...desktopSession("claude-to-open", "local_to-open-1"), CLAUDE_PROJECT_DIR: repo });
