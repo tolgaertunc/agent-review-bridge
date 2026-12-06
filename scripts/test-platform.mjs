@@ -8,7 +8,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { codexInMacApps, desktopHostState, desktopHostOf } from "../src/platform.mjs";
+import { codexInMacApps, surfaceFrom, desktopHostState, desktopHostOf } from "../src/platform.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-platform-"));
 const touch = (...parts) => {
@@ -80,7 +80,30 @@ try {
     } else console.log("platform 4 override labelled (no bundled Claude Code on this OS)");
   }
 
-  // 5 Claude Desktop's record of a session, as read while Desktop writes it:
+  // 5 where a server's chat runs, from the processes above it (command lines
+  // as measured on Windows, and their macOS forms)
+  {
+    const s = (side, parent, grandparent) => surfaceFrom(side, { command: parent }, { command: grandparent });
+    const desktopApp = String.raw`"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123_x64__x\app\ChatGPT.exe"`;
+    for (const [side, parent, grandparent, want] of [
+      ["claude", String.raw`C:\Users\u\AppData\Roaming\Claude\claude-code\2.1.335\b4d8\claude.exe --output-format stream-json --verbose`, "", "app"],
+      ["claude", "/Users/u/Library/Application Support/Claude/claude-code/2.1.309/claude.app/Contents/MacOS/claude --output-format stream-json", "", "app"],
+      ["claude", String.raw`"C:\Users\u\.local\bin\claude.exe" --no-chrome --resume x`, "", "cli"],
+      ["claude", "/Users/u/.local/bin/claude", "", "cli"],
+      ["claude", "node something.js", "", "unknown"],
+      ["claude", "", "", "unknown"],
+      ["openai", String.raw`"\\?\C:\Users\u\.codex\packages\app-server-daemon\releases\0.174.0\bin\codex.exe" app-server --listen unix:// --analytics-default-enabled --managed-daemon`, "", "cli"],
+      ["openai", String.raw`"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123_x64__x\app\resources\codex.exe" -c features.x=true app-server --analytics-default-enabled`, desktopApp, "app"],
+      ["openai", "/Applications/ChatGPT.app/Contents/Resources/codex app-server", "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", "app"],
+      ["openai", "codex app-server", "explorer.exe", "unknown"],
+      ["openai", "codex exec", desktopApp, "unknown"],
+      ["antigravity", "x", "y", "unknown"],
+    ])
+      assert.equal(s(side, parent, grandparent), want, `${side}: ${parent}`);
+    console.log("platform 5 a server's surface: Desktop's own claude or app-server is the app, the CLI's is the CLI, anything else unknown");
+  }
+
+  // 5b Claude Desktop's record of a session, as read while Desktop writes it:
   // none yet, then partial (no session named), then complete
   {
     process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR = path.join(root, "desktop-sessions");
@@ -97,7 +120,7 @@ try {
     assert.equal(desktopHostOf("s", "local_s-1"), true);
     assert.equal(desktopHostOf("another", "local_s-1"), false);
     delete process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR;
-    console.log("platform 5 Desktop session record: none, then partial, then match once complete");
+    console.log("platform 5b Desktop session record: none, then partial, then match once complete");
   }
 } finally {
   fs.rmSync(root, { recursive: true, force: true });
