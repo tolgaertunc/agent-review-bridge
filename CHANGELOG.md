@@ -10,6 +10,7 @@ There are no tagged releases yet; the history below is by pull request on `main`
 - Review loops end sooner. Reviewers block only on must-fix items (concrete harm or an unmet requirement if approved as it is) and put real problems not worth another round in a new `should_fix` list, which doesn't block approval. A later round checks the fixes rather than starting over. After the third "changes requested" in a row the agent asks the user instead of another round (in every-turn auto mode, turns aren't reviewed until the user writes), and the emergency cap drops from 20 rounds to 6.
 - A review's next round asked without `paths` reviews the paths the earlier round named, not the chat's own folder.
 - A chat waiting for your approval is told with the warning alone on the first line of the agent's reply, starting with ❗❗❗.
+- Every approval wait is told, not only the first in a review request: a reviewer that asks again in the same request no longer waits unnoticed.
 
 ## 2026-11-30: several reviewers and busy Claude sessions (#27, #31)
 

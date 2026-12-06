@@ -2824,7 +2824,7 @@ class BrokerState {
   }
 
   // A Claude chat working for another waits on the user to approve a tool:
-  // whoever waits on what woke it is told, once per message: a review's
+  // whoever waits on what woke it is told, once per wait: a review's
   // requester, or a plain message's sender. In auto mode reviewing every turn
   // it is a note, so it can't start a turn that is reviewed again.
   op_permission_wait({ endpoint, at, what }) {
@@ -2833,7 +2833,7 @@ class BrokerState {
     const tool = asked ? ` (${asked})` : "";
     for (const m of this.s.messages) {
       if (!watched(m) || !sameEndpoint(m.toEndpoint, endpoint)) continue;
-      if (!m.wokenAt || m.wokenAt > at || m.settledAt || m.approvalToldAt || this.settled(m)) continue;
+      if (!m.wokenAt || m.wokenAt > at || m.settledAt || m.approvalToldAt >= at || this.settled(m)) continue;
       if (!this.openFor(m)) continue; // closed: no answer can come back on it
       const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
       if (!to) continue;
@@ -2870,9 +2870,10 @@ class BrokerState {
 
   // A ChatGPT reviewer asked to run a command outside its sandbox and has no
   // result after a minute: it may be waiting on an approval nobody sees. Told
-  // once, as a possibility: its rollout records the request, never the decision.
+  // once per such request, as a possibility: its rollout records the request,
+  // never the decision.
   async checkApproval(m) {
-    if (m.to !== "openai" || m.approvalToldAt || this.settled(m)) return;
+    if (m.to !== "openai" || this.settled(m)) return;
     const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
     if (!to || !this.openFor(m)) return;
     const w = m.watch;
@@ -2881,8 +2882,10 @@ class BrokerState {
     if (!w.rollout) w.rollout = rolloutOf(m.toEndpoint.id);
     if (!w.rollout) return;
     const p = pendingEscalation(w.rollout, w.since);
-    if (!p || p.partial || Date.now() - p.at < WATCH.approval || m.approvalToldAt) return;
-    m.approvalToldAt = Date.now();
+    // every request told is remembered: an older one still open comes back
+    // as the newest once a later one has its result
+    if (!p || p.partial || Date.now() - p.at < WATCH.approval || m.approvalCalls?.includes(p.callId)) return;
+    Object.assign(m, { approvalToldAt: Date.now(), approvalCalls: [...(m.approvalCalls ?? []), p.callId] });
     const why = p.justification ? ` (${p.justification})` : "";
     const text = `The ChatGPT chat ${m.toEndpoint.id} asked to run a command outside its sandbox more than a minute ago and has no result yet${why}: it may be waiting for the user's approval in ChatGPT Desktop, or the command may still be running. Its answer to ${m.id} comes after that.`;
     this.tellWaiting(m, to, text, { maybe: true });

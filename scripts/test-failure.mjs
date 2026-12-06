@@ -523,7 +523,7 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
 
 // 15. a Claude chat working for another waits on the user to approve a tool
 // (Notification, permission_prompt): whoever waits on it is told, once per
-// message, with the warning alone on the first line (❗❗❗); nothing for answered, closed or ended work, or a chat working
+// wait, with the warning alone on the first line (❗❗❗); nothing for answered, closed or ended work, or a chat working
 // for nobody; a notice not yet read is dropped once the answer is in
 {
   const { call, nextStep, inlineText } = await import("../src/broker.mjs");
@@ -554,10 +554,9 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
   assert.match(inlineText(n), new RegExp(`The answer to ${req.id} waits for the user's approval`));
   assert.match(nextStep(n), /Tell the user, in their language, that the other chat is waiting for their approval there: put it alone on the first line of your reply, starting with ❗❗❗\./);
   assert.equal(n.watch, undefined, "a notice is never watched");
-  // a second prompt in the same work adds nothing
+  // a second wait in the same work is told too
   await prompt("Claude needs your permission to use Read");
-  await sleep(300);
-  assert.equal(waiting(req.id).length, 1, "told once");
+  assert.match((await until(() => waiting(req.id)[1])).text, /\(Read\)/, "a second wait is told again");
   // a message on the same link: its sender is told too
   const sent = await call("send", { endpoint: P, text: "Also look at the tests." });
   await handOver(sent.id);
@@ -606,11 +605,12 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
   await runHook("claude", "permission", { session_id: "claude-alone", hook_event_name: "Notification", notification_type: "permission_prompt", message: "Claude needs your permission to use Bash" });
   await sleep(300);
   assert.equal(state().messages.filter((x) => x.kind === "waiting").length, total);
-  console.log("15 a tool approval waiting: told once, ❗❗❗ first (review, message), dropped once answered; not for answered, closed or ended work, or an idle chat");
+  console.log("15 a tool approval waiting: told once per wait, ❗❗❗ first (review, message), dropped once answered; not for answered, closed or ended work, or an idle chat");
 }
 
 // 16. a ChatGPT reviewer asked to run a command outside its sandbox and has no
-// result yet: whoever waits hears it may be waiting on an approval, once. Read
+// result yet: whoever waits hears it may be waiting on an approval, once per
+// such request. Read
 // from the thread's rollout, which records the request but never the decision.
 {
   const { call, nextStep, inlineText } = await import("../src/broker.mjs");
@@ -664,7 +664,18 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
   assert.match(nextStep(n), /may be waiting for their approval in ChatGPT Desktop, and to check it: put it alone on the first line of your reply, starting with ❗❗❗\./);
   assert.doesNotMatch(nextStep(n), /the answer arrives once it's approved/, "nothing firmer than 'may'");
   await sleep(400);
-  assert.equal(waiting(a.m.id).length, 1, "told once");
+  assert.equal(waiting(a.m.id).length, 1, "told once for that request");
+  // a later request to run something outside the sandbox: told again
+  write(a.thread, [plain(Date.now()), custom("call-a", Date.now()), output("call-a", Date.now()), custom("call-a2", Date.now())]);
+  await until(() => waiting(a.m.id)[1]);
+  await sleep(400);
+  assert.equal(waiting(a.m.id).length, 2, "and once for the second");
+  // the second gets its result while the first is still open: the first isn't told again
+  write(a.thread, [plain(Date.now()), custom("call-a", Date.now()), output("call-a", Date.now()), custom("call-a2", Date.now()), custom("call-a3", Date.now())]);
+  await until(() => waiting(a.m.id)[2]);
+  write(a.thread, [plain(Date.now()), custom("call-a", Date.now()), output("call-a", Date.now()), custom("call-a2", Date.now()), custom("call-a3", Date.now()), output("call-a3", Date.now())]);
+  await sleep(800);
+  assert.equal(waiting(a.m.id).length, 3, "an earlier one still open isn't told again");
   // answered: nothing
   const b = await review("Check B.");
   write(b.thread, [custom("call-b", Date.now()), output("call-b", Date.now())]);
@@ -781,7 +792,7 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
   fake({});
   delete process.env.CODEX_HOME;
   fs.rmSync(home, { recursive: true, force: true });
-  console.log("16 a ChatGPT reviewer with an unanswered sandbox escalation: told once as a possibility (both call shapes, turn unknown or unreadable, only the end of a large rollout, a rollout that shows up late, a yielded command still running, notify() outputs before or after a yield); nothing when answered (also through a later wait or write_stdin, one that notified first, or with a running line in the command's own output), too new, from before, half written, without a rollout, or for the word in a command");
+  console.log("16 a ChatGPT reviewer with an unanswered sandbox escalation: told once per request as a possibility (both call shapes, turn unknown or unreadable, only the end of a large rollout, a rollout that shows up late, a yielded command still running, notify() outputs before or after a yield); nothing when answered (also through a later wait or write_stdin, one that notified first, or with a running line in the command's own output), too new, from before, half written, without a rollout, or for the word in a command");
 }
 
 // 17. auto mode from ChatGPT: the bridge can't make a Claude chat, so the
