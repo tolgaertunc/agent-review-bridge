@@ -112,7 +112,7 @@ Nits (optional, don't block approval):
 - **Always a clear decision:** an approval with must-fix items, or a rejection without any, is refused.
 - **The reviewer reads the changes itself:** the request says what to review and what deviated from the plan. For git paths it gives a short status and a read-only `git diff` command; for paths outside git it lists files for the reviewer to read directly. Nothing is pasted unless the reviewer says it can't read them.
 - **The fix loop:** after `[CHANGES REQUESTED]` the agent is told to fix what holds up, say why when a finding is wrong, and ask for the next round, which goes to the same reviewer with its previous answer. A later round checks that the must-fix items are fixed and what the fixes touched, rather than starting over. After the third `[CHANGES REQUESTED]` in a row the agent stops and asks you what to do; after 6 rounds the bridge refuses more (`AGENT_REVIEW_BRIDGE_MAX_ROUNDS`).
-- **After an approval:** the agent fixes the should-fix items or says why not. They get no round of their own: the next review covers them, and after the last one (before committing or saying it's done) one short review of just those edits.
+- **After an approval:** the agent fixes the should-fix items or says why not. They get no round of their own: the next review covers them. After the last one (before committing or saying it's done), edits made for them get one short review of their own in auto mode; otherwise the agent tells you what it changed.
 - **Plan reviews:** the reviewer's `[APPROVED]` is not your approval; the agent waits for your go-ahead.
 
 ## Auto mode

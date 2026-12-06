@@ -818,6 +818,26 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   assert.equal(where(wq2), where(wq1));
   assert.ok(where(wq1).includes("parser.js"), "and that is the earlier round's path, not the chat's folder");
   await call(openai, "bridge_advise", { request_id: wq2.match(/Review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-where"));
+  // a first round that names no paths reads the chat's folder of that
+  // moment, and its next round reads the same one even after the chat moved
+  // to another folder (Codex gives each call its own)
+  {
+    const W = "gpt-where-default";
+    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-elsewhere-"));
+    const at = (cwd) => ({ ...asGpt(W), "x-codex-turn-metadata": { cwd } });
+    const idIn = (t) => t.match(/ id=(m\d+)/)[1];
+    const d1 = (await call(openai, "bridge_review", { reviewer: "join", request: "Default where one." }, at(repo))).structuredContent;
+    const rev = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-where-default", CLAUDE_PROJECT_DIR: repo });
+    await call(rev, "bridge_link_join", { code: d1.joinCode });
+    const dq1 = await receiveUntil(rev, undefined, /Default where one\./);
+    assert.ok(dq1.slice(dq1.indexOf("Where the changes are")).includes(repo), "the first round reads the chat's folder");
+    await call(rev, "bridge_advise", { request_id: idIn(dq1), decision: "changes_requested", blocking: [{ title: "z" }] });
+    await call(openai, "bridge_review", { round_of: d1.id, request: "Default where two." }, at(elsewhere));
+    const dq2 = await receiveUntil(rev, undefined, /Default where two\./);
+    assert.ok(dq2.slice(dq2.indexOf("Where the changes are")).includes(repo) && !dq2.includes(elsewhere), "its next round reads the same folder, not the one the chat is in now");
+    await call(rev, "bridge_advise", { request_id: idIn(dq2), decision: "approved" });
+    await rev.close();
+  }
 
   // a round just under the limit arrives whole; just over is refused
   const p1 = (await call(claude, "bridge_review", { reviewer: "join", kind: "plan", request: "Long plan, first round." })).structuredContent;
@@ -871,7 +891,9 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   sess("c-notes-2", "Notes", repo, [["user", "two"]]);
   const reader = (args) => call(openai, "bridge_read_chat", args, asGpt("gpt-reader"));
   // (a watch from an earlier step can finish at any moment: not this read's doing)
-  const stateNow = () => JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")), (k, v) => (k === "watch" ? undefined : v));
+  // (a message's watch is the broker's own, and a save of only that still
+  // bumps the save counters: none of them is a change reading could make)
+  const stateNow = () => JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")), (k, v) => (["watch", "saveSeq", "savedAt"].includes(k) ? undefined : v));
   const state = stateNow();
   // where two states differ, so a failure names the field (CI cuts long diffs)
   const changes = (a, b, at = "") =>
