@@ -74,6 +74,18 @@ try {
       return JSON.parse(r.stdout);
     };
     assert.deepEqual(probe({ AGENT_REVIEW_BRIDGE_CODEX_BIN: "/x/codex" }).codex, { path: "/x/codex", source: "override" });
+    // no ChatGPT Desktop, npm's codex on PATH: on Windows its .cmd shim can't
+    // be started without a shell, so the package's own script is used, and
+    // none at all without it
+    if (process.platform === "win32") {
+      const npm = path.join(root, "npm");
+      touch("npm", "codex.cmd");
+      const desktopless = { PATH: npm, LOCALAPPDATA: path.join(home, "AppData", "Local") };
+      assert.equal(probe(desktopless).codex, null, "a shim without its package");
+      const js = touch("npm", "node_modules", "@openai", "codex", "bin", "codex.js");
+      assert.deepEqual(probe(desktopless).codex, { path: js, source: "path" });
+      console.log("platform 4b no ChatGPT Desktop: npm's codex script, not its .cmd shim");
+    }
     if (process.platform === "win32" || process.platform === "darwin") {
       assert.equal(probe({}).claude, claude);
       console.log("platform 4 override labelled; Claude Desktop's bundled Claude Code found");

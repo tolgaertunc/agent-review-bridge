@@ -100,9 +100,22 @@ export function locateCodexCli() {
       ? codexInMacApps(["/Applications", path.join(home, "Applications")])
       : null;
   if (app) return { path: app, source: "app" };
-  const found = onPath("codex");
+  const found = npmShimScript(onPath("codex"));
   return found ? { path: found, source: "path" } : null;
 }
+
+// npm installs a CLI on Windows as a .cmd shim, which can't be started without
+// a shell (spawn fails with EINVAL; measured with @openai/codex 0.174): the
+// package's own script, which the shim runs with node, is used instead (see
+// commandOf). Anything else is left as it is.
+function npmShimScript(bin) {
+  if (!bin || !IS_WIN || !/\.(cmd|bat)$/i.test(bin)) return bin;
+  const js = path.join(path.dirname(bin), "node_modules", "@openai", "codex", "bin", "codex.js");
+  return fs.existsSync(js) ? js : null;
+}
+
+// How to start a CLI: a script with this node, anything else as it is
+export const commandOf = (bin, args) => (/\.m?js$/.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args]);
 
 export const findCodexCli = () => locateCodexCli()?.path ?? null;
 

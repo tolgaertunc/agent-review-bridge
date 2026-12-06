@@ -8,14 +8,14 @@ import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { findAgyCli } from "./platform.mjs";
+import { findAgyCli, commandOf } from "./platform.mjs";
 import { readConfig } from "./config.mjs";
 
 // How long one answer may take
 export const RUN_LIMIT = () => Number(process.env.AGENT_REVIEW_BRIDGE_TEST_RUN_LIMIT) || 60 * 60_000;
 
 // (tests stand in for a command with a script)
-export const commandOf = (bin, args) => (/\.m?js$/.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args]);
+export { commandOf };
 
 // The answer's shape. `request_id` has one possible value, made for one run:
 // agy repeats the previous turn's answer when a resumed turn ends without
