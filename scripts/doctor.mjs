@@ -304,13 +304,18 @@ function runs(cmd, shell) {
 }
 
 // ------------------------------------- reviewers the bridge runs itself
+// (an area of their own: Claude Code's and ChatGPT Desktop's are the apps)
 for (const h of Object.values(HEADLESS)) {
+  const area = `${h.name} reviews`;
   const bin = h.find();
-  if (!bin) ok(h.name, "CLI", "not found (optional: only needed for its reviews)");
+  if (!bin) ok(area, "CLI", "not found (optional: only needed for its reviews)");
   else {
     const [cmd, args] = commandOf(bin, ["--version"]);
     const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 15_000, windowsHide: true });
-    r.status === 0 ? ok(h.name, "CLI", `${r.stdout.trim().split("\n")[0]} (${bin})`) : warn(h.name, "CLI", `${bin} doesn't run`, "Run it once in a terminal to see why.");
+    r.status === 0 ? ok(area, "CLI", `${r.stdout.trim().split("\n")[0]} (${bin})`) : warn(area, "CLI", `${bin} doesn't run`, "Run it once in a terminal to see why.");
+    // what it needs to run read-only (its flags; Codex's Windows sandbox)
+    const lack = r.status === 0 && h.check?.(bin);
+    if (r.status === 0) lack ? warn(area, "read-only run", lack, "Its reviews are refused until this is fixed.") : ok(area, "read-only run", "possible");
   }
 }
 

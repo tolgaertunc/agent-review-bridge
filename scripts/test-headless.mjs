@@ -21,6 +21,8 @@ Object.assign(process.env, {
   AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1",
   AGENT_REVIEW_BRIDGE_FAKE_OPEN: "1",
   AGENT_REVIEW_BRIDGE_AGY_BIN: path.resolve(import.meta.dirname, "fake-agy.mjs"),
+  AGENT_REVIEW_BRIDGE_CLAUDE_BIN: path.resolve(import.meta.dirname, "fake-claude.mjs"),
+  AGENT_REVIEW_BRIDGE_TEST_PATCH_GRACE: "1500",
 });
 fs.mkdirSync(path.join(dir, "config"));
 fs.writeFileSync(path.join(dir, "config", "rules.md"), "RULE-FROM-THE-USER\n");
@@ -399,6 +401,70 @@ console.log("1a a Gemini reviewer's should_fix items reach the requester; answer
   await openai.close();
   fs.rmSync(repo, { recursive: true, force: true });
   console.log("9 over MCP from both sides: Gemini once, beside auto mode's reviewers (which stay), as one of them and as the only one; unknown models refused with nothing made");
+}
+
+// 10. Claude Code run by the bridge, over MCP: it has no shell, so wherever it
+// is among the reviewers (the main one, in `also`, a group's next round) the
+// request names patch files with the complete changes, there when it runs;
+// the outer Claude session's variables don't reach it; it can't review every
+// turn; the patch files go once the review is closed
+{
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-headless-repo-"));
+  const g = (...a) => execFileSync("git", ["-C", repo, ...a], { stdio: "pipe" });
+  g("init", "-q");
+  g("config", "user.email", "t@example.com");
+  g("config", "user.name", "t");
+  fs.writeFileSync(path.join(repo, "a.js"), "old\n");
+  g("add", ".");
+  g("commit", "-qm", "base");
+  fs.writeFileSync(path.join(repo, "a.js"), Array.from({ length: 4000 }, (_, i) => `line ${i}`).join("\n") + "\nLAST-LINE\n");
+  const c = new Client({ name: "headless-claude-code", version: "0" });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve(import.meta.dirname, "../src/server.mjs"), "--side", "openai"], env: process.env, stderr: "ignore" }));
+  const _meta = { threadId: "gpt-cc", sessionId: "gpt-cc" };
+  const tool = async (name, args) => {
+    const r = await c.callTool({ name, arguments: args, _meta });
+    return { text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent };
+  };
+  const ran = () => (fs.existsSync(path.join(dir, "fake-claude.log")) ? fs.readFileSync(path.join(dir, "fake-claude.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+  const whole = (run) => run.patches.length === 1 && run.patches[0].text?.includes("+LAST-LINE") && !run.patches[0].text.includes("truncated");
+  process.env.CLAUDE_CODE_SESSION_ID = "the-outer-session"; // as when the broker runs inside a Claude Code session
+  will("approved");
+  // the main reviewer
+  const one = await tool("bridge_review", { reviewer: "claude-code", effort: "high", request: "Check.", paths: [repo] });
+  assert.match(one.text, /sent to the Claude Code reviewer \(its default model; effort high\), which the bridge runs/);
+  assert.equal((await answerTo(one.is.id)).decision, "approved");
+  let run = ran().at(-1);
+  assert.ok(whole(run), "the whole patch, there when it ran");
+  assert.equal(run.sessionVar, null, "the outer session's variables left out");
+  assert.equal(run.args[run.args.indexOf("--effort") + 1], "high");
+  assert.ok(state().links[one.is.id].patch);
+  // in `also`, beside a Gemini reviewer, and the group's next round
+  fs.writeFileSync(path.join(dir, "fake-claude.json"), JSON.stringify({ decision: "changes_requested" }));
+  const group = await tool("bridge_review", { reviewer: "gemini", also: [{ reviewer: "claude-code" }], request: "Both.", paths: [repo] });
+  assert.deepEqual(group.is.group.map((m) => m.advisor.app), ["gemini", "claude-code"]);
+  await answerTo(group.is.id);
+  assert.ok(whole(ran().at(-1)), "in also");
+  assert.ok(runs().at(-1).prompt.includes(ran().at(-1).patches[0].path), "the other reviewer's request names it too");
+  fs.writeFileSync(path.join(dir, "fake-claude.json"), JSON.stringify({ decision: "approved" }));
+  const next = await tool("bridge_review", { round_of: group.is.id, request: "Fixed.", paths: [repo] });
+  await answerTo(next.is.id);
+  run = ran().at(-1);
+  assert.ok(whole(run), "in the next round");
+  assert.equal(run.resumed, ran().at(-2).session, "the same session resumed");
+  // a reviewer that has a shell alone: no patch file
+  const plain = await tool("bridge_review", { reviewer: "gemini", request: "Alone.", paths: [repo] });
+  assert.equal(state().links[plain.is.id].patch, undefined);
+  await answerTo(plain.is.id);
+  // every turn: refused, nothing changed
+  const every = await tool("bridge_auto", { on: true, reviewer: "claude-code", every_turn: true, paths: [repo] });
+  assert.match(every.text, /^Nothing changed: Claude Code, run by the bridge, has no shell/);
+  assert.ok(!state().auto?.["openai:gpt-cc"]?.on);
+  // closed reviews: their patch files go
+  await until(() => !fs.existsSync(path.join(dir, "patches")) || fs.readdirSync(path.join(dir, "patches")).length === 0, 15_000, "for the patch files to go");
+  delete process.env.CLAUDE_CODE_SESSION_ID;
+  await c.close();
+  fs.rmSync(repo, { recursive: true, force: true });
+  console.log("10 Claude Code run by the bridge: the whole changes as patch files as the main reviewer, in also and the next round; no outer session variables; not every turn; files gone after");
 }
 
 await until(() => runDirs().length === 0, 10_000, "for every run folder to go");
