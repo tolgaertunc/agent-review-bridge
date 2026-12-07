@@ -1644,7 +1644,7 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
   const reach = () => call("reach", { endpoint: R });
   const first = await call("link_create", { primary: P, advisor: R, request: "Review it." });
   const req = await until(() => state().messages.find((m) => m.linkId === first.id && m.kind === "review-request"));
-  assert.deepEqual(await reach(), { listening: false, busy: false, hostId: null, seen: null }, "handed nothing yet: closed (and never seen calling)");
+  assert.deepEqual(await reach(), { listening: false, busy: false, hostId: null }, "handed nothing yet: closed");
   await call("wake_ack", { ids: [req.id], at: Date.now() - 31 * 60_000 });
   assert.equal((await reach()).busy, false, "woken over 30 minutes ago and quiet since: no longer busy");
   await call("receive", { side: "claude", endpoint: R, id: req.id }); // read in a turn
@@ -1663,7 +1663,7 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
   const listener = path.join(dir, "listeners", "claude-claude-reach-busy.json");
   fs.mkdirSync(path.dirname(listener), { recursive: true });
   fs.writeFileSync(listener, JSON.stringify({ pid: process.pid, startedAt: Date.now(), beat: Date.now() }));
-  assert.deepEqual(await reach(), { listening: true, busy: false, hostId: null, seen: null });
+  assert.deepEqual(await reach(), { listening: true, busy: false, hostId: null });
   fs.rmSync(listener);
   console.log("45 a Claude chat without a listener is busy, not closed, from being handed a message in a turn until that turn ends (Stop or an error), for at most 30 minutes after it was last active");
 }
