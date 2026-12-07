@@ -935,7 +935,16 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   // (a watch from an earlier step can finish at any moment: not this read's doing)
   // (a message's watch is the broker's own, and a save of only that still
   // bumps the save counters: none of them is a change reading could make)
-  const stateNow = () => JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")), (k, v) => (["watch", "saveSeq", "savedAt"].includes(k) ? undefined : v));
+  // the state but for what any call may record: when and from where (app or
+  // CLI) its caller was last seen
+  const stateNow = () => {
+    const s = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+    for (const [k, e] of Object.entries(s.endpoints ?? {})) {
+      delete e.seen;
+      if (!Object.keys(e).length) delete s.endpoints[k];
+    }
+    return JSON.stringify(s, (k, v) => (["watch", "saveSeq", "savedAt"].includes(k) ? undefined : v));
+  };
   const state = stateNow();
   // where two states differ, so a failure names the field (CI cuts long diffs)
   const changes = (a, b, at = "") =>
