@@ -160,7 +160,7 @@ const second = spawn(
 const olderLink = (await new Promise((r) => second.stdout.once("data", r))).toString().trim();
 const olderReq = await until(() => reqOf(olderLink)?.dispatch?.clientId && reqOf(olderLink));
 fake({ deliverRejectAfter: 1500, turns: { [olderReq.dispatch.clientId]: { state: "queued" } } });
-const { call } = await import("../src/broker.mjs");
+const { call, PROTOCOL } = await import("../src/broker.mjs");
 await call("status"); // takes over: the older owner steps down
 await sleep(50);
 await call("status"); // the stuck send is checked against the thread
@@ -1566,8 +1566,8 @@ async function ownerOver(stateObj, fakeObj, ms = 1500) {
   const out = await new Promise((resolve, reject) =>
     execFile(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: "20" }, encoding: "utf8", timeout: 20_000 }, (e, o) => (e ? reject(e) : resolve(o))),
   );
-  assert.match(out, /^ping \{"pid":\d+,"protocol":29\}$/m, "a ping is answered");
-  assert.match(out, /older version of agent-review-bridge \(protocol 20\) than the one running now \(29\), so nothing was done\. Quit the app fully and open it again/);
+  assert.match(out, new RegExp(`^ping \\{"pid":\\d+,"protocol":${PROTOCOL}\\}$`, "m"), "a ping is answered");
+  assert.match(out, new RegExp(`older version of agent-review-bridge \\(protocol 20\\) than the one running now \\(${PROTOCOL}\\), so nothing was done\\. Quit the app fully and open it again`));
   console.log("29 a server from before an update is refused, with a restart instruction");
 }
 
@@ -2413,17 +2413,19 @@ async function ownerWith({ state: stateObj, pending, outbox = {}, prepare, env: 
   console.log(`45 the Stop hook reads the work tree within one budget (slow git: ${took} ms); what isn't read in time is unknown, the turn is still reviewed`);
 }
 
-// 46. an owner from before this version (protocol 22, which ignores
-// `expect`) never serves a client of this one: it steps down, the client takes
-// over, and a setting made from what was read before a change is refused
-// (an older client gets only a ping from it: case 29)
+// 46. an owner of the version just before this one (one protocol lower:
+// one left running after an update) never serves a client of this one: it
+// steps down, the client takes over, and a setting made from what was read
+// before a change is refused (an older client gets only a ping from it:
+// case 29)
 {
+  const older = PROTOCOL - 1;
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-proto-"));
   const env = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: "7482" };
   delete env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL;
   const E = { app: "claude", id: "claude-proto" };
   const old = spawn(process.execPath, ["--input-type=module", "-e", `const b = await import(${JSON.stringify(brokerUrl)}); await b.call("status"); console.log("owner"); setInterval(() => {}, 1000);`], {
-    env: { ...env, AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: "23" },
+    env: { ...env, AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: String(older) },
   });
   try {
     await new Promise((r) => old.stdout.once("data", r));
@@ -2436,15 +2438,15 @@ async function ownerWith({ state: stateObj, pending, outbox = {}, prepare, env: 
     const out = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { env, encoding: "utf8", timeout: 20_000 }).trim().split("\n").at(-1));
     assert.equal(out.rev, 0);
     assert.deepEqual(out.late, { stale: true }, "the expect check applies: the old owner didn't serve it");
-    assert.equal(out.owner, 29, "the new client owns the broker now");
+    assert.equal(out.owner, PROTOCOL, "the new client owns the broker now");
     const events = fs.readFileSync(path.join(d, "events.jsonl"), "utf8");
-    assert.match(events, /"op":"broker-step-down","pid":\d+,"protocol":23/, "the old owner stepped down");
+    assert.match(events, new RegExp(`"op":"broker-step-down","pid":\\d+,"protocol":${older}\\b`), "the old owner stepped down");
     assert.equal(JSON.parse(fs.readFileSync(path.join(d, "state.json"), "utf8")).auto?.[`claude:${E.id}`]?.on ?? false, false, "auto mode stayed off");
   } finally {
     old.kill();
     fs.rmSync(d, { recursive: true, force: true });
   }
-  console.log("46 a protocol-23 owner (the version before several reviewers) steps down for this version's client, which takes over: the expect check applies");
+  console.log(`46 an owner of the version before this one (protocol ${older}) steps down for this version's client (${PROTOCOL}), which takes over: the expect check applies`);
 }
 
 // 47. an answer after the bridge said none was coming (the reviewer's turn
