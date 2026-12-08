@@ -123,15 +123,31 @@ const turnPaths = (tracked, folder) => (Object.keys(tracked).length ? Object.key
 // then where the changes are. It has to fit one message: pasted diffs go
 // first, then the file lists; scope lines, commands, roles and the earlier
 // answer are never cut. If it still doesn't fit, it is refused.
+// Removes a request's patch files; one that can't be removed now (in use, on
+// Windows) is left to the broker's sweep (see dropPatches), so a cleanup
+// never hides why the request wasn't sent
+export function removePatches(dir) {
+  try {
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // left to the sweep
+  }
+}
+
 function buildRequest({ title, request, previous, each, plan, auto, roles = [], turn, list, focus = [], includeDiff, intro, tooBig, patchDir }) {
   // pasted diffs share the room a message has
   const diffRoom = Math.floor(MAX_DIFF / Math.max(1, list.length));
+  // (a request refused takes its patch files with it)
+  const refused = (error) => {
+    removePatches(patchDir);
+    return { error };
+  };
   let described;
   try {
     described = list.map((p, i) => describePath(p, { auto, includeDiff, diffRoom, patch: patchDir && path.join(patchDir, `${i + 1}-${path.basename(p) || "changes"}.patch`) }));
   } catch (e) {
     if (!patchDir) throw e;
-    return { error: `Nothing was sent: the complete changes couldn't be written for the reviewer that has no shell (${String(e.message || e).trim().slice(0, 300)}). A part of them isn't sent in their place.` };
+    return refused(`Nothing was sent: the complete changes couldn't be written for the reviewer that has no shell (${String(e.message || e).trim().slice(0, 300)}). A part of them isn't sent in their place.`);
   }
   const sections = described.map((d) => d.section);
   const reqPaths = described.map((d) => d.reqPath).filter(Boolean);
@@ -144,7 +160,7 @@ function buildRequest({ title, request, previous, each, plan, auto, roles = [], 
   const layouts = [{ diffs: true, lists: true }, { diffs: false, lists: true }, { diffs: false, lists: false }];
   const all = each ?? [previous];
   const texts = layouts.map((l) => all.map((p) => compose(p, l))).find((ts) => ts.every((t) => t.length <= REQUEST_ROOM));
-  if (!texts) return { error: tooBig(list.length) };
+  if (!texts) return refused(tooBig(list.length));
   return each ? { texts, reqPaths } : { text: texts[0], reqPaths };
 }
 

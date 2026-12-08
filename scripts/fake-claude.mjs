@@ -12,7 +12,9 @@ import crypto from "node:crypto";
 const dir = process.env.AGENT_REVIEW_BRIDGE_DIR;
 const args = process.argv.slice(2);
 if (args.includes("--help")) {
-  console.log("--safe-mode --strict-mcp-config --json-schema --permission-prompts --tools --allowedTools");
+  // in colour when it is forced, as a CLI's help can be
+  const colour = process.env.CLICOLOR_FORCE === "1" ? (f) => `\x1b[1;36m${f}\x1b[0m` : (f) => f;
+  console.log(["--safe-mode", "--strict-mcp-config", "--json-schema", "--permission-prompts", "--tools", "--allowedTools"].map(colour).join(" "));
   process.exit(0);
 }
 const opt = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);

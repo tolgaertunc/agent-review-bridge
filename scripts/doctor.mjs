@@ -161,7 +161,7 @@ function runs(cmd, shell) {
   else {
     let out = "";
     try {
-      out = execFileSync(cli, ["mcp", "get", "agent-review-bridge"], { encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] });
+      out = execFileSync(...commandOf(cli, ["mcp", "get", "agent-review-bridge"]), { encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] });
     } catch (e) {
       out = String(e.stdout ?? "") + String(e.stderr ?? "");
     }

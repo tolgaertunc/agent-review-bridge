@@ -12,7 +12,8 @@ import { execFileSync } from "node:child_process";
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-reviewers-"));
 Object.assign(process.env, { AGENT_REVIEW_BRIDGE_DIR: path.join(dir, "data"), CODEX_HOME: path.join(dir, "codex") });
 const { HEADLESS, runEnv, headlessBin, RUN_CWD } = await import("../src/headless.mjs");
-const { reviewRequest } = await import("../src/request.mjs");
+const { reviewRequest, REQUEST_ROOM } = await import("../src/request.mjs");
+const { resumeCommand } = await import("../src/shell.mjs");
 const { withinBudget } = await import("../src/git.mjs");
 const IS_WIN = process.platform === "win32";
 const codex = HEADLESS.codex;
@@ -36,7 +37,12 @@ try {
     assert.deepEqual(runEnv({ drop: ["CLAUDECODE", "CLAUDE_CODE_"], set: { A: "1" } }, base), { CLAUDE_CONFIG_DIR: "c", PATH: "p", A: "1" });
     assert.deepEqual(runEnv(undefined, base), base);
     assert.equal(base.CLAUDECODE, "1", "the bridge's own environment isn't changed");
-    console.log("1 a run's environment: dropped and added names, the bridge's own untouched");
+    // kept names survive a dropped prefix; names compare in any case
+    const user = { CLAUDE_CODE_SESSION_ID: "s", CLAUDE_CODE_USE_BEDROCK: "1", claude_code_git_bash_path: "g", Path: "p" };
+    assert.deepEqual(runEnv({ drop: ["claude_code_"], keep: ["CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_GIT_BASH_PATH"] }, user), { CLAUDE_CODE_USE_BEDROCK: "1", claude_code_git_bash_path: "g", Path: "p" });
+    // a set name replaces the same name in another case on Windows only
+    assert.deepEqual(runEnv({ set: { PATH: "q" } }, { Path: "p" }), IS_WIN ? { PATH: "q" } : { Path: "p", PATH: "q" });
+    console.log("1 a run's environment: dropped and added names, kept ones, any case, the bridge's own untouched");
   }
 
   // 2 Codex: the first run and a resume get the same isolation; the answer's
@@ -61,6 +67,12 @@ try {
     assert.equal(again.args[1], "resume");
     assert.equal(again.args.at(-2), "thread-1", "the conversation, before the prompt");
     assert.ok(!again.args.includes("-m") && !settings(again.args).some((s) => s.startsWith("model_reasoning_effort")));
+    // a resume with its model and effort (as the broker passes them) keeps them
+    const kept = codex.prepare(run("c2b"), { prompt: "Round 3.", answerId: "m2/c", model: "gpt-x", effort: "high", conversation: "thread-1" });
+    assert.equal(kept.args[1], "resume");
+    assert.equal(at(kept.args, "-m"), "gpt-x");
+    assert.ok(settings(kept.args).includes('model_reasoning_effort="high"'));
+    assert.equal(kept.args.at(-2), "thread-1");
     const schema = JSON.parse(fs.readFileSync(at(first.args, "--output-schema"), "utf8"));
     const strict = (s) => s.type === "object" || (Array.isArray(s.type) && s.type.includes("object")) ? s.additionalProperties === false && Object.keys(s.properties).every((k) => s.required.includes(k) && strict(s.properties[k])) : s.items ? strict(s.items) : true;
     assert.ok(strict(schema), "every property required, nothing else allowed");
@@ -88,7 +100,22 @@ try {
     assert.match(r.error, /without an answer: boom/);
     r = codex.read(lines(started, said(JSON.stringify({ ...ok, blocking: "x" }))), "", "m1/a");
     assert.match(r.error, /couldn't be used/);
-    console.log("3 Codex's output: thread id, last message as the answer, only for this request, failures said");
+    // an error notice it recovered from doesn't undo the answer
+    const reconnect = { type: "error", message: "Reconnecting... 1/5" };
+    r = codex.read(lines(started, reconnect, said(JSON.stringify(ok)), { type: "turn.completed" }), "", "m1/a");
+    assert.equal(r.answer?.decision, "approved", "a transient error, then the answer");
+    r = codex.read(lines(started, reconnect), "", "m1/a");
+    assert.match(r.error, /Reconnecting/, "no answer: the last error is why");
+    // a failed turn without a message still fails
+    for (const failed of [{ type: "turn.failed" }, { type: "turn.failed", error: { message: "" } }]) {
+      r = codex.read(lines(started, said(JSON.stringify(ok)), failed), "", "m1/a");
+      assert.match(r.error, /its turn failed/, JSON.stringify(failed));
+      // nor does one hide the error before it
+      r = codex.read(lines(started, { type: "error", message: "You've hit your usage limit." }, failed), "", "m1/a");
+      assert.match(r.error, /usage limit/, `an error, then ${JSON.stringify(failed)}`);
+    }
+    assert.equal(codex.open("th-9"), resumeCommand(["codex", "resume"], "th-9"), "its conversation quoted");
+    console.log("3 Codex's output: thread id, last message as the answer, only for this request, failures said, a recovered error isn't one");
   }
 
   // 4 Claude Code: file reading tools only, safe mode, nothing to approve, the
@@ -104,6 +131,19 @@ try {
       assert.equal(at(args, "--allowedTools"), "Read,Grep,Glob");
       assert.ok(!args.some((a) => /Bash|PowerShell|Write|Edit|bypass|dangerously/i.test(a)), "no shell or writing tool");
       assert.deepEqual(env.drop, ["CLAUDECODE", "CLAUDE_CODE_"]);
+      // the user's own setup stays: every provider, its auth skips, the
+      // account, TLS, the proxy, traffic turned off, a gateway's needs, the
+      // output and thinking limits, the temp folder, Git Bash; the session's
+      // own markers go, and so do skips that aren't the user's setup (names
+      // as Claude Code documents them, and as a Desktop session sets them)
+      const own = ["CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD", "CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_SKIP_MANTLE_AUTH", "CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_SKIP_FOUNDRY_AUTH"];
+      own.push("CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH", "CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH", "CLAUDE_CODE_SKIP_AWS_CRED_CACHE", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_CERT_STORE", "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_PROXY_RESOLVES_HOSTS");
+      own.push("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION", "CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS", "CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_DISABLE_THINKING");
+      own.push("CLAUDE_CODE_TMPDIR", "TMPDIR", "TEMP", "MAX_THINKING_TOKENS", "CLAUDE_CODE_GIT_BASH_PATH");
+      const session = ["CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_HOST_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SIMPLE", "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_MESSAGING_SOCKET", "CLAUDE_CODE_MESSAGING_TOKEN", "CLAUDE_CODE_DESKTOP_APP_VERSION"];
+      session.push("CLAUDE_CODE_SKIP_PROMPT_HISTORY", "CLAUDE_CODE_SKIP_FAST_MODE_ORG_CHECK");
+      const kept = runEnv(env, Object.fromEntries([...own, ...session].map((k) => [k, "1"])));
+      assert.deepEqual(Object.keys(kept).sort(), [...own].sort());
     }
     assert.equal(JSON.parse(at(first.args, "--json-schema")).properties.request_id.enum[0], "m3/c");
     assert.equal(at(first.args, "--model"), "opus");
@@ -119,6 +159,9 @@ try {
     assert.match(r.error, /Credit balance too low/);
     r = claude.read(JSON.stringify({ type: "result", is_error: false, session_id: "s", structured_output: { ...ok, request_id: "m9/z" } }), "", "m3/c");
     assert.match(r.error, /without an answer/);
+    // ended another way, without an answer: how, with its errors
+    r = claude.read(JSON.stringify({ type: "result", is_error: false, subtype: "error_max_structured_output_retries", errors: ["schema not met"], session_id: "s" }), "stderr", "m3/c");
+    assert.match(r.error, /without an answer: error_max_structured_output_retries: schema not met/);
     assert.match(claude.open("sess-2"), new RegExp(`claude --resume 'sess-2'`));
     assert.ok(claude.open("sess-2").includes(RUN_CWD()), "opened from the folder its sessions are kept by");
     console.log("4 Claude Code: file tools only, safe mode, nothing to approve, its session's variables left out; output read");
@@ -140,6 +183,34 @@ try {
     const full = "--ignore-user-config --ignore-rules --skip-git-repo-check --output-schema --disable --json";
     process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN = fake("old-codex", full.replace("--ignore-rules ", ""));
     assert.match(headlessBin(codex).error, /old-codex\.js doesn't support --ignore-rules/);
+    // a flag only as part of a longer one isn't there
+    process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN = fake("codex-json-schema", full.replace("--json", "--json-schema"));
+    assert.match(headlessBin(codex).error, /doesn't support --json,/);
+    // a help that prints nothing proves nothing either
+    process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN = fake("codex-silent", "");
+    assert.match(headlessBin(codex).error, /codex-silent\.js couldn't be checked: [\s\S]*printed no help/);
+    // a help that doesn't run proves nothing, and isn't kept: fixed, it passes
+    const later = path.join(dir, "codex-later.js");
+    process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN = later;
+    assert.match(headlessBin(codex).error, /codex-later\.js couldn't be checked/);
+    fs.writeFileSync(later, `process.stdout.write(${JSON.stringify(full)});\n`);
+    assert.equal(headlessBin(codex).error, undefined, "checked again once it runs");
+    // one updated in place is checked again
+    const inPlace = fake("codex-in-place", full.replace("--disable ", ""));
+    process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN = inPlace;
+    assert.match(headlessBin(codex).error, /doesn't support --disable/);
+    fs.writeFileSync(inPlace, `process.stdout.write(${JSON.stringify(full + " ")});\n`);
+    assert.equal(headlessBin(codex).error, undefined, "the update is seen");
+    // a help that ends with an error isn't taken, even listing every flag,
+    // and isn't kept: the same file, once it ends well, is checked again
+    const failing = path.join(dir, "help-fails");
+    const flaky = path.join(dir, "codex-flaky.js");
+    fs.writeFileSync(flaky, `process.stdout.write(${JSON.stringify(full)}); if (require("fs").existsSync(${JSON.stringify(failing)})) process.exitCode = 3;\n`);
+    fs.writeFileSync(failing, "");
+    process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN = flaky;
+    assert.match(headlessBin(codex).error, /codex-flaky\.js couldn't be checked: its `exec --help` failed \(exit code 3\)/);
+    fs.rmSync(failing);
+    assert.equal(headlessBin(codex).error, undefined, "checked again, not the failure kept");
     process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN = fake("codex", full);
     if (IS_WIN) {
       assert.equal(headlessBin(codex).error, undefined, "a known sandbox value");
@@ -149,12 +220,44 @@ try {
       assert.match(headlessBin(codex).error, /set to "something"[\s\S]*doesn't know/);
       codexConfig('model = "x"\n');
       assert.match(headlessBin(codex).error, /isn't set up/);
+      // TOML as people write it: a comment after the table, indentation, a
+      // comment after the value, a dotted key outside any table
+      for (const toml of ['[windows] # mine\n  sandbox = "elevated"  # set by Codex\n', 'windows.sandbox = "unelevated"\n[other]\nx = 1\n'])
+        codexConfig(toml), assert.equal(headlessBin(codex).error, undefined, toml);
+      codexConfig('[other]\nwindows.sandbox = "elevated"\n');
+      assert.match(headlessBin(codex).error, /isn't set up/, "other.windows.sandbox isn't it");
+      // an array of tables starts another table: what follows isn't [windows]'s
+      codexConfig('[windows]\n[[windows.extra]]\nsandbox = "elevated"\n');
+      assert.match(headlessBin(codex).error, /isn't set up/, "a key after [[windows.extra]]");
+      codexConfig('[windows]\nsandbox = "unelevated"\n[[profiles]]\nsandbox = "nope"\n');
+      assert.equal(headlessBin(codex).error, undefined, "[windows]'s own, not the array's after it");
+      // what prepare() passes is what it reads then, not what check() read
+      codexConfig('model = "x"\n');
+      assert.throws(() => codex.prepare(run("c3"), { prompt: "p", answerId: "m5/e" }), /isn't set up/);
       codexConfig('[windows]\nsandbox = "elevated"\n');
     } else assert.equal(headlessBin(codex).error, undefined, "no sandbox setting needed off Windows");
     process.env.AGENT_REVIEW_BRIDGE_CLAUDE_BIN = fake("claude", "--safe-mode --strict-mcp-config --json-schema --tools --allowedTools");
     assert.match(headlessBin(claude).error, /doesn't support --permission-prompts/);
     process.env.AGENT_REVIEW_BRIDGE_CLAUDE_BIN = fake("claude-ok", "--safe-mode --strict-mcp-config --json-schema --permission-prompts --tools --allowedTools");
     assert.equal(headlessBin(claude).error, undefined);
+    // the user's "keep no history" switched on: refused, said why; off (as
+    // Claude Code reads a switch), it goes on
+    for (const on of ["1", "true", "YES", "On"]) {
+      process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY = on;
+      assert.match(headlessBin(claude).error, /Claude reviews need sessions they can resume, and CLAUDE_CODE_SKIP_PROMPT_HISTORY [\s\S]*unset it/, on);
+    }
+    for (const off of ["0", "false", "No", "off", ""]) {
+      process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY = off;
+      assert.equal(headlessBin(claude).error, undefined, JSON.stringify(off));
+    }
+    delete process.env.CLAUDE_CODE_SKIP_PROMPT_HISTORY;
+    // a help printed in colour (forced): its flags are still found
+    const coloured = path.resolve(import.meta.dirname, "fake-claude.mjs");
+    process.env.CLICOLOR_FORCE = "1";
+    assert.match(execFileSync(process.execPath, [coloured, "--help"], { encoding: "utf8" }), /\x1b\[[\d;]*m--safe-mode/, "the fake does print colours");
+    process.env.AGENT_REVIEW_BRIDGE_CLAUDE_BIN = coloured;
+    assert.equal(headlessBin(claude).error, undefined, "flags found in a coloured help");
+    delete process.env.CLICOLOR_FORCE;
     // the bridge's data folder inside a project: its runs would start in it
     const data = process.env.AGENT_REVIEW_BRIDGE_DIR;
     for (const marker of [".git", "AGENTS.md", ".mcp.json"]) {
@@ -190,6 +293,12 @@ try {
     for (const own of [".codex", ".claude", ".agents"]) fs.mkdirSync(path.join(home, own));
     process.env.AGENT_REVIEW_BRIDGE_DIR = path.join(home, "data");
     assert.equal(headlessBin(claude).error, undefined);
+    // a data folder on a drive that isn't there: refused, said, not thrown
+    const missingDrive = IS_WIN && "QRSTUVWXYZ".split("").find((l) => !fs.existsSync(`${l}:\\`));
+    if (missingDrive) {
+      process.env.AGENT_REVIEW_BRIDGE_DIR = `${missingDrive}:\\bridge`;
+      assert.match(headlessBin(claude).error, /whether that is inside a project couldn't be checked/);
+    }
     process.env.AGENT_REVIEW_BRIDGE_DIR = data;
     delete process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN;
     delete process.env.AGENT_REVIEW_BRIDGE_CLAUDE_BIN;
@@ -231,6 +340,10 @@ try {
     fs.writeFileSync(path.join(dir, "patches", "blocked"), "a file where its folder would go");
     const no = reviewRequest({ side: "claude", request: "Check.", plan: false, paths: [repo], folder: repo, patchDir: path.join(dir, "patches", "blocked") });
     assert.match(no.error, /^Nothing was sent: the complete changes couldn't be written/);
+    // a request refused for its size takes the patch files it wrote with it
+    const huge = reviewRequest({ side: "claude", request: "R".repeat(REQUEST_ROOM + 1), plan: false, paths: [repo], folder: repo, includeDiff: true, patchDir: path.join(dir, "patches", "p4") });
+    assert.ok(huge.error, "too big");
+    assert.ok(!fs.existsSync(path.join(dir, "patches", "p4")), "its patch files go with it");
     // what can't be told isn't taken for "outside git" or sent without its
     // changes: git failing in a repository, a path that isn't there, one bad
     // path among good ones

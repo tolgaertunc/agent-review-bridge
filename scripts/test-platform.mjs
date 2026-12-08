@@ -8,7 +8,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { codexInMacApps, surfaceFrom, desktopHostState, desktopHostOf, commandOf, runnable } from "../src/platform.mjs";
+import { codexInMacApps, surfaceFrom, desktopHostState, desktopHostOf, commandOf, runnable, foundAbove } from "../src/platform.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-platform-"));
 const touch = (...parts) => {
@@ -131,6 +131,24 @@ try {
       assert.equal(probe({}).claude, claude);
       console.log("platform 4 override labelled; Claude Desktop's bundled Claude Code found");
     } else console.log("platform 4 override labelled (no bundled Claude Code on this OS)");
+    // the standalone install's ~/.local/bin, off PATH: before Desktop's copy
+    const standalone = path.join(home, ".local", "bin", process.platform === "win32" ? "claude.exe" : "claude");
+    fs.mkdirSync(path.dirname(standalone), { recursive: true });
+    fs.writeFileSync(standalone, "");
+    assert.equal(probe({}).claude, standalone, "~/.local/bin's claude");
+    // on Windows, npm's claude.cmd as its package's script (a shim without it is skipped)
+    if (process.platform === "win32") {
+      touch("npm-claude", "claude.cmd");
+      const PATH = path.join(root, "npm-claude");
+      assert.equal(probe({ PATH }).claude, standalone, "a shim without its package");
+      // its package's script before 2.1 (cli.js), its native claude.exe now (first)
+      const js = touch("npm-claude", "node_modules", "@anthropic-ai", "claude-code", "cli.js");
+      assert.equal(probe({ PATH }).claude, js);
+      const native = touch("npm-claude", "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
+      assert.equal(probe({ PATH }).claude, native);
+    }
+    fs.rmSync(standalone);
+    console.log("platform 4c Claude Code: ~/.local/bin off PATH, before Desktop's copy; npm's script, not its shim");
   }
 
   // 5 where a server's chat runs, from the processes above it (command lines
@@ -193,6 +211,29 @@ try {
     assert.equal(desktopHostOf("another", "local_s-1"), false);
     delete process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR;
     console.log("platform 5b Desktop session record: none, then partial, then match once complete");
+  }
+
+  // 6 a file found upward: from the nearest folder that exists, parts not
+  // made yet holding nothing; through a link whose target is gone, where it
+  // really is isn't known: it throws instead of looking above the link
+  {
+    const proj = path.join(root, "proj6");
+    touch("proj6", "AGENTS.md");
+    assert.equal(foundAbove(path.join(proj, "not", "made", "yet"), ["AGENTS.md"]), fs.realpathSync.native(path.join(proj, "AGENTS.md")));
+    const target = path.join(root, "target6");
+    fs.mkdirSync(target);
+    const link = path.join(proj, "link");
+    let linked = true;
+    try {
+      fs.symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+    } catch {
+      linked = false; // links not allowed here
+    }
+    if (linked) {
+      fs.rmSync(target, { recursive: true });
+      assert.throws(() => foundAbove(path.join(link, "data", "runs"), ["AGENTS.md"]), /link whose target isn't there/);
+      console.log("platform 6 found upward from the nearest folder there; a link whose target is gone throws");
+    } else console.log("platform 6 found upward from the nearest folder there (links can't be made here: that part skipped)");
   }
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

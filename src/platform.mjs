@@ -71,11 +71,29 @@ export const onPath = (name) => allOnPath(name).next().value ?? null;
 // The first of `names` in a folder or any folder above it, as a path, or
 // null. The folders are the real ones (links and junctions followed), from
 // the nearest one that exists: parts not made yet hold nothing.
+// Only "not there" (ENOENT, ENOTDIR) counts as absence; anything else (no
+// permission, a link whose target is gone, so whose real place isn't known, a
+// drive that isn't there) throws: what is above it isn't known.
 export function foundAbove(start, names) {
+  // its stat (links followed or not), or null when it isn't there
+  const statOf = (p, stat) => {
+    try {
+      return stat(p);
+    } catch (e) {
+      if (e.code === "ENOENT" || e.code === "ENOTDIR") return null;
+      throw new Error(`can't check ${p} (${e.code ?? e.message})`);
+    }
+  };
+  // true, false (not there), or throws
+  const there = (p) => {
+    if (statOf(p, fs.statSync)) return true;
+    if (statOf(p, fs.lstatSync)) throw new Error(`${p} is a link whose target isn't there`);
+    return false;
+  };
   let d = path.resolve(start);
-  while (!fs.existsSync(d) && path.dirname(d) !== d) d = path.dirname(d);
+  while (!there(d) && path.dirname(d) !== d) d = path.dirname(d);
   for (d = fs.realpathSync.native(d); ; d = path.dirname(d)) {
-    const found = names.map((n) => path.join(d, n)).find((p) => fs.existsSync(p));
+    const found = names.map((n) => path.join(d, n)).find(there);
     if (found) return found;
     if (path.dirname(d) === d) return null;
   }
@@ -104,13 +122,15 @@ function newestIn(root, depth, file) {
 
 const firstExisting = (paths) => paths.find((p) => p && fs.existsSync(p)) ?? null;
 
-// Claude Code CLI: a standalone install, or the copy bundled with Claude
-// Desktop (<version>/<hash>/claude.exe on Windows, .../claude.app on macOS)
+// Claude Code CLI: one on PATH (npm's, as its script), the standalone
+// install's (~/.local/bin, which an app started from the desktop may not have
+// on PATH), or the copy bundled with Claude Desktop (<version>/<hash>/claude.exe
+// on Windows, .../claude.app on macOS). Started with commandOf.
 export function findClaudeCli() {
   if (process.env.AGENT_REVIEW_BRIDGE_CLAUDE_BIN) return process.env.AGENT_REVIEW_BRIDGE_CLAUDE_BIN;
   const bundled = IS_WIN ? path.join(winAppData(), "Claude", "claude-code") : IS_MAC ? path.join(macAppSupport, "Claude", "claude-code") : null;
   const file = IS_MAC ? path.join("claude.app", "Contents", "MacOS", "claude") : exe("claude");
-  return onPath("claude") ?? (bundled && newestIn(bundled, 2, file)) ?? process.env.CLAUDE_CODE_EXECPATH ?? null;
+  return startableOnPath("claude") ?? firstExisting([path.join(home, ".local", "bin", exe("claude"))]) ?? (bundled && newestIn(bundled, 2, file)) ?? process.env.CLAUDE_CODE_EXECPATH ?? null;
 }
 
 // Google's Antigravity CLI, for Gemini reviewers (see headless.mjs). An app
@@ -131,24 +151,30 @@ export function locateCodexCli() {
   if (process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN) return { path: process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN, source: "override" };
   const app = desktopCodex();
   if (app) return { path: app, source: "app" };
-  // (one that can't be started, such as another package manager's shim on
-  // Windows or a file without the exec permission, doesn't hide one later on
-  // PATH)
-  for (const bin of allOnPath("codex")) {
-    const found = npmShimScript(bin);
-    if (found) return { path: found, source: "path" };
-  }
-  return null;
+  const found = startableOnPath("codex");
+  return found ? { path: found, source: "path" } : null;
 }
 
 // npm installs a CLI on Windows as a .cmd shim, which can't be started without
 // a shell (spawn fails with EINVAL; measured with @openai/codex 0.174): the
 // package's own script, which the shim runs with node, is used instead (see
-// commandOf). Anything else is left as it is.
-function npmShimScript(bin) {
+// commandOf). Anything else is left as it is. What each package's shim runs,
+// as its package declares it (npm view <package> bin, December 2026): Claude
+// Code's is a native claude.exe now (2.1.337), its cli.js before (2.0).
+const NPM_SCRIPTS = { codex: [["@openai", "codex", "bin", "codex.js"]], claude: [["@anthropic-ai", "claude-code", "bin", "claude.exe"], ["@anthropic-ai", "claude-code", "cli.js"]] };
+function npmShimScript(bin, name) {
   if (!bin || !IS_WIN || !/\.(cmd|bat)$/i.test(bin)) return bin;
-  const js = path.join(path.dirname(bin), "node_modules", "@openai", "codex", "bin", "codex.js");
-  return fs.existsSync(js) ? js : null;
+  return firstExisting(NPM_SCRIPTS[name].map((parts) => path.join(path.dirname(bin), "node_modules", ...parts)));
+}
+
+// The first file a command name finds on PATH that can be started: one that
+// can't (another package manager's shim, say) doesn't hide one later on PATH
+function startableOnPath(name) {
+  for (const bin of allOnPath(name)) {
+    const found = npmShimScript(bin, name);
+    if (found) return found;
+  }
+  return null;
 }
 
 // How to start a CLI: a script with this node, anything else as it is

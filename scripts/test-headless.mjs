@@ -308,6 +308,30 @@ console.log("1a a Gemini reviewer's should_fix items reach the requester; answer
   fs.mkdirSync(path.join(dir, "runs", "gone-half"));
   await until(() => runDirs().length === 0, 10_000, "for left run folders to go");
   console.log("7 the owner gone before the run started, right after, or while it ran: run once, the next owner takes the answer; a run given up never starts late");
+
+  // 7a patch files with no run folder at all (a review that stopped before
+  // any run): an old one no review has goes; an open review's, and one still
+  // waiting for its review's link, stay
+  {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-headless-patches-"));
+    const patch = (name) => path.join(d, "patches", name);
+    const hourAgo = new Date(Date.now() - 60 * 60_000);
+    for (const name of ["orphan", "open", "fresh"]) {
+      fs.mkdirSync(patch(name), { recursive: true });
+      fs.writeFileSync(path.join(patch(name), "1-x.patch"), "diff\n");
+      if (name !== "fresh") fs.utimesSync(patch(name), hourAgo, hourAgo);
+    }
+    const make = `await b.call("link_create", { primary: { app: "claude", id: "c" }, advisor: { app: "openai", id: "t" }, request: "Review.", patch: "open" })`;
+    const wait = `for (let i = 0; i < 200 && fs.existsSync(${JSON.stringify(patch("orphan"))}); i++) { await b.call("ping"); await sleep(50); }`;
+    const r = owner(d, `${make}; ${wait}`, { AGENT_REVIEW_BRIDGE_TEST_PATCH_GRACE: "600000" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(!fs.existsSync(path.join(d, "runs")), "no run folder");
+    assert.ok(!fs.existsSync(patch("orphan")), "an old one no review has goes");
+    assert.ok(fs.existsSync(patch("open")), "an open review's stays, however old");
+    assert.ok(fs.existsSync(patch("fresh")), "one within its grace stays");
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    console.log("7a with no run folder: an old orphan patch goes, an open review's and a fresh one stay");
+  }
 }
 
 // 8. models: a slug or name in full, the model with the effort apart (high
@@ -445,6 +469,17 @@ console.log("1a a Gemini reviewer's should_fix items reach the requester; answer
   await answerTo(group.is.id);
   assert.ok(whole(ran().at(-1)), "in also");
   assert.ok(runs().at(-1).prompt.includes(ran().at(-1).patches[0].path), "the other reviewer's request names it too");
+  // its next round refused after its patch files were written (Claude Code
+  // can't run now): they go with the request at once, an open review's stay
+  const patches = () => (fs.existsSync(path.join(dir, "patches")) ? fs.readdirSync(path.join(dir, "patches")).sort() : []);
+  const before = patches();
+  const noHistory = new Client({ name: "headless-claude-code-no-history", version: "0" });
+  await noHistory.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve(import.meta.dirname, "../src/server.mjs"), "--side", "openai"], env: { ...process.env, CLAUDE_CODE_SKIP_PROMPT_HISTORY: "1" }, stderr: "ignore" }));
+  const refused = await noHistory.callTool({ name: "bridge_review", arguments: { round_of: group.is.id, request: "Again.", paths: [repo] }, _meta });
+  assert.match(refused.content.map((x) => x.text).join("\n"), /^Nothing was sent: Claude reviews need sessions they can resume, and CLAUDE_CODE_SKIP_PROMPT_HISTORY/);
+  assert.ok(patches().every((p) => before.includes(p)), "its patch files gone");
+  assert.ok(Object.values(state().links).every((l) => !l.active || !l.patch || patches().includes(l.patch)), "an open review's kept");
+  await noHistory.close();
   fs.writeFileSync(path.join(dir, "fake-claude.json"), JSON.stringify({ decision: "approved" }));
   const next = await tool("bridge_review", { round_of: group.is.id, request: "Fixed.", paths: [repo] });
   await answerTo(next.is.id);
@@ -459,12 +494,58 @@ console.log("1a a Gemini reviewer's should_fix items reach the requester; answer
   const every = await tool("bridge_auto", { on: true, reviewer: "claude-code", every_turn: true, paths: [repo] });
   assert.match(every.text, /^Nothing changed: Claude Code, run by the bridge, has no shell/);
   assert.ok(!state().auto?.["openai:gpt-cc"]?.on);
+  // the broker refuses it too, from any caller
+  await assert.rejects(call("auto_set", { endpoint: { app: "openai", id: "gpt-cc-direct" }, on: true, everyTurn: true, reviewer: { app: "claude-code", id: "cc-direct" } }), /can't review every turn/);
   // closed reviews: their patch files go
   await until(() => !fs.existsSync(path.join(dir, "patches")) || fs.readdirSync(path.join(dir, "patches")).length === 0, 15_000, "for the patch files to go");
   delete process.env.CLAUDE_CODE_SESSION_ID;
   await c.close();
   fs.rmSync(repo, { recursive: true, force: true });
   console.log("10 Claude Code run by the bridge: the whole changes as patch files as the main reviewer, in also and the next round; no outer session variables; not every turn; files gone after");
+}
+
+// 11. Codex run by the bridge (fake-codex.mjs), over MCP: its answer taken
+// through an error it recovered from, read-only settings and git's
+// safe.directory given, no patch file (it has a shell), the same thread
+// resumed for the next round
+{
+  const codexHome = path.join(dir, "codex-home");
+  fs.mkdirSync(codexHome);
+  fs.writeFileSync(path.join(codexHome, "config.toml"), '[windows]\nsandbox = "elevated"\n');
+  Object.assign(process.env, { CODEX_HOME: codexHome, AGENT_REVIEW_BRIDGE_CODEX_BIN: path.resolve(import.meta.dirname, "fake-codex.mjs") });
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-headless-repo-"));
+  execFileSync("git", ["-C", repo, "init", "-q"]);
+  fs.writeFileSync(path.join(repo, "b.js"), "new\n");
+  const c = new Client({ name: "headless-codex", version: "0" });
+  await c.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve(import.meta.dirname, "../src/server.mjs"), "--side", "openai"], env: process.env, stderr: "ignore" }));
+  const _meta = { threadId: "gpt-cx", sessionId: "gpt-cx" };
+  const tool = async (name, args) => {
+    const r = await c.callTool({ name, arguments: args, _meta });
+    return { text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent };
+  };
+  const ran = () => (fs.existsSync(path.join(dir, "fake-codex.log")) ? fs.readFileSync(path.join(dir, "fake-codex.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+  fs.writeFileSync(path.join(dir, "fake-codex.json"), JSON.stringify({ decision: "changes_requested" }));
+  const one = await tool("bridge_review", { reviewer: "codex", model: "gpt-x", effort: "high", request: "Check the Codex way.", paths: [repo] });
+  assert.match(one.text, /sent to the Codex reviewer \(gpt-x; effort high\), which the bridge runs/);
+  const first = await answerTo(one.is.id);
+  assert.equal(first.decision, "changes_requested", "the answer, past the reconnect notice");
+  let run = ran().at(-1);
+  assert.equal(run.args[0], "exec");
+  assert.ok(run.args.includes("--ignore-user-config") && run.args.includes('sandbox_mode="read-only"'));
+  assert.equal(run.args[run.args.indexOf("-m") + 1], "gpt-x");
+  assert.deepEqual(run.gitConfig, { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" });
+  assert.ok(run.prompt.includes("Check the Codex way.") && run.prompt.includes("plain shell commands"));
+  assert.equal(state().links[one.is.id].patch, undefined, "it has a shell: no patch file");
+  fs.writeFileSync(path.join(dir, "fake-codex.json"), JSON.stringify({ decision: "approved" }));
+  const next = await tool("bridge_review", { round_of: one.is.id, request: "Fixed.", paths: [repo] });
+  assert.equal((await answerTo(next.is.id)).decision, "approved");
+  run = ran().at(-1);
+  assert.equal(run.resumed, ran().at(-2).thread, "the same thread resumed");
+  assert.equal(run.args[1], "resume");
+  await c.close();
+  for (const k of ["CODEX_HOME", "AGENT_REVIEW_BRIDGE_CODEX_BIN"]) delete process.env[k];
+  fs.rmSync(repo, { recursive: true, force: true });
+  console.log("11 Codex run by the bridge: its answer past a recovered error, read-only settings and safe.directory, no patch file, the thread resumed");
 }
 
 await until(() => runDirs().length === 0, 10_000, "for every run folder to go");

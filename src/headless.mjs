@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
-import { promisify } from "node:util";
+import { promisify, stripVTControlCharacters } from "node:util";
 import { findAgyCli, findCodexCli, findClaudeCli, commandOf, codexHome, dataDir, foundAbove, IS_WIN } from "./platform.mjs";
 import { readConfig } from "./config.mjs";
 import { resumeCommand } from "./shell.mjs";
@@ -29,10 +29,14 @@ export { commandOf };
 
 // The environment one run's command gets: the bridge's own, with what its
 // entry's prepare() asks: `drop` names (a name ending in "_" drops every
-// name it starts), `set` adds. The bridge's own environment is never changed.
-export function runEnv({ set = {}, drop = [] } = {}, base = process.env) {
-  const dropped = (k) => drop.some((d) => (d.endsWith("_") ? k.toUpperCase().startsWith(d) : k.toUpperCase() === d));
-  return { ...Object.fromEntries(Object.entries(base).filter(([k]) => !dropped(k))), ...set };
+// name it starts) except those `keep` names the same way, `set` adds. Names
+// are compared in any case; on Windows, where a name is one in any case, a
+// name `set` gives replaces the same one in another case. The bridge's own
+// environment is never changed.
+export function runEnv({ set = {}, drop = [], keep = [] } = {}, base = process.env) {
+  const named = (k, names) => names.some((d) => (d.endsWith("_") ? k.toUpperCase().startsWith(d.toUpperCase()) : k.toUpperCase() === d.toUpperCase()));
+  const replaced = (k) => IS_WIN && named(k, Object.keys(set));
+  return { ...Object.fromEntries(Object.entries(base).filter(([k]) => (!named(k, drop) || named(k, keep)) && !replaced(k))), ...set };
 }
 
 // The answer's shape. `request_id` has one possible value, made for one run:
@@ -115,24 +119,39 @@ const jsonLines = (out) =>
     }
   });
 
-// A command checked once per binary: its help must list every flag the
-// bridge relies on (an older one may lack some, and run with less isolation
-// than asked for). null when it does, else what is missing.
+// A command checked once per binary as it is (one updated in place is
+// checked again): its help must list every flag the bridge relies on (an
+// older one may lack some, and run with less isolation than asked for), each
+// as a whole word, its colours (a CLI forced to print them) aside. null when
+// it does, else what is missing. No help that can be trusted (it couldn't
+// start, took too long, ended with an error, or printed nothing) proves
+// nothing: said as that, and not kept, so the next review checks again.
 const helpChecked = new Map();
+// (a flag is letters and dashes: nothing in it to escape)
+const listed = (help, flag) => new RegExp(`(^|[\\s,\\[(])${flag}(?![\\w-])`, "m").test(help);
 function lacks(name, bin, helpArgs, flags) {
-  const key = `${bin}\0${helpArgs.join(" ")}`;
-  if (!helpChecked.has(key)) {
-    let help = "";
-    try {
-      const [cmd, args] = commandOf(bin, helpArgs);
-      help = execFileSync(cmd, args, { encoding: "utf8", timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-    } catch (e) {
-      help = `${e.stdout ?? ""}`;
-    }
-    const missing = flags.filter((f) => !help.includes(f));
-    helpChecked.set(key, missing.length ? `${name} at ${bin} doesn't support ${missing.join(", ")}, which the bridge needs to run it read-only. The user has to update it.` : null);
+  let file = null;
+  try {
+    file = fs.statSync(bin);
+  } catch {
+    // run as it is named: its own error says what's wrong
   }
-  return helpChecked.get(key);
+  const key = [bin, helpArgs.join(" "), file?.mtimeMs, file?.size].join("\0");
+  if (helpChecked.has(key)) return helpChecked.get(key);
+  let help = "";
+  let failed = null;
+  try {
+    const [cmd, args] = commandOf(bin, helpArgs);
+    help = stripVTControlCharacters(execFileSync(cmd, args, { encoding: "utf8", timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }));
+  } catch (e) {
+    // (what a help that failed printed isn't taken as its flags)
+    failed = e.code ?? e.signal ?? (e.status != null ? `exit code ${e.status}` : String(e.message || e).split("\n")[0]);
+  }
+  if (failed || !help.trim()) return `${name} at ${bin} couldn't be checked: its \`${helpArgs.join(" ")}\` ${failed ? `failed (${failed})` : "printed no help"}. Try again; if it keeps happening, the user can run it in a terminal to see why.`;
+  const missing = flags.filter((f) => !listed(help, f));
+  const result = missing.length ? `${name} at ${bin} doesn't support ${missing.join(", ")}, which the bridge needs to run it read-only. The user has to update it.` : null;
+  helpChecked.set(key, result);
+  return result;
 }
 
 // The folder runs start in has no project of its own, but it could be inside
@@ -142,9 +161,18 @@ function lacks(name, bin, helpArgs, flags) {
 // or that a CLI reads from a parent folder (AGENTS.md, CLAUDE.md). A .codex or
 // .claude folder alone (the user's own, in a home folder) is no project.
 const PROJECT_FILES = [".git", ".mcp.json", "AGENTS.md", "CLAUDE.md"];
+// (A home folder that is a project itself, its dotfiles in git or with its
+// own AGENTS.md or CLAUDE.md, has the default data folder inside it: refused
+// too. So is a folder where it can't be told.)
 const insideProject = (name) => {
-  const found = foundAbove(RUN_CWD(), PROJECT_FILES);
-  return found && `${name} reviews start in ${RUN_CWD()}, which is inside a project (${found}), whose settings or instructions could load. Move the bridge's data folder out of it (AGENT_REVIEW_BRIDGE_DIR).`;
+  const move = "Move the bridge's data folder (AGENT_REVIEW_BRIDGE_DIR) to a folder outside any project.";
+  let found;
+  try {
+    found = foundAbove(RUN_CWD(), PROJECT_FILES);
+  } catch (e) {
+    return `${name} reviews start in ${RUN_CWD()}, and whether that is inside a project couldn't be checked (${e.code ?? e.message}). ${move}`;
+  }
+  return found && `${name} reviews start in ${RUN_CWD()}, which is inside a project (${found}), whose settings or instructions could load. ${move}`;
 };
 
 // The command one of these entries runs, or why it can't: { bin } or { error }
@@ -166,8 +194,19 @@ function windowsSandbox() {
   } catch {
     // none: as not set up
   }
-  const section = text.match(/^\[windows\][^\S\n]*$([\s\S]*?)(?=^\[|(?![\s\S]))/m)?.[1] ?? "";
-  const value = section.match(/^\s*sandbox\s*=\s*["']([^"']*)["']/m)?.[1];
+  // its [windows] table's sandbox, or a dotted windows.sandbox outside any
+  // table (comments and indentation aside; the last one set wins). Every
+  // header starts another table, an array's [[x]] too (whose keys are never
+  // the [windows] table's)
+  let table = "";
+  let value;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.replace(/(^|\s)#.*$/, "").trim();
+    const head = /^(\[\[?)\s*([^\]]*?)\s*\]\]?$/.exec(line);
+    if (head) table = head[1] === "[[" ? `[[${head[2]}]]` : head[2];
+    const kv = !head && /^([\w.-]+)\s*=\s*(["'])([^"']*)\2$/.exec(line);
+    if (kv && [table, kv[1]].filter(Boolean).join(".") === "windows.sandbox") value = kv[3];
+  }
   if (WINDOWS_SANDBOXES.includes(value)) return { value };
   return {
     error: `Codex reviews on Windows need Codex's own Windows sandbox, which ${value ? `is set to "${value}" in ${path.join(codexHome(), "config.toml")}, a value the bridge doesn't know` : "isn't set up"}. The user has to set it up in Codex first (it writes [windows] sandbox = "elevated" or "unelevated" to that file).`,
@@ -180,10 +219,39 @@ const CODEX_OFF = ["apps", "plugins", "hooks", "browser_use", "computer_use", "i
 // the flags its isolation relies on (checked in its help, see lacks)
 const CODEX_FLAGS = ["--ignore-user-config", "--ignore-rules", "--skip-git-repo-check", "--output-schema", "--disable", "--json"];
 const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-const CODEX_EFFORTS =["low", "medium", "high", "xhigh", "max", "ultra"];
+const CODEX_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 // what Claude Code is given: its file reading tools only (its write sandbox
 // isn't active on every machine, measured on Windows; see the notes)
 const CLAUDE_TOOLS = "Read,Grep,Glob";
+// the variables of the user's own Claude Code setup, kept when the session's
+// CLAUDE_CODE_* ones are left out (as Claude Code's documentation names
+// them, December 2026): the provider, every one of them (USE_*, so a new one
+// isn't lost either) and the auth steps it skips, the account, TLS and the
+// proxy, the traffic the user turned off, a gateway's needs (structured
+// outputs off included: a --json-schema answer still arrives, measured with
+// 2.1.337), the output and thinking limits, its temp folder, and on Windows
+// Git Bash. (Names outside CLAUDE_CODE_*, TMPDIR and MAX_THINKING_TOKENS
+// among them, aren't left out at all.)
+const CLAUDE_USER_ENV = [
+  ...["CLAUDE_CODE_USE_", "CLAUDE_CODE_AWS_CHAIN_RESOLVE_TIMEOUT_MS", "CLAUDE_CODE_SKIP_AWS_CRED_CACHE"],
+  ...["CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_SKIP_FOUNDRY_AUTH", "CLAUDE_CODE_SKIP_MANTLE_AUTH"],
+  ...["CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH", "CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH"],
+  ...["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES", "CLAUDE_CODE_API_KEY_HELPER_TTL_MS"],
+  ...["CLAUDE_CODE_CERT_STORE", "CLAUDE_CODE_CLIENT_CERT", "CLAUDE_CODE_CLIENT_KEY", "CLAUDE_CODE_CLIENT_KEY_PASSPHRASE", "CLAUDE_CODE_DISABLE_MTLS_RELOAD_ON_STALE_CONNECTION"],
+  ...["CLAUDE_CODE_PROXY_RESOLVES_HOSTS", "CLAUDE_CODE_DISABLE_PROXY_SCHEME_REPAIR", "CLAUDE_CODE_GZIP_REQUEST_BODIES", "CLAUDE_CODE_DISABLE_RESPONSE_COMPRESSION"],
+  ...["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS", "CLAUDE_CODE_DISABLE_STRUCTURED_OUTPUTS"],
+  ...["CLAUDE_CODE_GATEWAY_HINT_HEADERS", "CLAUDE_CODE_EXTRA_BODY", "CLAUDE_CODE_MAX_RETRIES"],
+  ...["CLAUDE_CODE_MAX_OUTPUT_TOKENS", "CLAUDE_CODE_DISABLE_THINKING", "CLAUDE_CODE_TMPDIR", "CLAUDE_CODE_GIT_BASH_PATH"],
+];
+// The user's "write nothing of my conversations to disk" (its sessions can't
+// be resumed then, and a review's next round resumes its session): refused
+// rather than kept or left out unsaid. Off as Claude Code reads a switch
+// (any case): off, or not set, it is left out with the session's own, which
+// is the same as off.
+const CLAUDE_NO_HISTORY = "CLAUDE_CODE_SKIP_PROMPT_HISTORY";
+const switchedOn = (v) => ["1", "true", "yes", "on"].includes(String(v ?? "").trim().toLowerCase());
+const historyOff = (name) =>
+  switchedOn(process.env[CLAUDE_NO_HISTORY]) ? `${name} reviews need sessions they can resume, and ${CLAUDE_NO_HISTORY} (set in the bridge's environment) turns that off: Claude Code doesn't save the session then. The user has to unset it for the bridge (or set it to 0) to use Claude reviews.` : null;
 const CLAUDE_FLAGS = ["--safe-mode", "--strict-mcp-config", "--json-schema", "--permission-prompts", "--tools", "--allowedTools"];
 
 // The model as given (the command says if it doesn't have it), and an effort
@@ -288,7 +356,7 @@ export const HEADLESS = {
     find: findCodexCli,
     missing: "Codex reviews run by the bridge need the Codex CLI (codex), which wasn't found (ChatGPT Desktop's own, or one on PATH; AGENT_REVIEW_BRIDGE_CODEX_BIN names it elsewhere).",
     check: (bin) => lacks("The Codex CLI", bin, ["exec", "--help"], CODEX_FLAGS) ?? (IS_WIN ? windowsSandbox().error : null) ?? insideProject("Codex") ?? null,
-    open: (conversation) => `codex resume ${conversation}`,
+    open: (conversation) => resumeCommand(["codex", "resume"], conversation),
     pick: pickAs("Codex", CODEX_EFFORTS),
     // nothing it starts with depends on a setting: always resumed
     setup: () => "read-only",
@@ -299,6 +367,9 @@ export const HEADLESS = {
     // fails the step instead). A resumed conversation is given all of it
     // again: a resume takes no -s, so the sandbox is set by name.
     prepare(dir, { prompt, answerId, model, effort, conversation }) {
+      // (read once, as it is now: what check() read a moment ago may have changed)
+      const sandbox = IS_WIN ? windowsSandbox() : null;
+      if (sandbox?.error) throw new Error(sandbox.error);
       runFile(dir, "stdin", `${prompt}\n\n${howToAnswer()}`);
       const setting = (k, v) => ["-c", `${k}=${v}`];
       return {
@@ -311,7 +382,7 @@ export const HEADLESS = {
           ...setting("web_search", '"disabled"'),
           // no AGENTS.md, from a git project its folder may be inside (measured: it loads otherwise)
           ...setting("project_doc_max_bytes", "0"),
-          ...(IS_WIN ? setting("windows.sandbox", `"${windowsSandbox().value}"`) : []),
+          ...(sandbox ? setting("windows.sandbox", `"${sandbox.value}"`) : []),
           ...CODEX_OFF.flatMap((f) => ["--disable", f]),
           ...["--output-schema", runFile(dir, "schema.json", JSON.stringify(strict(schema(answerId))))],
           ...(model ? ["-m", model] : []),
@@ -324,15 +395,22 @@ export const HEADLESS = {
         env: { set: { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" } },
       };
     },
-    // the thread id comes first; the answer is the last agent message, as JSON
+    // the thread id comes first; the answer is the last agent message, as
+    // JSON. A failed turn has none, whatever came before; an error notice
+    // alone (a reconnect it recovered from) doesn't undo an answer, and is
+    // what's said when there is none (a failed turn's own message first, an
+    // empty one doesn't hide the error before it).
     read(out, err, answerId) {
       let conversation = null;
       let text = null;
-      let failed = null;
+      let turnFailed = false;
+      let failure = null;
+      let lastError = null;
       for (const e of jsonLines(out)) {
         if (e?.type === "thread.started" && typeof e.thread_id === "string") conversation ??= e.thread_id;
         if (e?.type === "item.completed" && e.item?.type === "agent_message") text = e.item.text;
-        if (e?.type === "turn.failed" || e?.type === "error") failed = e.error?.message ?? e.message ?? failed;
+        if (e?.type === "turn.failed") (turnFailed = true), (failure = e.error?.message || e.message || null);
+        if (e?.type === "error") lastError = e.message || e.error?.message || lastError;
       }
       let answer = null;
       try {
@@ -340,14 +418,14 @@ export const HEADLESS = {
       } catch {
         // not the structured answer
       }
-      return taken(conversation, failed ? null : answer, answerId, failed || err);
+      return taken(conversation, turnFailed ? null : answer, answerId, turnFailed ? failure || lastError || "its turn failed" : lastError || err);
     },
   },
   "claude-code": {
     name: "Claude Code",
     find: findClaudeCli,
     missing: "Claude reviews run by the bridge need the Claude Code CLI (claude), which wasn't found (on PATH, or the copy Claude Desktop installs; AGENT_REVIEW_BRIDGE_CLAUDE_BIN names it elsewhere).",
-    check: (bin) => lacks("The Claude Code CLI", bin, ["--help"], CLAUDE_FLAGS) ?? insideProject("Claude") ?? null,
+    check: (bin) => historyOff("Claude") ?? lacks("The Claude Code CLI", bin, ["--help"], CLAUDE_FLAGS) ?? insideProject("Claude") ?? null,
     // its sessions are kept by folder: opened from the one it runs in
     open: (conversation) => resumeCommand(["claude", "--resume"], conversation, RUN_CWD()),
     pick: pickAs("Claude Code", EFFORTS),
@@ -358,7 +436,8 @@ export const HEADLESS = {
     // plugins, hooks or MCP servers of the user's or a project's; an
     // administrator's managed settings still apply), with its file reading
     // tools only and nothing to approve (anything else is denied). The
-    // variables of the Claude Code session the bridge runs in are left out.
+    // variables of the Claude Code session the bridge runs in are left out
+    // (they make it a part of that session), but not the user's own setup.
     prepare(dir, { prompt, answerId, model, effort, conversation }) {
       runFile(dir, "stdin", `${prompt}\n\n${howToAnswer({ shell: false })}`);
       return {
@@ -371,12 +450,15 @@ export const HEADLESS = {
           ...(effort ? ["--effort", effort] : []),
           ...(conversation ? ["--resume", conversation] : []),
         ],
-        env: { drop: ["CLAUDECODE", "CLAUDE_CODE_"] },
+        env: { drop: ["CLAUDECODE", "CLAUDE_CODE_"], keep: CLAUDE_USER_ENV },
       };
     },
     read(out, err, answerId) {
       const r = jsonLines(out).findLast((e) => e?.type === "result") ?? null;
-      return taken(typeof r?.session_id === "string" ? r.session_id : null, r && !r.is_error ? r.structured_output : null, answerId, (r?.is_error && r.result) || err);
+      // why there's no answer: its error, else how it ended (a subtype other
+      // than success, with its errors), else what it wrote to stderr
+      const ended = r?.subtype && r.subtype !== "success" && [r.subtype, ...(Array.isArray(r.errors) ? r.errors.map(String) : [])].join(": ");
+      return taken(typeof r?.session_id === "string" ? r.session_id : null, r && !r.is_error ? r.structured_output : null, answerId, (r?.is_error && r.result) || ended || err);
     },
   },
 };

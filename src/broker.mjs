@@ -189,6 +189,12 @@ function runFault(when) {
   if (process.env.AGENT_REVIEW_BRIDGE_TEST_RUN_DIES === when) process.exit(9);
 }
 const GIVEN_UP = "given up"; // in a run's claim: an owner took it, nothing was started
+// A reviewer with no shell gets a review's changes as patch files, which a
+// turn's review doesn't come with: it can't review every turn (bridge_auto
+// refuses it first; this holds for any caller)
+const noTurnReviews = (e) => {
+  if (HEADLESS[e?.app]?.patchFile) throw new Error(`${HEADLESS[e.app].name}, run by the bridge, has no shell to see a turn's changes with, so it can't review every turn`);
+};
 const onlyReviews = (e) => `the ${HEADLESS[e.app].name} reviewer only answers review requests, not messages: put it in the next round (bridge_review)`;
 function pidAlive(pid) {
   try {
@@ -1167,9 +1173,12 @@ class BrokerState {
 
   // Run folders whose outcome is in state.json, and any left behind. Moved
   // away first, in one step: a process that is late to start must not find its
-  // folder there with the claim already deleted
+  // folder there with the claim already deleted. (Patch files too, with or
+  // without runs: a review can write them and stop before any run.)
   dropRuns() {
-    if (this.unsaved || this.stateWait || !fs.existsSync(RUNS_DIR)) return;
+    if (this.unsaved || this.stateWait) return;
+    this.dropPatches();
+    if (!fs.existsSync(RUNS_DIR)) return;
     const open = new Set(this.s.messages.filter((m) => m.run && !m.run.done).map((m) => m.run.attempt));
     for (const name of fs.readdirSync(RUNS_DIR))
       if (name !== "work" && !open.has(name))
@@ -1180,7 +1189,6 @@ class BrokerState {
         } catch {
           // in use (Windows): next time
         }
-    this.dropPatches();
   }
 
   // The patch files of reviews no longer open (see request.mjs). One just
@@ -1592,6 +1600,7 @@ class BrokerState {
     // reviews the agent asks for, until runJobs sends a turn to several
     if (on && (everyTurn ?? prevOn?.everyTurn) && (extra ?? prevOn?.extra ?? []).length)
       throw new Error("extra reviewers work with the reviews the agent asks for, not with every turn reviewed on its own");
+    if (on && (everyTurn ?? prevOn?.everyTurn)) noTurnReviews(reviewer !== undefined ? reviewer : reviewerOf(prevOn));
     // one chat can't take two of its reviewer places
     if (on) {
       const all = [reviewer !== undefined ? reviewer : reviewerOf(prevOn), ...(extra ?? prevOn?.extra ?? []).map((x) => x.endpoint)].filter(Boolean);
@@ -1664,6 +1673,7 @@ class BrokerState {
     const entry = this.s.auto?.[autoKey(endpoint)];
     if (!entry?.on) return { ok: true };
     if (vacant && reviewerOf(entry)) return { ok: true, stale: true };
+    if (entry.everyTurn) noTurnReviews(reviewer);
     entry.reviewer = reviewer;
     this.bumpAuto(autoKey(endpoint));
     this.unpark(entry);

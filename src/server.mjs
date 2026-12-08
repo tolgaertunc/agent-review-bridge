@@ -17,7 +17,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { call, keepOwner, SIDES, HOST_ID, nextStep, chatName, NO_GROUP_EVERY_TURN, CLAUDE_WHERE } from "./broker.mjs";
-import { reviewRequest } from "./request.mjs";
+import { reviewRequest, removePatches } from "./request.mjs";
 import { identify, endpointOf } from "./caller.mjs";
 import { pathInfo, fingerprint } from "./git.mjs";
 import { AUTO_RULES, AUTO_RULES_EVERY, reviewerOf } from "./auto.mjs";
@@ -670,114 +670,128 @@ server.registerTool(
     // a reviewer among them with no shell gets the complete changes as patch
     // files, kept while the review is open (see the broker's dropRuns)
     const patch = targets.some((t) => HEADLESS[t.app]?.patchFile) ? crypto.randomUUID() : null;
-    const req = reviewRequest({ side: SIDE, request, plan, paths, folder, includeDiff: include_diff, auto, previous: round?.previous, each: round?.group?.map((g) => g.previous), patchDir: patch && patchDir(patch) });
-    if (req.error) return text(req.error);
-    const reqs = Object.fromEntries((round?.group ?? []).map((g, i) => [g.roundOf, req.texts[i]]));
-    // what an approval covers, and the patch files that go with the request
-    const covers = { reqPaths: req.reqPaths, askedPaths, ...(patch && { patch }) };
-    // 3. The reviewers' apps open and able to answer; checked before a round is used up
-    const gate = {};
-    for (const t of targets) {
-      const stop = await reach(t, { open, remember, gate });
-      if (stop) return stop;
-    }
-    if (targets.some((t) => t.app === "openai")) {
-      const stop = await chatgptBlocked();
-      if (stop) return stop;
-    }
-    const busy = await sentNote(target);
-    // 4. Sent
-    if (round?.group) {
-      const r = await call("link_continue", { primary, ...gate, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, threadId: thread_id, ...covers });
-      return withRules(
-        `Round ${r.round} (${r.group.map((g) => `${g.id}, the ${chatName(g.advisor)}${g.retry ? ", a retry" : ""}`).join("; ")}) sent to all ${r.group.length} reviewers of ${round_of}: ` +
-          `it's approved only once all approve, and their answers arrive together as one result, as a new turn.${await codexNotes(r.group.map((g) => g.advisor))} ${WAIT}`,
-        r,
+    // until a broker call takes them for a link, they are this request's
+    // alone: gone with it when it stops early or fails (a call that failed
+    // may have made its link: the broker drops them once no open review has them)
+    let handed = false;
+    const handOver = async (op, args) => {
+      handed = true;
+      const r = await call(op, args);
+      if (r?.stale) handed = false; // refused: no link has them
+      return r;
+    };
+    try {
+      const req = reviewRequest({ side: SIDE, request, plan, paths, folder, includeDiff: include_diff, auto, previous: round?.previous, each: round?.group?.map((g) => g.previous), patchDir: patch && patchDir(patch) });
+      if (req.error) return text(req.error);
+      const reqs = Object.fromEntries((round?.group ?? []).map((g, i) => [g.roundOf, req.texts[i]]));
+      // what an approval covers, and the patch files that go with the request
+      const covers = { reqPaths: req.reqPaths, askedPaths, ...(patch && { patch }) };
+      // 3. The reviewers' apps open and able to answer; checked before a round is used up
+      const gate = {};
+      for (const t of targets) {
+        const stop = await reach(t, { open, remember, gate });
+        if (stop) return stop;
+      }
+      if (targets.some((t) => t.app === "openai")) {
+        const stop = await chatgptBlocked();
+        if (stop) return stop;
+      }
+      const busy = await sentNote(target);
+      // 4. Sent
+      if (round?.group) {
+        const r = await handOver("link_continue", { primary, ...gate, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, threadId: thread_id, ...covers });
+        return withRules(
+          `Round ${r.round} (${r.group.map((g) => `${g.id}, the ${chatName(g.advisor)}${g.retry ? ", a retry" : ""}`).join("; ")}) sent to all ${r.group.length} reviewers of ${round_of}: ` +
+            `it's approved only once all approve, and their answers arrive together as one result, as a new turn.${await codexNotes(r.group.map((g) => g.advisor))} ${WAIT}`,
+          r,
+        );
+      }
+      // the chats the bridge makes: in the Antigravity App, then the extra
+      // reviewers' ChatGPT ones (auto mode keeps its own)
+      const called = `${plan ? "Plan review" : "Review"}: ${request.trim().slice(0, 40)}`;
+      for (const x of [main, ...extras]) {
+        if (x.slug === undefined || x.endpoint) continue;
+        const t = await newAppChat({ slug: x.slug, name: (x === main && name) || called });
+        if (t.refused) return text(`Nothing was sent. ${t.refused}`);
+        if (x === main) main.made = t.endpoint;
+        else x.endpoint = t.endpoint;
+      }
+      const madeExtras = new Map();
+      for (const x of extras) {
+        if (x.endpoint || x.joinReviewer) continue;
+        const t = await newThread({ model: x.model ?? undefined, effort: x.effort ?? undefined, name: called, seed: REVIEWER_BRIEF, cwd: folder ?? undefined });
+        if (t.refused) return text(t.refused);
+        x.endpoint = { app: "openai", id: t.threadId };
+        madeExtras.set(t.threadId, t.cwd);
+        // auto mode's reviewers changed meanwhile (another place, or another
+        // review filled it first): nothing is sent with a chat made for the old one
+        if (x.autoExtra != null && (await call("auto_extra", { endpoint: primary, slot: x.autoExtra, reviewer: x.endpoint, model: t.model ?? x.model })).stale)
+          return text(STALE_REVIEWERS);
+      }
+      const alsoArg = extras.map((x) => ({ advisor: x.endpoint ?? null, ...(x.autoExtra != null && { autoExtra: x.autoExtra }) }));
+      // how the user opens the extra reviewers' Codex chats, if nothing wakes them
+      const extrasNote = await codexNotes(
+        extras.map((x) => x.endpoint),
+        madeExtras,
       );
-    }
-    // the chats the bridge makes: in the Antigravity App, then the extra
-    // reviewers' ChatGPT ones (auto mode keeps its own)
-    const called = `${plan ? "Plan review" : "Review"}: ${request.trim().slice(0, 40)}`;
-    for (const x of [main, ...extras]) {
-      if (x.slug === undefined || x.endpoint) continue;
-      const t = await newAppChat({ slug: x.slug, name: (x === main && name) || called });
-      if (t.refused) return text(`Nothing was sent. ${t.refused}`);
-      if (x === main) main.made = t.endpoint;
-      else x.endpoint = t.endpoint;
-    }
-    const madeExtras = new Map();
-    for (const x of extras) {
-      if (x.endpoint || x.joinReviewer) continue;
-      const t = await newThread({ model: x.model ?? undefined, effort: x.effort ?? undefined, name: called, seed: REVIEWER_BRIEF, cwd: folder ?? undefined });
-      if (t.refused) return text(t.refused);
-      x.endpoint = { app: "openai", id: t.threadId };
-      madeExtras.set(t.threadId, t.cwd);
-      // auto mode's reviewers changed meanwhile (another place, or another
-      // review filled it first): nothing is sent with a chat made for the old one
-      if (x.autoExtra != null && (await call("auto_extra", { endpoint: primary, slot: x.autoExtra, reviewer: x.endpoint, model: t.model ?? x.model })).stale)
-        return text(STALE_REVIEWERS);
-    }
-    const alsoArg = extras.map((x) => ({ advisor: x.endpoint ?? null, ...(x.autoExtra != null && { autoExtra: x.autoExtra }) }));
-    // how the user opens the extra reviewers' Codex chats, if nothing wakes them
-    const extrasNote = await codexNotes(
-      extras.map((x) => x.endpoint),
-      madeExtras,
-    );
-    // with auto mode's extra reviewers, its main reviewer is checked too
-    // when the links are made (another chosen meanwhile: nothing is sent)
-    const guard = toAuto && extras.some((x) => x.autoExtra != null);
-    if (round) {
-      const r = await call("link_continue", { primary, ...gate, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, ...covers });
-      return withRules(
-        `${r.retry ? `Retry of round ${r.round}` : `Round ${r.round}`} (${r.id}) sent to the reviewer of ${round_of} (${["openai", "claude"].includes(r.advisor.app) ? `${r.advisor.app} chat ${r.advisor.id}` : `the ${chatName(r.advisor)}`}).${busy} The answer arrives as a new turn when it's ready. ${WAIT}`,
-        r,
-      );
-    }
-    // a plan auto mode consults on by its own choice goes on once approved
-    const noGate = plan && !!own_initiative && !!auto;
-    const what = plan ? "Plan review" : "Review";
-    if (reviewer === "join") {
-      const r = await call("link_create", { primary, ...gate, request: req.text, plan, noGate, ...covers, also: alsoArg, ...(autoJoin && { autoReviewer: true }), ...(guard && { autoMain: null }) });
+      // with auto mode's extra reviewers, its main reviewer is checked too
+      // when the links are made (another chosen meanwhile: nothing is sent)
+      const guard = toAuto && extras.some((x) => x.autoExtra != null);
+      if (round) {
+        const r = await handOver("link_continue", { primary, ...gate, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, ...covers });
+        return withRules(
+          `${r.retry ? `Retry of round ${r.round}` : `Round ${r.round}`} (${r.id}) sent to the reviewer of ${round_of} (${["openai", "claude"].includes(r.advisor.app) ? `${r.advisor.app} chat ${r.advisor.id}` : `the ${chatName(r.advisor)}`}).${busy} The answer arrives as a new turn when it's ready. ${WAIT}`,
+          r,
+        );
+      }
+      // a plan auto mode consults on by its own choice goes on once approved
+      const noGate = plan && !!own_initiative && !!auto;
+      const what = plan ? "Plan review" : "Review";
+      if (reviewer === "join") {
+        const r = await handOver("link_create", { primary, ...gate, request: req.text, plan, noGate, ...covers, also: alsoArg, ...(autoJoin && { autoReviewer: true }), ...(guard && { autoMain: null }) });
+        if (r.stale) return text(STALE_REVIEWERS);
+        return withRules(
+          (autoJoin
+            ? `${what} ${r.id} is waiting for auto mode's reviewer. In the ${SIDE !== "openai" ? "chat that should review (any app)" : `${PEER_APP} chat that should review`}, ask it to call bridge_link_join with code ${r.joinCode}. ` +
+              "Tell the user that chat then stays auto mode's reviewer: later reviews go to it without a code."
+            : `${what} ${r.id} is waiting for a reviewer. In the chat that should review (any app), ask it to call bridge_link_join with code ${r.joinCode}.`) + groupNote(r.group) + extrasNote,
+          r,
+        );
+      }
+      if (standing) {
+        const r = await handOver("link_create", { primary, ...gate, advisor: standing, request: req.text, plan, noGate, ...covers, also: alsoArg, ...(guard && { autoMain: standing }) });
+        if (r.stale) return text(STALE_REVIEWERS);
+        return withRules(`${what} ${r.id} sent to auto mode's reviewer, the ${chatName(standing)}.${busy}${groupNote(r.group)}${extrasNote} The answer arrives as a new turn when it's ready. ${WAIT}`, { ...r, reviewer: standing });
+      }
+      if (main.made) {
+        const r = await handOver("link_create", { primary, ...gate, advisor: main.made, request: req.text, plan, noGate, ...covers, also: alsoArg });
+        return withRules(`${what} ${r.id} sent to the ${chatName(main.made)}${HEADLESS[main.made.app] ? ", which the bridge runs" : ""}.${busy}${groupNote(r.group)}${extrasNote} The answer arrives as a new turn when it's ready. ${WAIT}` + (main.slug !== undefined ? ` The bridge made this chat. To continue this work there later, pass reviewer='antigravity' and thread_id ${main.made.id}.` : ""), { ...r, reviewer: main.made });
+      }
+      let threadId = thread_id;
+      let madeIn;
+      if (!threadId) {
+        const t = await newThread({ model, effort, name: name ?? called, seed: REVIEWER_BRIEF, cwd: folder ?? undefined });
+        if (t.refused) return text(t.refused);
+        threadId = t.threadId;
+        madeIn = t.cwd;
+        model = t.model ?? model;
+        if (auto && !separate && (await call("auto_reviewer", { endpoint: primary, reviewer: { app: "openai", id: threadId }, model, effort, ...(guard && { vacant: true }) })).stale)
+          return text(STALE_REVIEWERS);
+      }
+      const r = await handOver("link_create", { primary, ...gate, advisor: { app: "openai", id: threadId }, request: req.text, plan, noGate, ...covers, also: alsoArg, ...(guard && { autoMain: { app: "openai", id: threadId } }) });
       if (r.stale) return text(STALE_REVIEWERS);
+      const where = thread_id ? `ChatGPT thread ${threadId}` : `a new ChatGPT thread (${threadId}${model ? `, ${model}` : ""}${effort ? `, effort ${effort}` : ""})`;
       return withRules(
-        (autoJoin
-          ? `${what} ${r.id} is waiting for auto mode's reviewer. In the ${SIDE !== "openai" ? "chat that should review (any app)" : `${PEER_APP} chat that should review`}, ask it to call bridge_link_join with code ${r.joinCode}. ` +
-            "Tell the user that chat then stays auto mode's reviewer: later reviews go to it without a code."
-          : `${what} ${r.id} is waiting for a reviewer. In the chat that should review (any app), ask it to call bridge_link_join with code ${r.joinCode}.`) + groupNote(r.group) + extrasNote,
-        r,
+        // (a thread named: its note is the one already said for the target)
+        `${what} ${r.id} sent to ${where}.${thread_id ? busy : await codexNote({ app: "openai", id: threadId }, { made: true, folder: madeIn })}${groupNote(r.group)}${extrasNote} The answer arrives as a new turn when it's ready. ${WAIT}` +
+          (auto && !separate && (thread_id ?? null) === keptThread
+            ? " Auto mode keeps using this reviewer chat."
+            : ` To continue this work in that chat later, pass thread_id ${threadId}; for other work, start a new chat.`),
+        { ...r, threadId },
       );
+    } finally {
+      if (patch && !handed) removePatches(patchDir(patch));
     }
-    if (standing) {
-      const r = await call("link_create", { primary, ...gate, advisor: standing, request: req.text, plan, noGate, ...covers, also: alsoArg, ...(guard && { autoMain: standing }) });
-      if (r.stale) return text(STALE_REVIEWERS);
-      return withRules(`${what} ${r.id} sent to auto mode's reviewer, the ${chatName(standing)}.${busy}${groupNote(r.group)}${extrasNote} The answer arrives as a new turn when it's ready. ${WAIT}`, { ...r, reviewer: standing });
-    }
-    if (main.made) {
-      const r = await call("link_create", { primary, ...gate, advisor: main.made, request: req.text, plan, noGate, ...covers, also: alsoArg });
-      return withRules(`${what} ${r.id} sent to the ${chatName(main.made)}${HEADLESS[main.made.app] ? ", which the bridge runs" : ""}.${busy}${groupNote(r.group)}${extrasNote} The answer arrives as a new turn when it's ready. ${WAIT}` + (main.slug !== undefined ? ` The bridge made this chat. To continue this work there later, pass reviewer='antigravity' and thread_id ${main.made.id}.` : ""), { ...r, reviewer: main.made });
-    }
-    let threadId = thread_id;
-    let madeIn;
-    if (!threadId) {
-      const t = await newThread({ model, effort, name: name ?? called, seed: REVIEWER_BRIEF, cwd: folder ?? undefined });
-      if (t.refused) return text(t.refused);
-      threadId = t.threadId;
-      madeIn = t.cwd;
-      model = t.model ?? model;
-      if (auto && !separate && (await call("auto_reviewer", { endpoint: primary, reviewer: { app: "openai", id: threadId }, model, effort, ...(guard && { vacant: true }) })).stale)
-        return text(STALE_REVIEWERS);
-    }
-    const r = await call("link_create", { primary, ...gate, advisor: { app: "openai", id: threadId }, request: req.text, plan, noGate, ...covers, also: alsoArg, ...(guard && { autoMain: { app: "openai", id: threadId } }) });
-    if (r.stale) return text(STALE_REVIEWERS);
-    const where = thread_id ? `ChatGPT thread ${threadId}` : `a new ChatGPT thread (${threadId}${model ? `, ${model}` : ""}${effort ? `, effort ${effort}` : ""})`;
-    return withRules(
-      // (a thread named: its note is the one already said for the target)
-      `${what} ${r.id} sent to ${where}.${thread_id ? busy : await codexNote({ app: "openai", id: threadId }, { made: true, folder: madeIn })}${groupNote(r.group)}${extrasNote} The answer arrives as a new turn when it's ready. ${WAIT}` +
-        (auto && !separate && (thread_id ?? null) === keptThread
-          ? " Auto mode keeps using this reviewer chat."
-          : ` To continue this work in that chat later, pass thread_id ${threadId}; for other work, start a new chat.`),
-      { ...r, threadId },
-    );
   },
 );
 
