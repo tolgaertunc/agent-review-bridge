@@ -29,8 +29,8 @@ import { askForChat, madeIn } from "./appchats.mjs";
 import { REVIEWER_BRIEF, EVERY_TURN_BRIEF } from "./common.mjs";
 import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, dataDir, serverSurface } from "./platform.mjs";
 import * as rc from "./readchat.mjs";
-import { lookupClaude, readClaudePage, findClaude, claudeMeta } from "./chats.mjs";
-import { resumeCommand } from "./shell.mjs";
+import { lookupClaude, readClaudePage, findClaude, claudeStartFolder } from "./chats.mjs";
+import { resumeCommand, USER_TERMINAL } from "./shell.mjs";
 
 const sideArg = process.argv.indexOf("--side");
 const SIDE = sideArg > -1 ? process.argv[sideArg + 1] : process.env.AGENT_REVIEW_BRIDGE_SIDE;
@@ -89,13 +89,16 @@ async function self(extra) {
 // Where the chats this server serves run (looked up once, in the
 // background), told to the broker as where each was last seen calling from:
 // again after SEEN_AGAIN_MS, so a chat moved between the app and the CLI
-// shows it without a write per call
-const SURFACE = serverSurface(SIDE).catch(() => "unknown");
+// shows it without a write per call. (Antigravity's server reports none: it
+// doesn't look up its process at all.)
+const SURFACE = REVIEWS_ONLY ? null : serverSurface(SIDE).catch(() => "unknown");
 const SEEN_AGAIN_MS = 10 * 60_000;
 const seenAt = new Map();
 function seen(endpoint) {
   const key = `${endpoint.app}:${endpoint.id}`;
   if (Date.now() - (seenAt.get(key) ?? 0) < SEEN_AGAIN_MS) return;
+  // (a shared server sees many chats over time: those not seen lately go)
+  if (seenAt.size > 1000) for (const [k, at] of seenAt) if (Date.now() - at >= SEEN_AGAIN_MS) seenAt.delete(k);
   seenAt.set(key, Date.now());
   SURFACE.then((surface) => call("seen", { endpoint, surface })).catch(() => seenAt.delete(key));
 }
@@ -111,13 +114,23 @@ const OLD_PLUGIN = "the Antigravity App still runs an older version of the bridg
 // message to is open: what's sent reaches it when that turn ends (busy is a
 // guess: with open=true it is opened all the same, if the bridge knows how).
 // How the user opens a closed Claude Code session the bridge can't open: in
-// Claude Desktop, or, for one that ran in the CLI, by resuming it in its own
-// folder. Which of the two it is isn't known (no Desktop record ties it to
-// Desktop), so both are given.
+// Claude Desktop, or, for one that ran in the CLI, by resuming it in the
+// folder it started in (where `claude --resume` finds it). Which of the two it
+// is isn't known (no Desktop record ties it to Desktop), so both are given.
+// Looked up within BY_HAND_MS: past that, the command comes without a folder
+// (a file system call that hangs isn't waited for; the lookup stops at its
+// next step).
+const BY_HAND_MS = 2_000;
 async function openClaudeByHand(id) {
-  const s = (await lookupClaude(id).catch(() => null))?.session;
-  const folder = s ? (await claudeMeta(s, { inScope: () => false }).catch(() => null))?.folder : null;
-  return `open it in Claude Desktop, or, if it's a Claude Code CLI session, run this in a terminal: ${resumeCommand(["claude", "--resume"], id, folder)}`;
+  const deadline = Date.now() + BY_HAND_MS;
+  const lookup = (async () => {
+    const s = (await lookupClaude(id, { deadline }))?.session;
+    return s && Date.now() <= deadline ? await claudeStartFolder(s, { deadline }) : null;
+  })().catch(() => null);
+  let timer;
+  const late = new Promise((resolve) => (timer = setTimeout(resolve, BY_HAND_MS, null)));
+  const folder = await Promise.race([lookup, late]).finally(() => clearTimeout(timer));
+  return `open it in Claude Desktop, or, if it's a Claude Code CLI session, run this in ${USER_TERMINAL}: ${resumeCommand(["claude", "--resume"], id, folder)}`;
 }
 
 // Returns a tool result to stop with, or null to go on.

@@ -9,6 +9,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { runPosix } from "./reviewer-shell.mjs";
+import { USER_TERMINAL } from "../src/shell.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -334,7 +335,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     for (const open of [true, false])
       assert.match(
         textOf(await openai.callTool({ name: "bridge_send", arguments: { text: "hi", open }, _meta: asGpt(`gpt-sends-to-${id}`) })),
-        new RegExp(`^Nothing was sent: the Claude Code session ${id} isn't open, and the bridge can't open it itself\\. Ask the user to open it in Claude Desktop, or, if it's a Claude Code CLI session, run this in a terminal: claude --resume '${id}'`),
+        new RegExp(`^Nothing was sent: the Claude Code session ${id} isn't open, and the bridge can't open it itself\\. Ask the user to open it in Claude Desktop, or, if it's a Claude Code CLI session, run this in ${USER_TERMINAL}: claude --resume '${id}'`),
       );
     await byHand.close();
   }
@@ -357,6 +358,34 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   await call(partial, "bridge_status");
   assert.equal(hosts()["claude-partial-record"], "local_partial-1", "reported again, and kept once the record is complete");
   await partial.close();
+  // a CLI session with its transcript here: resumed in the folder it started
+  // in (not one it moved to later); its server's surface is recorded as where
+  // it was last seen calling from
+  {
+    const id = "claude-cli-moved";
+    const sub = path.join(repo, "sub");
+    const project = path.join(env.CLAUDE_CONFIG_DIR, "projects", "cli-moved");
+    fs.mkdirSync(project, { recursive: true });
+    const rec = (cwd, text) => JSON.stringify({ type: "user", sessionId: id, cwd, message: { role: "user", content: text } });
+    fs.writeFileSync(path.join(project, `${id}.jsonl`), `${rec(repo, "start here")}\n${rec(sub, "cd sub")}\n`);
+    const cli = await connect("claude", { CLAUDE_CODE_SESSION_ID: id, CLAUDE_PROJECT_DIR: repo, AGENT_REVIEW_BRIDGE_TEST_SURFACE: "cli" });
+    const code = (await call(cli, "bridge_review", { reviewer: "join", request: "Open review to send on." })).structuredContent.joinCode;
+    await call(openai, "bridge_link_join", { code }, asGpt(`gpt-sends-to-${id}`));
+    await cli.close();
+    const said = textOf(await openai.callTool({ name: "bridge_send", arguments: { text: "hi" }, _meta: asGpt(`gpt-sends-to-${id}`) }));
+    const quoted = (p) => `'${p.replace(/'/g, "''")}'`;
+    assert.ok(said.includes(quoted(repo)) && said.includes(`claude --resume '${id}'`) && !said.includes(quoted(sub)), said);
+    const seenAs = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")).endpoints?.[`claude:${id}`]?.seen;
+    assert.equal(seenAs?.surface, "cli", "where it was last seen calling from");
+    // a lookup that hangs isn't waited for: past its 2 s, the command comes
+    // without a folder
+    const slow = await connect("openai", { AGENT_REVIEW_BRIDGE_TEST_LOOKUP_HANG: "15000" });
+    const started = Date.now();
+    const late = textOf(await slow.callTool({ name: "bridge_send", arguments: { text: "hi" }, _meta: asGpt(`gpt-sends-to-${id}`) }));
+    assert.ok(Date.now() - started < 5_000,`answered in ${Date.now() - started} ms`);
+    assert.ok(late.includes(`run this in ${USER_TERMINAL}: claude --resume '${id}'`) && !late.includes(quoted(repo)), late);
+    await slow.close();
+  }
   console.log("5d closed side: nothing sent, agent told to ask; open=true opens then sends; remember sets always; failed open sends nothing; rounds not used up; Claude opened by the host id Desktop's record ties to it, else by hand");
 }
 
@@ -971,11 +1000,14 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     assert.match(t, /Give a name or an id, not both/, JSON.stringify(args));
     assert.doesNotMatch(t, /couldn't be read right now/, "nothing was searched");
   }
-  // an id nobody has; and one that may exist behind something unreadable
+  // an id nobody has, even beside another session's unreadable file (only the
+  // id's own file is looked at); and one whose own file can't be read
+  const unreadable = (name) => path.join(projects, `${name}.jsonl`);
+  fs.mkdirSync(unreadable("broken"));
   assert.match(textOf(await reader({ id: "no-such-session" })), /No Claude Code session with id no-such-session on this computer\./);
-  fs.mkdirSync(path.join(projects, "broken.jsonl"));
+  fs.mkdirSync(unreadable("no-such-session"));
   assert.match(textOf(await reader({ id: "no-such-session" })), /was found, but some of its sessions couldn't be read, so it may still exist/);
-  fs.rmSync(path.join(projects, "broken.jsonl"), { recursive: true });
+  for (const name of ["broken", "no-such-session"]) fs.rmSync(unreadable(name), { recursive: true });
   // the Claude side goes to ChatGPT: never to its own app's sessions, whatever it's given
   for (const args of [{ name: "release checklist" }, { name: "release checklist", app: "claude" }]) {
     t = textOf(await call(claude, "bridge_read_chat", args));

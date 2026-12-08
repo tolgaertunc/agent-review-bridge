@@ -83,19 +83,38 @@ try {
   // 5 where a server's chat runs, from the processes above it (command lines
   // as measured on Windows, and their macOS forms)
   {
-    const s = (side, parent, grandparent) => surfaceFrom(side, { command: parent }, { command: grandparent });
+    // (a process given as [executable, command line]: as processInfo gives both)
+    const proc = (p) => (Array.isArray(p) ? { exe: p[0], command: p[1] } : { command: p });
+    const s = (side, parent, grandparent) => surfaceFrom(side, proc(parent), proc(grandparent));
     const desktopApp = String.raw`"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123_x64__x\app\ChatGPT.exe"`;
     for (const [side, parent, grandparent, want] of [
       ["claude", String.raw`C:\Users\u\AppData\Roaming\Claude\claude-code\2.1.335\b4d8\claude.exe --output-format stream-json --verbose`, "", "app"],
-      ["claude", "/Users/u/Library/Application Support/Claude/claude-code/2.1.309/claude.app/Contents/MacOS/claude --output-format stream-json", "", "app"],
+      // (macOS: ps leaves the path's space unquoted; its comm is argv[0], here
+      // the whole path, but a bare name when started from PATH: too weak)
+      ["claude", ["/Users/u/Library/Application Support/Claude/claude-code/2.1.309/claude.app/Contents/MacOS/claude", "/Users/u/Library/Application Support/Claude/claude-code/2.1.309/claude.app/Contents/MacOS/claude --output-format stream-json"], "", "app"],
+      ["claude", ["claude", "claude --no-chrome"], "", "unknown"],
+      ["claude", "claude --no-chrome", "", "unknown"],
+      ["claude", [String.raw`C:\Users\u\.local\bin\claude.exe`, "claude --no-chrome"], "", "cli"],
+      ["claude", ["/usr/bin/node", "node /x/claude --model claude"], "", "unknown"],
       ["claude", String.raw`"C:\Users\u\.local\bin\claude.exe" --no-chrome --resume x`, "", "cli"],
       ["claude", "/Users/u/.local/bin/claude", "", "cli"],
+      ["claude", String.raw`"C:\Program Files\Claude CLI\claude.exe" --resume x`, "", "cli"],
       ["claude", "node something.js", "", "unknown"],
+      // "claude" only among the arguments, or in a folder's name: not the program
+      ["claude", "node wrapper.js --model claude --x", "", "unknown"],
+      ["claude", String.raw`C:\tools\run.exe claude`, "", "unknown"],
+      ["claude", "/Users/u/claude/bin/agent --x", "", "unknown"],
+      ["claude", String.raw`C:\tools\run.exe C:\Users\u\AppData\Roaming\Claude\claude-code\2.1.335\b4d8\claude.exe`, "", "unknown"],
       ["claude", "", "", "unknown"],
       ["openai", String.raw`"\\?\C:\Users\u\.codex\packages\app-server-daemon\releases\0.174.0\bin\codex.exe" app-server --listen unix:// --analytics-default-enabled --managed-daemon`, "", "cli"],
       ["openai", String.raw`"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123_x64__x\app\resources\codex.exe" -c features.x=true app-server --analytics-default-enabled`, desktopApp, "app"],
       ["openai", "/Applications/ChatGPT.app/Contents/Resources/codex app-server", "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", "app"],
+      ["openai", "/Applications/ChatGPT.app/Contents/Resources/codex app-server", ["/Applications/ChatGPT.app/Contents/MacOS/ChatGPT", "/Applications/ChatGPT.app/Contents/MacOS/ChatGPT"], "app"],
       ["openai", "codex app-server", "explorer.exe", "unknown"],
+      // the app's name only among the grandparent's arguments: not its program
+      ["openai", "codex app-server", String.raw`cmd.exe /c C:\Program Files\WindowsApps\OpenAI.Codex_26.1123_x64__x\app\resources\codex.exe app-server`, "unknown"],
+      ["openai", "codex app-server", [String.raw`C:\Windows\System32\cmd.exe`, String.raw`cmd.exe /c "C:\Program Files\WindowsApps\OpenAI.Codex_26.1123_x64__x\app\ChatGPT.exe" x`], "unknown"],
+      ["openai", "codex app-server", ["ChatGPT", "ChatGPT"], "unknown"],
       ["openai", "codex exec", desktopApp, "unknown"],
       ["antigravity", "x", "y", "unknown"],
     ])

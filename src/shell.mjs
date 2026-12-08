@@ -3,6 +3,8 @@
 
 // The shell the user types into: PowerShell on Windows, a POSIX shell elsewhere
 export const USER_SHELL = process.platform === "win32" ? "powershell" : "posix";
+// where a command written for it is run, as the user is told
+export const USER_TERMINAL = USER_SHELL === "powershell" ? "PowerShell" : "a terminal";
 
 // One value quoted for that shell: POSIX ('…', ' as '\'') or PowerShell
 // ('…', each single quote doubled, the Unicode ones too, which PowerShell
@@ -23,9 +25,10 @@ export function shellCommand(parts, shell) {
 // found from the folder it ran in. The folder is taken literally (PowerShell's
 // cd takes [ ] and * as wildcards even in quotes: -LiteralPath), and the
 // session is resumed only once the folder is entered (Windows PowerShell 5.1
-// has no &&).
+// has no &&). A folder with a line break in it would break the line the
+// user copies: the command then comes without it.
 export function resumeCommand(resume, id, folder, shell = USER_SHELL) {
   const run = shellCommand([...resume, { q: id }], shell);
-  if (!folder) return run;
+  if (!folder || /[\r\n]/.test(folder)) return run;
   return shell === "powershell" ? `${shellCommand(["Set-Location", "-LiteralPath", { q: folder }], shell)}; if ($?) { ${run} }` : `${shellCommand(["cd", "--", { q: folder }], shell)} && ${run}`;
 }

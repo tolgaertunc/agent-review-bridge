@@ -27,6 +27,14 @@ try {
   assert.match(readConfig().error, /isn't a JSON object/);
   console.log("2 broken from the start: the defaults, with the error");
 
+  // 2b a file as PowerShell saves it (with a byte order mark) is read; an
+  // "error" key in a good file is no error reading it
+  put('\uFEFF{ "openClosedApps": "always", "error": "mine" }');
+  c = readConfig();
+  assert.equal(c.openClosedApps, "always");
+  assert.equal(c.error, undefined);
+  console.log("2b a byte order mark is fine; a user's own \"error\" key isn't taken for a read error");
+
   // 3 broken after a good read: the settings last read stay, not the defaults
   put(JSON.stringify({ openClosedApps: "always" }));
   assert.equal(readConfig().openClosedApps, "always");

@@ -333,6 +333,8 @@ const shown = (d, base, end) => runPosix(snapshotCommand(d, base, end));
   // to a folder a wildcard would also match; a folder that's gone runs nothing
   {
     assert.equal(resumeCommand(["codex", "resume"], "t-1", null, "posix"), "codex resume 't-1'", "no folder known: the command alone");
+    for (const sh of ["posix", "powershell"])
+      for (const br of ["\n", "\r"]) assert.equal(resumeCommand(["codex", "resume"], "t-1", `/a${br}b`, sh), "codex resume 't-1'", `${sh}: a folder with a line break is left out`);
     const parent = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-resume-"));
     // (a function standing in for the CLI: where it runs, and the id it got)
     const define = { posix: `stand() { printf '%s|%s\\n' "$PWD" "$1"; }; `, powershell: `function stand { "$((Get-Location).Path)|$($args[0])" }; ` };

@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-chats-"));
 process.env.CLAUDE_CONFIG_DIR = root;
 const rc = await import("../src/readchat.mjs");
-const { claudeSession, claudeSessions, claudeMeta, claudeStream, findClaude, lookupClaude, readClaudePage, deepTitles, clearTitleMemo, MAX_RECORD } = await import("../src/chats.mjs");
+const { claudeSession, claudeSessions, claudeMeta, claudeStream, findClaude, lookupClaude, claudeStartFolder, readClaudePage, deepTitles, clearTitleMemo, MAX_RECORD } = await import("../src/chats.mjs");
 const { openIndex } = await import("../src/chatindex.mjs");
 const { findChatgpt, readChatgptPage, searchChatgpt, itemUnit, RAW_BUDGET } = await import("../src/codex.mjs");
 
@@ -941,9 +941,20 @@ const findG = async (s, crit) => {
   clean();
   session([R.title("There"), R.user("x")], { id: "there" });
   assert.deepEqual(await lookupClaude("nobody"), { session: null, partial: false });
+  // (only the id's own file is looked at: another one that can't be read doesn't matter)
   fs.mkdirSync(path.join(root, "projects", "proj", "broken.jsonl"));
+  assert.deepEqual(await lookupClaude("nobody"), { session: null, partial: false });
+  fs.mkdirSync(path.join(root, "projects", "proj", "nobody.jsonl"));
   assert.deepEqual(await lookupClaude("nobody"), { session: null, partial: true });
   assert.equal((await lookupClaude("there")).session.id, "there");
+  // an id that can't be a session's isn't made a path; out of time, nothing is proven
+  assert.deepEqual(await lookupClaude("../proj/there"), { session: null, partial: false });
+  assert.deepEqual(await lookupClaude("there", { deadline: Date.now() - 1 }), { session: null, partial: true });
+  // the folder it started in, not the one it ended in
+  session([{ type: "user", cwd: "/start", message: { content: "hi" } }, { type: "user", cwd: "/start/sub", message: { content: "cd sub" } }], { id: "moved" });
+  assert.equal(await claudeStartFolder(await claudeSession("moved")), "/start");
+  session([R.title("No folder")], { id: "nofolder" });
+  assert.equal(await claudeStartFolder(await claudeSession("nofolder")), null);
   clean();
   fs.writeFileSync(path.join(root, "projects"), "not a folder");
   await assert.rejects(lookupClaude("nobody"), /can't read the sessions folder/, "a failed scan isn't taken for absence");

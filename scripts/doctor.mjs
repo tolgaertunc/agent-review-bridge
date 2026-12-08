@@ -51,7 +51,10 @@ const REINSTALL = "Run `node scripts/install.mjs` from this checkout, then resta
   else ok(A, "rules file", `${r.path}, ${r.size} characters`);
   const cfg = readConfig();
   if (cfg.error) fail(A, "config.json", cfg.error, "Fix the file's JSON, or remove it to use the defaults.");
-  ok(A, "closed apps", cfg.openClosedApps === "always" ? "opened without asking (always)" : "the user is asked first (ask)");
+  // (with the file unreadable, a running bridge keeps what it last read from
+  // it, which this check, a new process, can't see)
+  if (cfg.error) warn(A, "closed apps", "unknown while config.json can't be read", "A running bridge keeps the setting it last read; a new one asks first.");
+  else ok(A, "closed apps", cfg.openClosedApps === "always" ? "opened without asking (always)" : "the user is asked first (ask)");
 }
 
 // ------------------------------------------------------------------ broker

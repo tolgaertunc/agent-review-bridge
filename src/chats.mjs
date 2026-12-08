@@ -96,11 +96,70 @@ export async function scanSessions({ deadline = Infinity } = {}) {
 
 export const claudeSessions = async () => (await scanSessions()).sessions;
 
-// One session by id. `partial`: something couldn't be read, so its not being
-// found doesn't prove it isn't there.
-export async function lookupClaude(id) {
-  const { sessions, problems } = await scanSessions();
-  return { session: sessions.find((s) => s.id === id) ?? null, partial: problems.length > 0 };
+// One session by id: its own file (<id>.jsonl) in whichever project folder
+// has it, the newest if several do; no other file is looked at. `partial`:
+// something couldn't be read, or the deadline came first, so its not being
+// found doesn't prove it isn't there. An id that can't be a session's names
+// none (it never becomes a path).
+export async function lookupClaude(id, { deadline = Infinity } = {}) {
+  if (!/^[\w-]+$/.test(id ?? "")) return { session: null, partial: false };
+  // (tests: AGENT_REVIEW_BRIDGE_TEST_LOOKUP_HANG holds the lookup that long,
+  // as a file system call that hangs would, whatever the deadline)
+  const hang = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_LOOKUP_HANG) || 0;
+  if (hang) await new Promise((r) => setTimeout(r, hang).unref());
+  let dirs;
+  try {
+    dirs = (await fs.promises.readdir(projectsDir(), { withFileTypes: true })).filter((d) => d.isDirectory());
+  } catch (e) {
+    if (e.code === "ENOENT") return { session: null, partial: false };
+    throw new Error(`can't read the sessions folder (${e.code ?? e.message})`);
+  }
+  let session = null;
+  let partial = false;
+  for (const d of dirs) {
+    if (Date.now() > deadline) {
+      partial = true;
+      break;
+    }
+    const file = path.join(projectsDir(), d.name, `${id}.jsonl`);
+    let st;
+    try {
+      st = await fs.promises.stat(file);
+    } catch (e) {
+      if (!gone(e)) partial = true;
+      continue;
+    }
+    if (!st.isFile()) partial = true;
+    else if (!session || st.mtimeMs > session.mtime) session = { id, file, mtime: st.mtimeMs, size: st.size };
+  }
+  return { session, partial };
+}
+
+// The folder a session started in (its first record that names one), which
+// `claude --resume` finds it by: read from its beginning, up to META_BYTES
+// and the deadline; null if none was found there
+export async function claudeStartFolder(s, { deadline = Infinity } = {}) {
+  const fh = await fs.promises.open(s.file, "r");
+  try {
+    let pos = 0;
+    let carry = Buffer.alloc(0);
+    while (pos < Math.min(s.size, META_BYTES) && Date.now() <= deadline) {
+      const buf = Buffer.alloc(Math.min(CHUNK, META_BYTES - pos));
+      const { bytesRead } = await fh.read(buf, 0, buf.length, pos);
+      if (!bytesRead) break;
+      pos += bytesRead;
+      let data = Buffer.concat([carry, buf.subarray(0, bytesRead)]);
+      for (let nl = data.indexOf(10); nl >= 0; nl = data.indexOf(10)) {
+        const r = parse(data.subarray(0, nl));
+        if (typeof r?.cwd === "string") return r.cwd;
+        data = data.subarray(nl + 1);
+      }
+      carry = data;
+    }
+    return null;
+  } finally {
+    await fh.close();
+  }
 }
 export const claudeSession = async (id) => (await lookupClaude(id)).session;
 

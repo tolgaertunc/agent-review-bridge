@@ -29,7 +29,8 @@ function readRaw() {
     return e.code === "ENOENT" ? { raw: {}, found: false } : { raw: {}, error: `can't be read (${e.code ?? e.message})` };
   }
   try {
-    const raw = JSON.parse(text);
+    // (a byte order mark, as PowerShell writes one, isn't part of the JSON)
+    const raw = JSON.parse(text.replace(/^\uFEFF/, ""));
     return raw && typeof raw === "object" && !Array.isArray(raw) ? { raw, found: true } : { raw: {}, error: "isn't a JSON object" };
   } catch (e) {
     return { raw: {}, error: `isn't valid JSON (${e.message})` };
@@ -44,8 +45,10 @@ export function readConfig() {
   if (found) lastGood = read;
   else if (!error) lastGood = null;
   const raw = error ? (lastGood ?? {}) : read;
+  // (an "error" the user put in the file isn't a problem reading it)
+  const { error: _, ...settings } = raw;
   return {
-    ...raw,
+    ...settings,
     openClosedApps: OPEN.includes(raw.openClosedApps) ? raw.openClosedApps : DEFAULTS.openClosedApps,
     autoReviews: AUTO_REVIEWS.includes(raw.autoReviews) ? raw.autoReviews : DEFAULTS.autoReviews,
     // (false means off too: taking it for an invalid value would turn it on)
