@@ -14,6 +14,7 @@ Object.assign(process.env, {
   AGENT_REVIEW_BRIDGE_DIR: dir,
   AGENT_REVIEW_BRIDGE_PORT: "7487",
   AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1",
+  AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1",
   AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.0002",
   AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"),
   // ChatGPT Desktop counts as running unless a step says otherwise
@@ -160,7 +161,7 @@ const second = spawn(
 const olderLink = (await new Promise((r) => second.stdout.once("data", r))).toString().trim();
 const olderReq = await until(() => reqOf(olderLink)?.dispatch?.clientId && reqOf(olderLink));
 fake({ deliverRejectAfter: 1500, turns: { [olderReq.dispatch.clientId]: { state: "queued" } } });
-const { call } = await import("../src/broker.mjs");
+const { call, PROTOCOL } = await import("../src/broker.mjs");
 await call("status"); // takes over: the older owner steps down
 await sleep(50);
 await call("status"); // the stuck send is checked against the thread
@@ -550,7 +551,7 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
   const n = await until(() => waiting(req.id)[0]);
   assert.deepEqual(n.toEndpoint, P);
   assert.equal(n.from, "bridge");
-  assert.match(n.text, new RegExp(`The Claude Code session ${C.id} is waiting for the user to approve a tool in Claude Desktop \\(Bash\\)\\. Its answer to ${req.id} comes after that\\.`));
+  assert.match(n.text, new RegExp(`The Claude Code session ${C.id} is waiting for the user to approve a tool in Claude Desktop or the Claude Code CLI \\(Bash\\)\\. Its answer to ${req.id} comes after that\\.`));
   assert.match(inlineText(n), new RegExp(`The answer to ${req.id} waits for the user's approval`));
   assert.match(nextStep(n), /Tell the user, in their language, that the other chat is waiting for their approval there: put it alone on the first line of your reply, starting with ❗❗❗\./);
   assert.equal(n.watch, undefined, "a notice is never watched");
@@ -1577,8 +1578,8 @@ async function ownerOver(stateObj, fakeObj, ms = 1500) {
   const out = await new Promise((resolve, reject) =>
     execFile(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: "20" }, encoding: "utf8", timeout: 20_000 }, (e, o) => (e ? reject(e) : resolve(o))),
   );
-  assert.match(out, /^ping \{"pid":\d+,"protocol":30\}$/m, "a ping is answered");
-  assert.match(out, /older version of agent-review-bridge \(protocol 20\) than the one running now \(30\), so nothing was done\. Quit the app fully and open it again/);
+  assert.match(out, new RegExp(`^ping \\{"pid":\\d+,"protocol":${PROTOCOL}\\}$`, "m"), "a ping is answered");
+  assert.match(out, new RegExp(`older version of agent-review-bridge \\(protocol 20\\) than the one running now \\(${PROTOCOL}\\), so nothing was done\\. Quit the app fully and open it again`));
   console.log("29 a server from before an update is refused, with a restart instruction");
 }
 
@@ -2424,17 +2425,19 @@ async function ownerWith({ state: stateObj, pending, outbox = {}, prepare, env: 
   console.log(`45 the Stop hook reads the work tree within one budget (slow git: ${took} ms); what isn't read in time is unknown, the turn is still reviewed`);
 }
 
-// 46. an owner from before this version (protocol 22, which ignores
-// `expect`) never serves a client of this one: it steps down, the client takes
-// over, and a setting made from what was read before a change is refused
-// (an older client gets only a ping from it: case 29)
+// 46. an owner of the version just before this one (one protocol lower:
+// one left running after an update) never serves a client of this one: it
+// steps down, the client takes over, and a setting made from what was read
+// before a change is refused (an older client gets only a ping from it:
+// case 29)
 {
+  const older = PROTOCOL - 1;
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-proto-"));
   const env = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: "7482" };
   delete env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL;
   const E = { app: "claude", id: "claude-proto" };
   const old = spawn(process.execPath, ["--input-type=module", "-e", `const b = await import(${JSON.stringify(brokerUrl)}); await b.call("status"); console.log("owner"); setInterval(() => {}, 1000);`], {
-    env: { ...env, AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: "23" },
+    env: { ...env, AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: String(older) },
   });
   try {
     await new Promise((r) => old.stdout.once("data", r));
@@ -2447,15 +2450,15 @@ async function ownerWith({ state: stateObj, pending, outbox = {}, prepare, env: 
     const out = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { env, encoding: "utf8", timeout: 20_000 }).trim().split("\n").at(-1));
     assert.equal(out.rev, 0);
     assert.deepEqual(out.late, { stale: true }, "the expect check applies: the old owner didn't serve it");
-    assert.equal(out.owner, 30, "the new client owns the broker now");
+    assert.equal(out.owner, PROTOCOL, "the new client owns the broker now");
     const events = fs.readFileSync(path.join(d, "events.jsonl"), "utf8");
-    assert.match(events, /"op":"broker-step-down","pid":\d+,"protocol":23/, "the old owner stepped down");
+    assert.match(events, new RegExp(`"op":"broker-step-down","pid":\\d+,"protocol":${older}\\b`), "the old owner stepped down");
     assert.equal(JSON.parse(fs.readFileSync(path.join(d, "state.json"), "utf8")).auto?.[`claude:${E.id}`]?.on ?? false, false, "auto mode stayed off");
   } finally {
     old.kill();
     fs.rmSync(d, { recursive: true, force: true });
   }
-  console.log("46 a protocol-23 owner (the version before several reviewers) steps down for this version's client, which takes over: the expect check applies");
+  console.log(`46 an owner of the version before this one (protocol ${older}) steps down for this version's client (${PROTOCOL}), which takes over: the expect check applies`);
 }
 
 // 47. an answer after the bridge said none was coming (the reviewer's turn

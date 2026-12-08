@@ -3,10 +3,11 @@
 // bridge_review (the MCP server) and auto mode's review of each turn (built
 // by the broker) differ only in who writes the request.
 
+import fs from "node:fs";
 import path from "node:path";
 import { MAX_DIFF, MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
 import { AUTO_REVIEWER, EVERY_TURN_ROLE } from "./auto.mjs";
-import { pathInfo, usableBase, reviewSummary, pathCommand, pathDiff, fingerprint, REVIEW_SHELLS } from "./git.mjs";
+import { pathInfo, usableBase, reviewSummary, pathCommand, pathDiff, fullChanges, fingerprint, REVIEW_SHELLS } from "./git.mjs";
 
 // A command as the request shows it: one sh block, or on Windows one block
 // per shell the reviewer may run it in (labeled), from build(shell)
@@ -33,9 +34,13 @@ export const PLAN_GUIDE =
 // recorded, so an approval covers exactly what was asked about.
 // (`each`: the next round of a review with several reviewers: one text per
 // reviewer, each with its own earlier answers, from one read of the paths)
-export function reviewRequest({ side, request, plan, paths, folder, includeDiff, auto, previous, each }) {
+// (`patchDir`: a reviewer with no shell is among them: each git path's
+// complete changes are written there too, as a file the request names, never
+// cut; if they can't be, the request is refused)
+export function reviewRequest({ side, request, plan, paths, folder, includeDiff, auto, previous, each, patchDir }) {
   const { list, focus } = reviewPaths({ paths, plan, folder, auto });
   return buildRequest({
+    patchDir,
     title: plan ? `Plan review requested by ${side}:` : `Review requested by ${side}:`,
     request: request.trim(),
     previous,
@@ -118,10 +123,32 @@ const turnPaths = (tracked, folder) => (Object.keys(tracked).length ? Object.key
 // then where the changes are. It has to fit one message: pasted diffs go
 // first, then the file lists; scope lines, commands, roles and the earlier
 // answer are never cut. If it still doesn't fit, it is refused.
-function buildRequest({ title, request, previous, each, plan, auto, roles = [], turn, list, focus = [], includeDiff, intro, tooBig }) {
+// Removes a request's patch files; one that can't be removed now (in use, on
+// Windows) is left to the broker's sweep (see dropPatches), so a cleanup
+// never hides why the request wasn't sent
+export function removePatches(dir) {
+  try {
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+  } catch {
+    // left to the sweep
+  }
+}
+
+function buildRequest({ title, request, previous, each, plan, auto, roles = [], turn, list, focus = [], includeDiff, intro, tooBig, patchDir }) {
   // pasted diffs share the room a message has
   const diffRoom = Math.floor(MAX_DIFF / Math.max(1, list.length));
-  const described = list.map((p) => describePath(p, { auto, includeDiff, diffRoom }));
+  // (a request refused takes its patch files with it)
+  const refused = (error) => {
+    removePatches(patchDir);
+    return { error };
+  };
+  let described;
+  try {
+    described = list.map((p, i) => describePath(p, { auto, includeDiff, diffRoom, patch: patchDir && path.join(patchDir, `${i + 1}-${path.basename(p) || "changes"}.patch`) }));
+  } catch (e) {
+    if (!patchDir) throw e;
+    return refused(`Nothing was sent: the complete changes couldn't be written for the reviewer that has no shell (${String(e.message || e).trim().slice(0, 300)}). A part of them isn't sent in their place.`);
+  }
   const sections = described.map((d) => d.section);
   const reqPaths = described.map((d) => d.reqPath).filter(Boolean);
   const compose = (previous, { diffs, lists }) =>
@@ -133,7 +160,7 @@ function buildRequest({ title, request, previous, each, plan, auto, roles = [], 
   const layouts = [{ diffs: true, lists: true }, { diffs: false, lists: true }, { diffs: false, lists: false }];
   const all = each ?? [previous];
   const texts = layouts.map((l) => all.map((p) => compose(p, l))).find((ts) => ts.every((t) => t.length <= REQUEST_ROOM));
-  if (!texts) return { error: tooBig(list.length) };
+  if (!texts) return refused(tooBig(list.length));
   return each ? { texts, reqPaths } : { text: texts[0], reqPaths };
 }
 
@@ -165,7 +192,7 @@ function whereText(sections, { focus = [], lists, diffs, intro }) {
     `${intro}\n\n` +
     (focus.length ? `Focus on ${focus.join(", ")}; the rest of the folder's changes are listed too, since an approval covers them.\n\n` : "") +
     (lists ? "" : "(The file lists are left out to fit one message; the commands show everything.)\n\n") +
-    sections.map((x) => [x.head, lists && x.list, x.how, x.command, diffs && x.diff].filter(Boolean).join("\n")).join("\n\n")
+    sections.map((x) => [x.head, lists && x.list, x.how, x.command, x.patch, diffs && x.diff].filter(Boolean).join("\n")).join("\n\n")
   );
 }
 
@@ -192,11 +219,15 @@ export function reviewPaths({ paths, plan, folder, auto }) {
 // One path's part of the request, and in auto mode what its approval would
 // cover: its content now and its commit
 // (`afterRead`: tests only, runs between reading the path and its last fingerprint)
-export function describePath(p, { auto, includeDiff, diffRoom, afterRead }) {
+// (`patch`: the file this path's complete changes are written to; throws if
+// they can't be)
+export function describePath(p, { auto, includeDiff, diffRoom, afterRead, patch }) {
   let info;
   try {
-    info = pathInfo(p);
-  } catch {
+    // (for a reviewer with no shell, a path that can't be told is no path to send)
+    info = pathInfo(p, { strict: !!patch });
+  } catch (e) {
+    if (patch) throw e;
     info = { path: p, exists: false, git: false };
   }
   // its content before and after what the reviewer is shown is read: a save
@@ -230,9 +261,14 @@ export function describePath(p, { auto, includeDiff, diffRoom, afterRead }) {
   let summary;
   try {
     summary = reviewSummary(info, base);
-  } catch {
+  } catch (e) {
+    if (patch) throw e; // a reviewer with no shell couldn't read them either
     // still named, unverified, so an approval of it approves nothing
     return { section: { head: `${info.path}: git couldn't list the changes here; read the files the request names directly.` }, reqPath: auto && { path: info.path, fp: null, head: info.head } };
+  }
+  if (patch) {
+    fs.mkdirSync(path.dirname(patch), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(patch, fullChanges(info, base), { mode: 0o600 });
   }
   return {
     section: {
@@ -240,6 +276,7 @@ export function describePath(p, { auto, includeDiff, diffRoom, afterRead }) {
       list: "```text\n" + (summary.status || "(no uncommitted changes)") + (summary.stat ? `\n\n${summary.stat}` : "") + "\n```",
       how: "Show the changes (new files, marked ?? in the status, aren't in it: read them directly; run git status --short with the same paths to list them):",
       command: commandBlocks((sh) => pathCommand(info, base, sh)),
+      patch: patch && `A reviewer that can't run git reads the same changes, whole, in this file (every changed or new file at its top, then the patch): ${patch}`,
       diff: includeDiff && "The changes as text:\n```diff\n" + pathDiff(info, base, diffRoom) + "\n```",
     },
     reqPath: covers(info.head),

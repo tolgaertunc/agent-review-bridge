@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-link-"));
-Object.assign(process.env, { AGENT_REVIEW_BRIDGE_DIR: dir, AGENT_REVIEW_BRIDGE_PORT: "7498", AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"), AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1" });
+Object.assign(process.env, { AGENT_REVIEW_BRIDGE_DIR: dir, AGENT_REVIEW_BRIDGE_PORT: "7498", AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1", AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"), AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1", AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR: path.join(dir, "desktop-sessions") });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sameTo = (a, b) => !!a && a.app === b.app && a.id === b.id;
 
@@ -492,12 +492,133 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
   console.log("24 rules file: to linked chats and to answered closed reviews, never in peer messages, capped; unrelated chats get nothing");
 }
 
-// 25. only a Claude Desktop session id is kept for opening a session
-await assert.rejects(call("host", { endpoint: { app: "claude", id: "c" }, hostId: "last" }), /not a Claude Desktop session id/);
-await assert.rejects(call("host", { endpoint: { app: "openai", id: "g" }, hostId: "local_x" }), /not a Claude Desktop session id/);
-await call("host", { endpoint: { app: "claude", id: "c" }, hostId: "local_c-1" });
-assert.equal((await call("reach", { endpoint: { app: "claude", id: "c" } })).hostId, "local_c-1");
-console.log("25 host ids: only Claude Desktop's local_… ids, only for Claude chats");
+// 25. only a Claude Desktop session id is kept for opening a session, and only
+// one Desktop's own record ties to that session: the id a server sees is
+// inherited by whatever a Desktop session starts
+{
+  const org = path.join(process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR, "account", "org");
+  fs.mkdirSync(org, { recursive: true });
+  const record = (hostId, rec) => fs.writeFileSync(path.join(org, `${hostId}.json`), JSON.stringify({ recordKind: "ccd", sessionId: hostId, ...rec }));
+  const reach = async (id) => (await call("reach", { endpoint: { app: "claude", id } })).hostId;
+  const kept = () => state().hosts ?? {};
+  await assert.rejects(call("host", { endpoint: { app: "claude", id: "c" }, hostId: "last" }), /not a Claude Desktop session id/);
+  await assert.rejects(call("host", { endpoint: { app: "openai", id: "g" }, hostId: "local_x" }), /not a Claude Desktop session id/);
+  // the Desktop session itself
+  record("local_c-1", { cliSessionId: "c" });
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "c" }, hostId: "local_c-1" }), { ok: true });
+  assert.equal(await reach("c"), "local_c-1");
+  // a CLI started from that session's shell, or Desktop's own binary run by
+  // hand for another session: same inherited id, another session
+  // (refused: the record is another session's; nothing to keep, so
+  // state.json isn't written)
+  const seq = state().saveSeq;
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "cli-from-shell" }, hostId: "local_c-1" }), { ok: false });
+  assert.equal(state().saveSeq, seq, "a report that changes nothing isn't saved");
+  assert.equal(await reach("cli-from-shell"), null);
+  // reported again by the session that has it: nothing new, nothing saved
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "c" }, hostId: "local_c-1" }), { ok: true });
+  assert.equal(state().saveSeq, seq);
+  // a session that moved into a worktree keeps its id there; a record naming
+  // two different sessions confirms neither
+  record("local_w-1", { cliSessionId: "w", enteredWorktree: { path: "x", cliSessionId: "w" } });
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "w" }, hostId: "local_w-1" }), { ok: true });
+  record("local_two-1", { cliSessionId: "before", enteredWorktree: { path: "x", cliSessionId: "after" } });
+  for (const id of ["before", "after"]) assert.deepEqual(await call("host", { endpoint: { app: "claude", id }, hostId: "local_two-1" }), { ok: false }, `ambiguous record: ${id}`);
+  // an inherited id reported for a session whose own kept id still holds
+  // (the same session resumed from a shell another Desktop session started)
+  // is refused, and the kept one stays
+  record("local_other-1", { cliSessionId: "someone" });
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "c" }, hostId: "local_other-1" }), { ok: false });
+  assert.equal(await reach("c"), "local_c-1");
+  // no record (not written yet as the session starts, Desktop not installed,
+  // or a made-up id): nothing kept, and it can be reported again
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "n" }, hostId: "local_none-1" }), { ok: false });
+  record("local_none-1", { cliSessionId: "n" });
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "n" }, hostId: "local_none-1" }), { ok: true }, "kept once the record is there");
+  // a record Desktop hasn't finished writing (no session named yet) refuses
+  // it for now; the completed record then keeps it
+  record("local_partial-1", {});
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "partial" }, hostId: "local_partial-1" }), { ok: false });
+  assert.equal(kept().partial, undefined);
+  record("local_partial-1", { cliSessionId: "partial" });
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "partial" }, hostId: "local_partial-1" }), { ok: true }, "kept once the record is complete");
+  assert.equal(await reach("partial"), "local_partial-1");
+  assert.equal(kept()["cli-from-shell"], undefined, "an unverified id is never kept");
+  // a kept id is checked again each time it would be used (ids kept by an
+  // older version, before this check, included): one whose record no longer
+  // ties it to the session, or is gone, isn't used
+  record("local_w-1", { cliSessionId: "someone-else" });
+  assert.equal(await reach("w"), null, "a kept id Desktop's record no longer ties to the session isn't used");
+  fs.rmSync(path.join(org, "local_c-1.json"));
+  assert.equal(await reach("c"), null, "a kept id whose record is gone isn't used");
+  // and a kept id that a later report can't confirm is dropped
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "c" }, hostId: "local_c-1" }), { ok: false });
+  assert.equal(kept().c, undefined);
+  // the session then opened again in Desktop under a new id: that one is kept
+  record("local_c-2", { cliSessionId: "c" });
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "c" }, hostId: "local_c-2" }), { ok: true });
+  assert.equal(kept().c, "local_c-2");
+  assert.equal(await reach("c"), "local_c-2");
+  // records that aren't one of that id (unreadable, not an object, another
+  // id inside) are no record of it; one in a later org folder still counts
+  fs.writeFileSync(path.join(org, "local_odd-1.json"), "null");
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "odd" }, hostId: "local_odd-1" }), { ok: false });
+  fs.writeFileSync(path.join(org, "local_odd-1.json"), JSON.stringify({ sessionId: "local_elsewhere-1", cliSessionId: "odd" }));
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "odd" }, hostId: "local_odd-1" }), { ok: false }, "a record with another id inside isn't this one's");
+  const org2 = path.join(process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR, "account", "org2");
+  fs.mkdirSync(org2, { recursive: true });
+  fs.writeFileSync(path.join(org2, "local_odd-1.json"), JSON.stringify({ sessionId: "local_odd-1", cliSessionId: "odd" }));
+  assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "odd" }, hostId: "local_odd-1" }), { ok: true }, "found in another org folder");
+  fs.rmSync(org2, { recursive: true });
+  // auto mode's own review of a turn, to a Claude reviewer that isn't open,
+  // with the user's "always open": opened through Claude Desktop by the id
+  // Desktop's record ties to it; one without such an id isn't opened
+  {
+    const cfgDir = process.env.AGENT_REVIEW_BRIDGE_CONFIG_DIR;
+    fs.mkdirSync(cfgDir, { recursive: true });
+    fs.writeFileSync(path.join(cfgDir, "config.json"), JSON.stringify({ openClosedApps: "always" }));
+    process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN = "1";
+    const openedLog = path.join(dir, "fake-opened.log");
+    const opened = () => (fs.existsSync(openedLog) ? fs.readFileSync(openedLog, "utf8").trim().split("\n") : []);
+    const work = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-open-"));
+    record("local_opened-1", { cliSessionId: "claude-opened" });
+    assert.deepEqual(await call("host", { endpoint: { app: "claude", id: "claude-opened" }, hostId: "local_opened-1" }), { ok: true });
+    for (const [R, url] of [
+      [{ app: "claude", id: "claude-opened" }, "claude://code/continue?session=local_opened-1"],
+      [{ app: "claude", id: "claude-not-opened" }, null],
+      // its kept id is Desktop's record of another session now
+      [{ app: "claude", id: "w" }, null],
+    ]) {
+      const P = { app: "openai", id: `gpt-opens-${R.id}` };
+      const before = opened().length;
+      await call("auto_set", { endpoint: P, on: true, everyTurn: true, reviewer: R });
+      await runHook("openai", "stop", { session_id: P.id, cwd: work, turn_id: `t-${R.id}`, last_assistant_message: "Done." });
+      await until(() => state().messages.find((m) => m.kind === "review-request" && sameTo(m.toEndpoint, R)), 15000);
+      assert.deepEqual(opened().slice(before), url ? [url] : [], R.id);
+      await call("auto_set", { endpoint: P, on: false });
+    }
+    delete process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN;
+    fs.rmSync(path.join(cfgDir, "config.json"));
+    fs.rmSync(work, { recursive: true, force: true });
+  }
+  console.log("25 host ids: only Claude Desktop's local_… ids, only for Claude chats, only as Desktop's own record has them");
+}
+
+// 25b. where a chat was last seen calling from: kept per chat, shown with its
+// links, replaced by the next report; nothing else is taken
+{
+  const P = { app: "claude", id: "seen-primary" };
+  const link = await call("link_create", { primary: P, request: "seen" });
+  const lastSeen = async () => (await call("status", { endpoint: P })).links.find((l) => l.id === link.id).lastSeen;
+  assert.deepEqual(await lastSeen(), { primary: null });
+  await call("seen", { endpoint: P, surface: "cli" });
+  assert.equal((await lastSeen()).primary.surface, "cli");
+  await call("seen", { endpoint: P, surface: "app" });
+  assert.equal((await lastSeen()).primary.surface, "app", "the newest report wins");
+  await assert.rejects(call("seen", { endpoint: P, surface: "desktop" }), /not a chat and surface/);
+  await call("link_close", { linkId: link.id });
+  console.log("25b last seen: per chat, shown with its links, the newest report wins, only app, cli or unknown");
+}
 
 // 26. bridge_send goes to the link that was checked before sending, even if a
 // newer link appears in between; a link closed meanwhile is refused
@@ -1523,7 +1644,7 @@ console.log("25 host ids: only Claude Desktop's local_… ids, only for Claude c
   const reach = () => call("reach", { endpoint: R });
   const first = await call("link_create", { primary: P, advisor: R, request: "Review it." });
   const req = await until(() => state().messages.find((m) => m.linkId === first.id && m.kind === "review-request"));
-  assert.deepEqual(await reach(), { listening: false, busy: false, hostId: null }, "handed nothing yet: closed");
+  assert.deepEqual(await reach(), { listening: false, busy: false, hostId: null, seen: null }, "handed nothing yet: closed (and never seen calling)");
   await call("wake_ack", { ids: [req.id], at: Date.now() - 31 * 60_000 });
   assert.equal((await reach()).busy, false, "woken over 30 minutes ago and quiet since: no longer busy");
   await call("receive", { side: "claude", endpoint: R, id: req.id }); // read in a turn
@@ -1542,7 +1663,7 @@ console.log("25 host ids: only Claude Desktop's local_… ids, only for Claude c
   const listener = path.join(dir, "listeners", "claude-claude-reach-busy.json");
   fs.mkdirSync(path.dirname(listener), { recursive: true });
   fs.writeFileSync(listener, JSON.stringify({ pid: process.pid, startedAt: Date.now(), beat: Date.now() }));
-  assert.deepEqual(await reach(), { listening: true, busy: false, hostId: null });
+  assert.deepEqual(await reach(), { listening: true, busy: false, hostId: null, seen: null });
   fs.rmSync(listener);
   console.log("45 a Claude chat without a listener is busy, not closed, from being handed a message in a turn until that turn ends (Stop or an error), for at most 30 minutes after it was last active");
 }

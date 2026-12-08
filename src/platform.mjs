@@ -38,30 +38,80 @@ export const codexHome = () => process.env.CODEX_HOME || path.join(home, ".codex
 export const claudeConfigDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
 
 const exe = (name) => (IS_WIN ? `${name}.exe` : name);
+// a CLI that is a script, started with this node (see commandOf)
+const SCRIPT = /\.m?js$/i;
 
-function onPath(name) {
+// Can p be started as a command: a file (not a folder) and, outside Windows,
+// one with the exec permission, unless it's a script run with node (see
+// commandOf). Windows has no exec bit: its extension (PATHEXT) decides.
+export function runnable(p, win = IS_WIN) {
+  try {
+    if (!fs.statSync(p).isFile()) return false;
+    if (!win && !SCRIPT.test(p)) fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Every file a command name finds on PATH that can be started, in the order
+// the shell tries them: one that can't (a folder, no exec permission)
+// doesn't hide one later on PATH
+function* allOnPath(name) {
   const exts = IS_WIN ? (process.env.PATHEXT || ".EXE;.CMD").split(";") : [""];
   for (const dir of (process.env.PATH || "").split(path.delimiter)) {
     for (const ext of exts) {
       const p = path.join(dir, name + ext.toLowerCase());
-      if (dir && fs.existsSync(p)) return p;
+      if (dir && runnable(p)) yield p;
     }
   }
-  return null;
+}
+export const onPath = (name) => allOnPath(name).next().value ?? null;
+
+// The first of `names` in a folder or any folder above it, as a path, or
+// null. The folders are the real ones (links and junctions followed), from
+// the nearest one that exists: parts not made yet hold nothing.
+// Only "not there" (ENOENT, ENOTDIR) counts as absence; anything else (no
+// permission, a link whose target is gone, so whose real place isn't known, a
+// drive that isn't there) throws: what is above it isn't known.
+export function foundAbove(start, names) {
+  // its stat (links followed or not), or null when it isn't there
+  const statOf = (p, stat) => {
+    try {
+      return stat(p);
+    } catch (e) {
+      if (e.code === "ENOENT" || e.code === "ENOTDIR") return null;
+      throw new Error(`can't check ${p} (${e.code ?? e.message})`);
+    }
+  };
+  // true, false (not there), or throws
+  const there = (p) => {
+    if (statOf(p, fs.statSync)) return true;
+    if (statOf(p, fs.lstatSync)) throw new Error(`${p} is a link whose target isn't there`);
+    return false;
+  };
+  let d = path.resolve(start);
+  while (!there(d) && path.dirname(d) !== d) d = path.dirname(d);
+  for (d = fs.realpathSync.native(d); ; d = path.dirname(d)) {
+    const found = names.map((n) => path.join(d, n)).find(there);
+    if (found) return found;
+    if (path.dirname(d) === d) return null;
+  }
+}
+
+// The folders right under d (none if it can't be read)
+function subdirs(d) {
+  try {
+    return fs.readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(d, e.name));
+  } catch {
+    return [];
+  }
 }
 
 // <root>/<version>/<hash>/<file> layouts: newest file wins
 function newestIn(root, depth, file) {
   let dirs = [root];
-  for (let i = 0; i < depth; i++) {
-    dirs = dirs.flatMap((d) => {
-      try {
-        return fs.readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(d, e.name));
-      } catch {
-        return [];
-      }
-    });
-  }
+  for (let i = 0; i < depth; i++) dirs = dirs.flatMap(subdirs);
   return (
     dirs
       .map((d) => path.join(d, file))
@@ -72,13 +122,15 @@ function newestIn(root, depth, file) {
 
 const firstExisting = (paths) => paths.find((p) => p && fs.existsSync(p)) ?? null;
 
-// Claude Code CLI: a standalone install, or the copy bundled with Claude
-// Desktop (<version>/<hash>/claude.exe on Windows, .../claude.app on macOS)
+// Claude Code CLI: one on PATH (npm's, as its script), the standalone
+// install's (~/.local/bin, which an app started from the desktop may not have
+// on PATH), or the copy bundled with Claude Desktop (<version>/<hash>/claude.exe
+// on Windows, .../claude.app on macOS). Started with commandOf.
 export function findClaudeCli() {
   if (process.env.AGENT_REVIEW_BRIDGE_CLAUDE_BIN) return process.env.AGENT_REVIEW_BRIDGE_CLAUDE_BIN;
   const bundled = IS_WIN ? path.join(winAppData(), "Claude", "claude-code") : IS_MAC ? path.join(macAppSupport, "Claude", "claude-code") : null;
   const file = IS_MAC ? path.join("claude.app", "Contents", "MacOS", "claude") : exe("claude");
-  return onPath("claude") ?? (bundled && newestIn(bundled, 2, file)) ?? process.env.CLAUDE_CODE_EXECPATH ?? null;
+  return startableOnPath("claude") ?? firstExisting([path.join(home, ".local", "bin", exe("claude"))]) ?? (bundled && newestIn(bundled, 2, file)) ?? process.env.CLAUDE_CODE_EXECPATH ?? null;
 }
 
 // Google's Antigravity CLI, for Gemini reviewers (see headless.mjs). An app
@@ -88,22 +140,57 @@ export function findAgyCli() {
   return onPath("agy") ?? firstExisting([path.join(home, ".local", "bin", exe("agy")), IS_WIN && path.join(winLocalAppData(), "agy", "bin", "agy.exe")]);
 }
 
+// ChatGPT Desktop's own codex where the app installs it, or null
+const desktopCodex = () =>
+  IS_WIN ? newestIn(path.join(winLocalAppData(), "OpenAI", "Codex", "bin"), 1, "codex.exe") : IS_MAC ? codexInMacApps(["/Applications", path.join(home, "Applications")]) : null;
+
 // Codex CLI bundled with ChatGPT Desktop (the app server API we drive), and
 // where it came from: "override" (AGENT_REVIEW_BRIDGE_CODEX_BIN), "app", or "path". A
 // codex on PATH is a separate install whose version can differ from the app's.
 export function locateCodexCli() {
   if (process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN) return { path: process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN, source: "override" };
-  const app = IS_WIN
-    ? newestIn(path.join(winLocalAppData(), "OpenAI", "Codex", "bin"), 1, "codex.exe")
-    : IS_MAC
-      ? codexInMacApps(["/Applications", path.join(home, "Applications")])
-      : null;
+  const app = desktopCodex();
   if (app) return { path: app, source: "app" };
-  const found = onPath("codex");
+  const found = startableOnPath("codex");
   return found ? { path: found, source: "path" } : null;
 }
 
+// npm installs a CLI on Windows as a .cmd shim, which can't be started without
+// a shell (spawn fails with EINVAL; measured with @openai/codex 0.174): the
+// package's own script, which the shim runs with node, is used instead (see
+// commandOf). Anything else is left as it is. What each package's shim runs,
+// as its package declares it (npm view <package> bin, December 2026): Claude
+// Code's is a native claude.exe now (2.1.337), its cli.js before (2.0).
+const NPM_SCRIPTS = { codex: [["@openai", "codex", "bin", "codex.js"]], claude: [["@anthropic-ai", "claude-code", "bin", "claude.exe"], ["@anthropic-ai", "claude-code", "cli.js"]] };
+function npmShimScript(bin, name) {
+  if (!bin || !IS_WIN || !/\.(cmd|bat)$/i.test(bin)) return bin;
+  return firstExisting(NPM_SCRIPTS[name].map((parts) => path.join(path.dirname(bin), "node_modules", ...parts)));
+}
+
+// The first file a command name finds on PATH that can be started: one that
+// can't (another package manager's shim, say) doesn't hide one later on PATH
+function startableOnPath(name) {
+  for (const bin of allOnPath(name)) {
+    const found = npmShimScript(bin, name);
+    if (found) return found;
+  }
+  return null;
+}
+
+// How to start a CLI: a script with this node, anything else as it is
+export const commandOf = (bin, args) => (SCRIPT.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args]);
+
 export const findCodexCli = () => locateCodexCli()?.path ?? null;
+
+// ChatGPT Desktop installed here: its own codex where the app installs it,
+// whichever codex the bridge runs (one AGENT_REVIEW_BRIDGE_CODEX_BIN names
+// may be the Codex CLI's, or gone). (tests: AGENT_REVIEW_BRIDGE_FAKE_DESKTOP
+// "1" or "0")
+export function chatgptDesktopInstalled() {
+  const fake = process.env.AGENT_REVIEW_BRIDGE_FAKE_DESKTOP;
+  if (fake) return fake === "1";
+  return !!desktopCodex();
+}
 
 // ChatGPT.app first: the queue we drive is ChatGPT Desktop's. Current builds
 // ship the CLI in Resources/codex-cli, described by codex-package.json; older
@@ -158,7 +245,74 @@ const RUNNING = IS_WIN
   : IS_MAC
     ? { cmd: "ps", args: ["-axo", "command="], running: (out) => /\/(ChatGPT|Codex)\.app\/Contents\/MacOS\/(ChatGPT|Codex)(\s|$)/m.test(out) }
     : null;
-if (RUNNING) RUNNING.opts = { encoding: "utf8", timeout: 10_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 };
+// (how the OS process queries here run)
+const PROC_OPTS = { encoding: "utf8", timeout: 10_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 };
+if (RUNNING) RUNNING.opts = PROC_OPTS;
+
+// A process's parent, executable ("" if not given) and command line,
+// { ppid, exe, command }, or null. Without blocking: on Windows the query
+// takes about half a second.
+function processInfo(pid) {
+  const run = (cmd, args) => new Promise((resolve) => execFile(cmd, args, PROC_OPTS, (err, out) => resolve(err ? null : String(out ?? ""))));
+  if (IS_WIN)
+    return run("powershell.exe", [
+      "-NoProfile",
+      "-Command",
+      `Get-CimInstance Win32_Process -Filter 'ProcessId=${Number(pid)}' | ForEach-Object { $_.ParentProcessId; "$($_.ExecutablePath)"; if ($_.CommandLine) { $_.CommandLine } else { $_.ExecutablePath } }`,
+    ]).then((out) => {
+      const [ppid, exe, ...command] = (out ?? "").trim().split(/\r?\n/);
+      return ppid ? { ppid: Number(ppid), exe: exe ?? "", command: command.join(" ") } : null;
+    });
+  // (Windows's executable is the OS's own full path; ps's comm is not: on
+  // macOS it's argv[0], whatever the starter passed, on Linux only a name)
+  return Promise.all([run("ps", ["-o", "ppid=,command=", "-p", String(Number(pid))]), run("ps", ["-o", "comm=", "-p", String(Number(pid))])]).then(([out, comm]) => {
+    const m = /^\s*(\d+)\s+(.*)$/s.exec((out ?? "").trim());
+    return m ? { ppid: Number(m[1]), exe: (comm ?? "").trim(), command: m[2] } : null;
+  });
+}
+
+// Where the chat a server serves runs, told from the processes above it:
+// "app" (Claude Desktop, ChatGPT Desktop), "cli" (Claude Code CLI, Codex CLI)
+// or "unknown". The server's own parent decides, never an ancestor further up
+// (a CLI started from Claude Desktop's terminal has Desktop above it), and no
+// environment variable (inherited by whatever a Desktop session starts):
+// - Claude: the claude that started the server is Desktop's bundled copy
+//   (…/Claude/claude-code/…) or another one;
+// - Codex: the app-server that started it is the CLI's managed daemon
+//   (--managed-daemon), or one ChatGPT Desktop started.
+// Measured on Windows (December 2026); the macOS forms follow the same paths.
+// Which app a process is comes from its program only, never a word among its
+// arguments: its executable (see processInfo), else what its command line
+// starts (quoted, or up to a space); and only from a full path: a bare name
+// (a macOS argv[0] started from PATH, a `cmd.exe /c …`) is too weak to tell
+// by, so it gives "" here and "unknown" there.
+const programOf = (p) => {
+  const program = (p?.exe ? String(p.exe) : String(p?.command ?? "").replace(/^"([^"]*)".*$|^(\S*).*$/s, "$1$2")).replace(/\\/g, "/");
+  return /^(\/|[A-Za-z]:\/)/.test(program) ? program : "";
+};
+export function surfaceFrom(side, parent, grandparent) {
+  const cmd = (p) => String(p?.command ?? "").replace(/\\/g, "/");
+  if (side === "claude") {
+    const program = programOf(parent);
+    if (!/\/claude(\.exe)?$/i.test(program)) return "unknown";
+    return /\/Claude\/claude-code\//i.test(program) ? "app" : "cli";
+  }
+  if (side === "openai") {
+    if (!/\bapp-server\b/.test(cmd(parent))) return "unknown";
+    if (/--managed-daemon\b/.test(cmd(parent))) return "cli";
+    return /\/(ChatGPT|Codex)\.exe$|\/(ChatGPT|Codex)\.app\/Contents\/MacOS\/(ChatGPT|Codex)$/i.test(programOf(grandparent)) ? "app" : "unknown";
+  }
+  return "unknown";
+}
+
+// This server's surface (see surfaceFrom), looked up once: a parent doesn't
+// change for as long as its child runs
+export async function serverSurface(side) {
+  if (process.env.AGENT_REVIEW_BRIDGE_TEST_SURFACE) return process.env.AGENT_REVIEW_BRIDGE_TEST_SURFACE;
+  const parent = await processInfo(process.ppid);
+  const grandparent = side === "openai" && parent?.ppid ? await processInfo(parent.ppid) : null;
+  return surfaceFrom(side, parent, grandparent);
+}
 
 // tests: AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING=1 running, =0 closed, other: unknown
 function fakeRunning() {
@@ -169,7 +323,7 @@ function fakeRunning() {
 // Start ChatGPT Desktop in the background (its own delivery then wakes the
 // thread). Throws if the OS can't.
 export function openChatgpt() {
-  if (fakeOpen()) return;
+  if (fakeOpen("ChatGPT Desktop")) return;
   if (IS_MAC) execFileSync("open", ["-g", "-b", "com.openai.codex"], { stdio: "ignore" });
   else openUrl("codex://");
 }
@@ -185,24 +339,71 @@ export function antigravityPlugin() {
 // Start the Antigravity App in the background; the bridge's plugin there then
 // hands over what waits for its chats
 export function openAntigravity() {
-  if (fakeOpen()) return;
+  if (fakeOpen("the Antigravity App")) return;
   if (IS_MAC) execFileSync("open", ["-g", "-b", "com.google.antigravity"], { stdio: "ignore" });
   else openUrl("antigravity://");
 }
 
-// Tests: AGENT_REVIEW_BRIDGE_FAKE_OPEN=1 opens nothing, =fail fails
-function fakeOpen() {
+// Tests: AGENT_REVIEW_BRIDGE_FAKE_OPEN=1 opens nothing (what it would open is
+// a line in <data dir>/fake-opened.log), =fail fails
+function fakeOpen(what) {
   const fake = process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN;
   if (fake === "fail") throw new Error("can't open (test)");
+  if (fake === "1") fs.appendFileSync(path.join(dataDir(), "fake-opened.log"), `${what}\n`);
   return fake === "1";
 }
 
 // What opens a Claude Code session in Claude Desktop, by Desktop's own id for it
 export const claudeSessionUrl = (hostId) => `claude://code/continue?session=${hostId}`;
+// Claude Desktop's session ids, as claude://code/continue?session= accepts them
+export const HOST_ID = /^local_[A-Za-z0-9-]{1,64}$/;
+
+// Claude Desktop keeps a record of each session of its Code tab in
+// claude-code-sessions/<account>/<org>/<host id>.json, naming the Claude Code
+// session it runs (cliSessionId; a session that moved into a worktree also
+// has enteredWorktree.cliSessionId, the same id in every record measured).
+// Undocumented; measured on Windows with Claude Desktop 18.35 (December 2026),
+// and the same layout seen in a review on macOS, under Application Support.
+export function claudeDesktopSessionsDir() {
+  if (process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR) return process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR;
+  if (IS_WIN) return path.join(winAppData(), "Claude", "claude-code-sessions");
+  if (IS_MAC) return path.join(macAppSupport, "Claude", "claude-code-sessions");
+  return null;
+}
+
+// Is hostId Claude Desktop's own id for Claude Code session sessionId? Only
+// Desktop's record says so: CLAUDE_CODE_HOST_SESSION_ID is inherited by
+// whatever a Desktop session starts (a CLI run from its shell, or Desktop's own
+// claude binary run by hand), so it alone proves nothing. A record naming two
+// different sessions is ambiguous (which one Desktop opens wasn't measured),
+// so it confirms neither.
+// "match"; "other": Desktop's record is there and isn't this session's (an
+// inherited id, or a record Desktop hasn't finished writing); "none": no
+// record (yet: Desktop writes it as the session starts), or none that can be
+// read. Neither is for good: a record seen early can match later.
+export function desktopHostState(sessionId, hostId) {
+  const root = claudeDesktopSessionsDir();
+  if (!root || !sessionId || !HOST_ID.test(hostId ?? "")) return "none";
+  let found = false;
+  for (const org of subdirs(root).flatMap(subdirs)) {
+    let rec;
+    try {
+      rec = JSON.parse(fs.readFileSync(path.join(org, `${hostId}.json`), "utf8"));
+    } catch {
+      continue;
+    }
+    if (rec?.sessionId !== hostId) continue; // not a record of that id
+    const moved = rec.enteredWorktree?.cliSessionId;
+    if (rec.cliSessionId === sessionId && (!moved || moved === sessionId)) return "match";
+    found = true;
+  }
+  return found ? "other" : "none";
+}
+export const desktopHostOf = (sessionId, hostId) => desktopHostState(sessionId, hostId) === "match";
 
 // Hand a URL (codex://…) to the OS protocol handler
 export function openUrl(url) {
-  if (fakeOpen()) return;
+  if (fakeOpen(url)) return;
   // empty title arg so `start` doesn't take the URL as the window title
   if (IS_WIN) execFileSync("cmd.exe", ["/d", "/c", "start", "", url], { stdio: "ignore" });
   else if (IS_MAC) execFileSync("open", ["-g", url], { stdio: "ignore" }); // -g: don't bring the app to the front

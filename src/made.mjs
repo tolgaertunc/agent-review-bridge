@@ -57,7 +57,11 @@ export const isRecorded = (kind, id) => SAFE.test(id ?? "") && fs.existsSync(pat
 // once the chat is deleted (or found gone)
 export function forget(kind, id) {
   if (!SAFE.test(id ?? "")) return;
-  fs.rmSync(path.join(dirOf(kind), kind === "gemini-app" ? id : `${id}.json`), { force: true });
+  try {
+    fs.rmSync(path.join(dirOf(kind), kind === "gemini-app" ? id : `${id}.json`), { force: true });
+  } catch {
+    // left on record; the next cleanup finds the chat gone
+  }
 }
 
 // ------------------------------------------------------------ the user's word

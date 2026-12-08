@@ -16,22 +16,23 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { call, keepOwner, SIDES, HOST_ID, nextStep, chatName, NO_GROUP_EVERY_TURN } from "./broker.mjs";
-import { reviewRequest } from "./request.mjs";
+import { call, keepOwner, SIDES, HOST_ID, nextStep, chatName, NO_GROUP_EVERY_TURN, CLAUDE_WHERE } from "./broker.mjs";
+import { reviewRequest, removePatches } from "./request.mjs";
 import { identify, endpointOf } from "./caller.mjs";
 import { pathInfo, fingerprint } from "./git.mjs";
 import { AUTO_RULES, AUTO_RULES_EVERY, reviewerOf } from "./auto.mjs";
-import { HEADLESS, pickModel } from "./headless.mjs";
+import { HEADLESS, pickModel, headlessBin, patchDir } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
-import { readConfig, writeConfig } from "./config.mjs";
+import { readConfig, writeConfig, wakeUnknown, wakeHere } from "./config.mjs";
 import { CHAT_ID, transcriptOf } from "./antigravity.mjs";
 import { askForChat, madeIn, isMade } from "./appchats.mjs";
 import { remember, lastPrompt, isRecorded, CLEANUP_COMMAND } from "./made.mjs";
 import { listCleanup, runCleanup, KINDS_OF, LABEL } from "./cleanup.mjs";
 import { REVIEWER_BRIEF, EVERY_TURN_BRIEF } from "./common.mjs";
-import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, dataDir } from "./platform.mjs";
+import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, dataDir, serverSurface } from "./platform.mjs";
 import * as rc from "./readchat.mjs";
-import { lookupClaude, readClaudePage, findClaude } from "./chats.mjs";
+import { lookupClaude, readClaudePage, findClaude, claudeStartFolder } from "./chats.mjs";
+import { resumeCommand, USER_TERMINAL } from "./shell.mjs";
 
 const sideArg = process.argv.indexOf("--side");
 const SIDE = sideArg > -1 ? process.argv[sideArg + 1] : process.env.AGENT_REVIEW_BRIDGE_SIDE;
@@ -67,16 +68,41 @@ const withRules = (t, structuredContent, { first = false } = {}) => {
 };
 
 // The calling chat. A Claude server that belongs to that session also
-// reports Claude Desktop's id for it, so the session can be opened later.
+// reports the Claude Desktop id it sees, so the session can be opened later;
+// the broker keeps it only if Desktop's own record matches, and it is
+// reported again with later calls until it does: Desktop writes that record
+// as the session starts, and one read early can be partial. (An id inherited
+// from another session never matches; that costs a few folder reads per call.)
 let hostReported = false;
 async function self(extra) {
   const endpoint = await endpointOf(SIDE, extra);
   const hostId = process.env.CLAUDE_CODE_HOST_SESSION_ID;
   if (!hostReported && SIDE === "claude" && endpoint?.id === process.env.CLAUDE_CODE_SESSION_ID && HOST_ID.test(hostId ?? "")) {
     hostReported = true;
-    await call("host", { endpoint, hostId }).catch(() => (hostReported = false));
+    await call("host", { endpoint, hostId }).then(
+      (r) => (hostReported = !!r?.ok),
+      () => (hostReported = false),
+    );
   }
+  if (endpoint && !REVIEWS_ONLY) seen(endpoint);
   return endpoint;
+}
+
+// Where the chats this server serves run (looked up once, in the
+// background), told to the broker as where each was last seen calling from:
+// again after SEEN_AGAIN_MS, so a chat moved between the app and the CLI
+// shows it without a write per call. (Antigravity's server reports none: it
+// doesn't look up its process at all.)
+const SURFACE = REVIEWS_ONLY ? null : serverSurface(SIDE).catch(() => "unknown");
+const SEEN_AGAIN_MS = 10 * 60_000;
+const seenAt = new Map();
+function seen(endpoint) {
+  const key = `${endpoint.app}:${endpoint.id}`;
+  if (Date.now() - (seenAt.get(key) ?? 0) < SEEN_AGAIN_MS) return;
+  // (a shared server sees many chats over time: those not seen lately go)
+  if (seenAt.size > 1000) for (const [k, at] of seenAt) if (Date.now() - at >= SEEN_AGAIN_MS) seenAt.delete(k);
+  seenAt.set(key, Date.now());
+  SURFACE.then((surface) => call("seen", { endpoint, surface })).catch(() => seenAt.delete(key));
 }
 
 const NO_PLUGIN =
@@ -89,19 +115,62 @@ const OLD_PLUGIN = "the Antigravity App still runs an older version of the bridg
 // opened first. A Claude chat still busy with a turn the bridge handed a
 // message to is open: what's sent reaches it when that turn ends (busy is a
 // guess: with open=true it is opened all the same, if the bridge knows how).
-// Returns a tool result to stop with, or null to go on.
-async function reach(target, { open, remember }) {
+// How the user opens a closed Claude Code session the bridge can't open: in
+// Claude Desktop, or, for one that ran in the CLI, by resuming it in the
+// folder it started in (where `claude --resume` finds it). Which of the two it
+// is isn't known (no Desktop record ties it to Desktop), so both are given.
+// Looked up within BY_HAND_MS: past that, the command comes without a folder
+// (a file system call that hangs isn't waited for; the lookup stops at its
+// next step).
+const BY_HAND_MS = 2_000;
+async function openClaudeByHand(id) {
+  const deadline = Date.now() + BY_HAND_MS;
+  const lookup = (async () => {
+    const s = (await lookupClaude(id, { deadline }))?.session;
+    return s && Date.now() <= deadline ? await claudeStartFolder(s, { deadline }) : null;
+  })().catch(() => null);
+  let timer;
+  const late = new Promise((resolve) => (timer = setTimeout(resolve, BY_HAND_MS, null)));
+  const folder = await Promise.race([lookup, late]).finally(() => clearTimeout(timer));
+  return `open it in Claude Desktop, or, if it's a Claude Code CLI session, run this in ${USER_TERMINAL}: ${resumeCommand(["claude", "--resume"], id, folder)}`;
+}
+
+// Returns a tool result to stop with, or null to go on. `gate`, if given, gets
+// noWake when nothing was asked because ChatGPT Desktop isn't woken here: the
+// op that sends then passes it on, so the broker doesn't wake it either, even
+// if its own read of config.json says otherwise by then (see post there)
+async function reach(target, { open, remember, gate }) {
   if (open && remember) writeConfig({ openClosedApps: "always" });
   if (!target) return null;
   // one the bridge runs itself has no app to open, only its command
-  if (HEADLESS[target.app]) return HEADLESS[target.app].find() ? null : text(`Nothing was sent: ${HEADLESS[target.app].missing}`);
+  if (HEADLESS[target.app]) {
+    const { error } = headlessBin(HEADLESS[target.app]);
+    return error ? text(`Nothing was sent: ${error}`) : null;
+  }
   if (target.app === "antigravity") {
     if (!antigravityPlugin()) return text(`Nothing was sent: ${NO_PLUGIN}`);
     if ((await call("reach", { endpoint: target })).old) return text(`Nothing was sent: ${OLD_PLUGIN}`);
   }
-  const isOpen = target.app === "openai" ? chatgptRunning() === true : await call("reach", { endpoint: target }).then((r) => r.listening || (r.busy && (!open || !r.hostId)));
+  // with codexWake "never" (or "auto" where ChatGPT Desktop wasn't found)
+  // nothing is opened for a Codex thread: whoever has it open runs the
+  // message, else it waits in its queue (see codexNote).
+  // Unknown (config.json unusable, nothing valid read before): nothing is
+  // sent on a guess
+  if (target.app === "openai") {
+    const { codexWake, error } = readConfig();
+    if (codexWake === null) return text(`Nothing was sent: ${wakeUnknown(error)}. Ask the user to fix config.json, then try again.`);
+    if (wakeHere(codexWake) === "never") {
+      if (gate) gate.noWake = true;
+      return null;
+    }
+  }
+  const r = target.app === "openai" ? null : await call("reach", { endpoint: target });
+  const isOpen = r ? r.listening || (r.busy && (!open || !r.hostId)) : chatgptRunning() === true;
   if (isOpen) return null;
   const what = { openai: "ChatGPT Desktop", antigravity: "the Antigravity App" }[target.app] ?? `the Claude Code session ${target.id}`;
+  // a Claude session the bridge can't open itself: there's nothing to ask
+  // the user's leave for, only how they open it
+  if (target.app === "claude" && !r.hostId) return text(`Nothing was sent: ${what} isn't open, and the bridge can't open it itself. Ask the user to ${await openClaudeByHand(target.id)}, then try again.`);
   if (!open && readConfig().openClosedApps !== "always")
     return text(
       `Nothing was sent: ${what} isn't open. Ask the user whether to open it. If they agree, call this tool again with the same arguments and open=true; ` +
@@ -110,11 +179,7 @@ async function reach(target, { open, remember }) {
   try {
     if (target.app === "openai") openChatgpt();
     else if (target.app === "antigravity") openAntigravity();
-    else {
-      const { hostId } = await call("reach", { endpoint: target });
-      if (!hostId) return text(`Nothing was sent: the bridge doesn't know how to open ${what}. Ask the user to open it in Claude Desktop, then try again.`);
-      openUrl(claudeSessionUrl(hostId));
-    }
+    else openUrl(claudeSessionUrl(r.hostId));
   } catch (e) {
     return text(`Nothing was sent: opening ${what} failed (${e.message || e}). Ask the user to open it, then try again.`);
   }
@@ -122,9 +187,35 @@ async function reach(target, { open, remember }) {
   return null;
 }
 
-// Said after sending to a Claude chat that is busy with a turn (see reach)
-const busyNote = async (target) =>
-  target?.app === "claude" && (await call("reach", { endpoint: target })).busy ? " That chat is still busy with a turn: it gets this when that turn ends." : "";
+// Said after sending: to a Claude chat that is busy with a turn (see reach),
+// or to a Codex thread nothing opens (see codexNote)
+const sentNote = async (target) =>
+  (target?.app === "claude" && (await call("reach", { endpoint: target })).busy ? " That chat is still busy with a turn: it gets this when that turn ends." : "") + (await codexNote(target));
+
+// Said after sending to a Codex thread when ChatGPT Desktop isn't woken
+// (codexWake "never", or "auto" where Desktop wasn't found): nothing opened it, so whoever has it open runs it, and
+// one open nowhere keeps it until the user opens it. Where it really runs
+// isn't known: a chat last seen calling from ChatGPT Desktop may still be open
+// there. `made`: a chat the bridge just made, in `folder` (an existing one's
+// folder isn't known here). With codexWake unknown the broker holds it.
+async function codexNote(endpoint, { made = false, folder } = {}) {
+  const { codexWake } = readConfig();
+  if (endpoint?.app !== "openai" || !endpoint.id || wakeHere(codexWake) === "auto") return "";
+  if (codexWake === null) return ` It waits for chat ${endpoint.id} until config.json's codexWake can be read (bridge_status says what's wrong).`;
+  const open = made && folder ? resumeCommand(["codex", "resume"], endpoint.id, folder) : `${resumeCommand(["codex", "resume"], endpoint.id)}, run in that chat's project folder`;
+  const seen = made ? null : (await call("reach", { endpoint }).catch(() => null))?.seen;
+  return (
+    ` ChatGPT Desktop isn't woken for chat ${endpoint.id} (${codexWake === "never" ? 'codexWake is "never"' : "it wasn't found on this computer"}).` +
+    (made
+      ? ` This new chat is open nowhere yet: ask the user to open it in the Codex CLI (${open}), where it then runs the request; or, to use a Codex CLI chat they already have open, ask for the review with reviewer='join' instead.`
+      : ` If that chat is open in the Codex CLI, it runs it there; if it's open nowhere, it waits until the user opens it (${open}).`) +
+    (seen?.surface === "app" ? " It was last seen calling from ChatGPT Desktop: if it's still open there, Desktop may run it instead (where it runs isn't known)." : "")
+  );
+}
+
+// codexNote for each of several chats a review went to (`made`: the folder
+// of each just made, by chat id)
+const codexNotes = async (chats, made = new Map()) => (await Promise.all(chats.filter(Boolean).map((e) => codexNote(e, { made: made.has(e.id), folder: made.get(e.id) })))).join("");
 
 const OPEN_ARGS = {
   open: z.boolean().optional().describe("Open the other app or chat first if it's closed; pass only after the user agreed"),
@@ -165,8 +256,10 @@ export const threadName = (name) => (name.startsWith(THREAD_PREFIX) ? name : THR
 const modelKey = (m) => String(m ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
 const sameModel = (a, b) => modelKey(a) === modelKey(b);
 
-// A new ChatGPT thread, read-only: it reviews, it doesn't touch the project
-async function newThread({ model, effort, name, seed, project }) {
+// A new ChatGPT thread, read-only: it reviews, it doesn't touch the project.
+// It works in `cwd` (the calling chat's folder, else this server's), which
+// the result gives back as the folder the Codex CLI resumes it in.
+async function newThread({ model, effort, name, seed, cwd = process.cwd(), project }) {
   // tests: the chats that would be made are listed in <data dir>/fake-threads.json
   // (=fail: ChatGPT can't be reached)
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
@@ -190,11 +283,11 @@ async function newThread({ model, effort, name, seed, project }) {
     fs.writeFileSync(file, JSON.stringify(made));
     await call("reviewer_chat", { endpoint: { app: "openai", id: threadId } });
     remember("codex", threadId, { name: threadName(name), project });
-    return { threadId, model };
+    return { threadId, model, cwd };
   }
   const { createThread, ModelChoiceError } = await import("./codex.mjs");
   try {
-    const t = await createThread({ model, effort, name: threadName(name), seed, sandbox: "read-only", onCreated: (id) => remember("codex", id, { name: threadName(name), project }) });
+    const t = { ...(await createThread({ model, effort, name: threadName(name), seed, sandbox: "read-only", cwd, onCreated: (id) => remember("codex", id, { name: threadName(name), project }) })), cwd };
     await call("reviewer_chat", { endpoint: { app: "openai", id: t.threadId } });
     return t;
   } catch (e) {
@@ -207,8 +300,13 @@ async function newThread({ model, effort, name, seed, project }) {
 // first review. { endpoint } or { refused }, with the model checked.
 async function headlessReviewer(app, asked) {
   const h = HEADLESS[app];
-  const bin = h.find();
-  if (!bin) return { refused: h.missing };
+  const { bin, error } = headlessBin(h);
+  if (error) return { refused: error };
+  // (one that lists no models: the model as given, and an effort it knows)
+  if (h.pick) {
+    const { model, effort, refused } = h.pick(asked);
+    return refused ? { refused } : { endpoint: { app, id: crypto.randomUUID(), model, ...(effort && { effort }) } };
+  }
   const { slug, refused } = await modelOf(h, bin, asked);
   return refused ? { refused } : { endpoint: { app, id: crypto.randomUUID(), model: slug } };
 }
@@ -271,17 +369,19 @@ server.registerTool(
     const peer = !target.linkId && target.to.app === "claude" ? await call("reach", { endpoint: target.to }) : null;
     const waits = !!peer && !peer.listening && ((!open && readConfig().openClosedApps !== "always") || !peer.hostId);
     let busy = "";
+    const gate = {};
     if (!waits) {
-      const stop = await reach(target.to, { open, remember });
+      const stop = await reach(target.to, { open, remember, gate });
       if (stop) return stop;
-      busy = await busyNote(target.to);
+      busy = await sentNote(target.to);
     }
     // no link: auto mode's pairing, to the chat checked here
-    const r = await call("send", { endpoint, text: t, replyTo: reply_to, ...(target.linkId ? { linkId: target.linkId } : { channel: true, to: target.to }) });
+    const r = await call("send", { endpoint, text: t, replyTo: reply_to, ...gate, ...(target.linkId ? { linkId: target.linkId } : { channel: true, to: target.to }) });
     const f = r.lastFailure;
     return text(
       `Sent ${r.id} to ${r.to.app} chat ${r.to.id} (${r.linkId ? `link ${r.linkId}` : "auto mode"}). The user can't see tool calls: write what you sent in your reply.` +
-        (waits ? " That chat isn't listening right now (it's in the middle of a turn, or not open in Claude Desktop): it gets the message when that turn ends, or once it's open again." : busy) +
+        (waits ? ` That chat isn't listening right now (it's in the middle of a turn, or not open in ${CLAUDE_WHERE}): it gets the message when that turn ends, or once it's open again.` : busy) +
+        (waits && !peer.hostId && !peer.busy ? ` The bridge can't open it itself: if the user wants it now, ask them to ${await openClaudeByHand(target.to.id)}.` : "") +
         (f ? ` Note: that chat's last turn, at ${when(f.at)}, ended with an error (${f.error}${f.details ? `: ${f.details}` : ""}); it may not answer until it recovers.` : ""),
       r,
     );
@@ -332,16 +432,21 @@ const WAIT = "Wait for the answer, and don't change the files under the review's
 // Where a reviewer can run (openai, antigravity and join: a chat; the others:
 // run by the bridge)
 const REVIEWERS = ["openai", "join", "antigravity", ...Object.keys(HEADLESS)];
-const GEMINI =
+const OTHER_REVIEWERS =
   "reviewer='gemini' has Gemini review it: the bridge runs Google's Antigravity CLI for it, read-only, with no chat in an app, and the answer comes back the same way " +
   "(model such as 'gemini-4-neon' with effort 'high'; one it doesn't offer is refused with the list). Gemini only answers reviews: it can't be messaged with bridge_send. " +
   "reviewer='antigravity' has a Gemini chat in the Antigravity App review it, where the user can follow it: a new one the bridge makes, read-only (model and effort as for Gemini), " +
-  "or an open one (thread_id, the id the user copies from that chat), which keeps its own model and permissions. Use it when the user wants Gemini in the app; else 'gemini'. ";
+  "or an open one (thread_id, the id the user copies from that chat), which keeps its own model and permissions. Use it when the user wants Gemini in the app; else 'gemini'. " +
+  "reviewer='codex' has Codex review it the same way, run by the bridge with the Codex CLI (codex exec), read-only, with no chat in an app (model as Codex names it; effort low to ultra); " +
+  "reviewer='openai' is a chat in ChatGPT Desktop instead. reviewer='claude-code' has Claude review it, run by the bridge with the Claude Code CLI (claude -p), with file reading tools only: " +
+  "the changes go to it as a patch file, so it can't be auto mode's reviewer of every turn (model such as 'opus'; effort low to max). Like Gemini, they only answer reviews. ";
+// the reviewers the bridge runs itself, as the `reviewer` choices name them
+const RUN_BY_BRIDGE = "'gemini', 'codex' or 'claude-code' a reviewer the bridge runs itself (Gemini, Codex or Claude, with no chat in an app)";
 
 // An extra reviewer, besides the main one (bridge_review also, bridge_auto also)
 const EXTRA = z.object({
-  reviewer: z.enum(REVIEWERS).optional().describe("'openai' a ChatGPT chat the bridge makes; 'gemini' Gemini, run by the bridge; 'antigravity' a Gemini chat in the Antigravity App (a new one, or thread_id); 'join' the chat that joins with a code, in any app"),
-  model: z.string().optional().describe("Model for a ChatGPT chat or Gemini reviewer the bridge makes"),
+  reviewer: z.enum(REVIEWERS).optional().describe(`'openai' a ChatGPT chat the bridge makes; ${RUN_BY_BRIDGE}; 'antigravity' a Gemini chat in the Antigravity App (a new one, or thread_id); 'join' the chat that joins with a code, in any app`),
+  model: z.string().optional().describe("Model for a ChatGPT chat the bridge makes, or for a reviewer the bridge runs itself"),
   effort: z.string().optional().describe("Reasoning effort for it"),
   thread_id: z.string().optional().describe("An existing ChatGPT chat (not this chat itself), or with reviewer='antigravity' a Gemini chat's id"),
 });
@@ -438,15 +543,15 @@ server.registerTool(
         : "In auto mode a review without round_of goes to auto mode's reviewer, by default a Claude Code chat; before there is one, the review gives a join code, and the chat that joins stays the reviewer " +
           "(reviewer='join' while there is one asks a reviewer of its own). If auto mode was turned on with a ChatGPT reviewer (reviewer='openai' or thread_id), reviews go to that chat, as from Claude. ") +
       "reviewer='join' returns a code for an existing chat, which then calls bridge_link_join. The answer arrives as a new turn. " +
-      GEMINI +
-      "In auto mode it is a reviewer of its own for this review only; to keep Gemini as one of auto mode's reviewers, name it in bridge_auto. " +
+      OTHER_REVIEWERS +
+      "In auto mode such a reviewer is one of its own for this review only; to keep it as one of auto mode's reviewers, name it in bridge_auto. " +
       "To have it reviewed by more than one chat (the user wants two approvals, say), name the others in `also`: it is approved only once all approve, and all their answers arrive together; " +
       "the next round (round_of) goes to all of them, each told what the others said. In auto mode, a review going to auto mode's reviewer goes to auto mode's extra reviewers too, unless `also` is given.",
     inputSchema: {
       request: z.string().describe("What to review and what you want to know"),
       reviewer: z.enum(REVIEWERS).optional().describe("Where the reviewer runs (not needed with round_of, or in auto mode)"),
       round_of: z.string().optional().describe("Link id of the previous round (e.g. L7) to ask the same reviewer for the next round, or again after it got no answer; without paths it reviews the previous round's paths"),
-      model: z.string().optional().describe("Model for a new ChatGPT reviewer thread, as ChatGPT lists it (id or name), or for a Gemini reviewer"),
+      model: z.string().optional().describe("Model for a new ChatGPT reviewer thread, as ChatGPT lists it (id or name), or for a reviewer the bridge runs itself"),
       effort: z.string().optional().describe("Reasoning effort for it, e.g. low, medium, high"),
       kind: z.enum(["code", "plan"]).optional().describe("What is reviewed: code (default) or a plan before implementing it"),
       paths: z.array(z.string()).optional().describe("Folders or files the work changed (default: this chat's folder, or with round_of the previous round's; none for a plan)"),
@@ -553,109 +658,143 @@ server.registerTool(
     const plan = round && !kind ? round.plan : kind === "plan";
     // a next round without paths reviews where the earlier round did. Named
     // paths are made absolute as this request reads them, so a later round
-    // reads the same ones even from a server started in another folder
+    // reads the same ones even from a server started in another folder; a
+    // code review that names none is kept with the folder it read, so a
+    // later round doesn't move to the chat's folder of that moment
     if (round && !paths?.length && round.paths?.length) paths = round.paths;
     else if (paths?.length) paths = paths.map((p) => path.resolve(p));
+    const folder = projectDir(extra);
+    const askedPaths = paths?.length ? paths : !plan && folder ? [path.resolve(folder)] : undefined;
     // 2. The request, built and size-checked before anything is opened or made
     // (a next round of several reviewers: one text each, with its own earlier
     // answers, from one read of the paths)
     if (REVIEWS_ONLY && !plan && !paths?.length) return text(`Nothing was sent: ${NO_FOLDER}`);
-    const req = reviewRequest({ side: SIDE, request, plan, paths, folder: projectDir(extra), includeDiff: include_diff, auto, previous: round?.previous, each: round?.group?.map((g) => g.previous) });
-    if (req.error) return text(req.error);
-    const reqs = Object.fromEntries((round?.group ?? []).map((g, i) => [g.roundOf, req.texts[i]]));
-    // 3. The reviewers' apps open and able to answer; checked before a round is used up
     const targets = [...(round?.group ? round.group.map((g) => g.advisor) : [target]), ...extras.map((x) => x.endpoint ?? (x.joinReviewer ? null : { app: x.slug !== undefined ? "antigravity" : "openai", id: null }))].filter(Boolean);
-    for (const t of targets) {
-      const stop = await reach(t, { open, remember });
-      if (stop) return stop;
-    }
-    if (targets.some((t) => t.app === "openai")) {
-      const stop = await chatgptBlocked();
-      if (stop) return stop;
-    }
-    const busy = await busyNote(target);
-    // 4. Sent
-    if (round?.group) {
-      const r = await call("link_continue", { primary, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths, askedPaths: paths });
-      return withRules(
-        `Round ${r.round} (${r.group.map((g) => `${g.id}, the ${chatName(g.advisor)}${g.retry ? ", a retry" : ""}`).join("; ")}) sent to all ${r.group.length} reviewers of ${round_of}: ` +
-          `it's approved only once all approve, and their answers arrive together as one result, as a new turn. ${WAIT}`,
-        r,
+    // a reviewer among them with no shell gets the complete changes as patch
+    // files, kept while the review is open (see the broker's dropRuns)
+    const patch = targets.some((t) => HEADLESS[t.app]?.patchFile) ? crypto.randomUUID() : null;
+    // until a broker call takes them for a link, they are this request's
+    // alone: gone with it when it stops early or fails (a call that failed
+    // may have made its link: the broker drops them once no open review has them)
+    let handed = false;
+    const handOver = async (op, args) => {
+      handed = true;
+      const r = await call(op, args);
+      if (r?.stale) handed = false; // refused: no link has them
+      return r;
+    };
+    try {
+      const req = reviewRequest({ side: SIDE, request, plan, paths, folder, includeDiff: include_diff, auto, previous: round?.previous, each: round?.group?.map((g) => g.previous), patchDir: patch && patchDir(patch) });
+      if (req.error) return text(req.error);
+      const reqs = Object.fromEntries((round?.group ?? []).map((g, i) => [g.roundOf, req.texts[i]]));
+      // what an approval covers, and the patch files that go with the request
+      const covers = { reqPaths: req.reqPaths, askedPaths, ...(patch && { patch }) };
+      // 3. The reviewers' apps open and able to answer; checked before a round is used up
+      const gate = {};
+      for (const t of targets) {
+        const stop = await reach(t, { open, remember, gate });
+        if (stop) return stop;
+      }
+      if (targets.some((t) => t.app === "openai")) {
+        const stop = await chatgptBlocked();
+        if (stop) return stop;
+      }
+      const busy = await sentNote(target);
+      // 4. Sent
+      if (round?.group) {
+        const r = await handOver("link_continue", { primary, ...gate, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, threadId: thread_id, ...covers });
+        return withRules(
+          `Round ${r.round} (${r.group.map((g) => `${g.id}, the ${chatName(g.advisor)}${g.retry ? ", a retry" : ""}`).join("; ")}) sent to all ${r.group.length} reviewers of ${round_of}: ` +
+            `it's approved only once all approve, and their answers arrive together as one result, as a new turn.${await codexNotes(r.group.map((g) => g.advisor))} ${WAIT}`,
+          r,
+        );
+      }
+      // the chats the bridge makes: in the Antigravity App, then the extra
+      // reviewers' ChatGPT ones (auto mode keeps its own)
+      const called = `${plan ? "Plan review" : "Review"}: ${request.trim().slice(0, 40)}`;
+      for (const x of [main, ...extras]) {
+        if (x.slug === undefined || x.endpoint) continue;
+        const t = await newAppChat({ slug: x.slug, name: (x === main && name) || called });
+        if (t.refused) return text(`Nothing was sent. ${t.refused}`);
+        if (x === main) main.made = t.endpoint;
+        else x.endpoint = t.endpoint;
+      }
+      const madeExtras = new Map();
+      for (const x of extras) {
+        if (x.endpoint || x.joinReviewer) continue;
+        const t = await newThread({ model: x.model ?? undefined, effort: x.effort ?? undefined, name: called, seed: REVIEWER_BRIEF, cwd: folder ?? undefined, project: folder ?? null });
+        if (t.refused) return text(t.refused);
+        x.endpoint = { app: "openai", id: t.threadId };
+        madeExtras.set(t.threadId, t.cwd);
+        // auto mode's reviewers changed meanwhile (another place, or another
+        // review filled it first): nothing is sent with a chat made for the old one
+        if (x.autoExtra != null && (await call("auto_extra", { endpoint: primary, slot: x.autoExtra, reviewer: x.endpoint, model: t.model ?? x.model })).stale)
+          return text(STALE_REVIEWERS);
+      }
+      const alsoArg = extras.map((x) => ({ advisor: x.endpoint ?? null, ...(x.autoExtra != null && { autoExtra: x.autoExtra }) }));
+      // how the user opens the extra reviewers' Codex chats, if nothing wakes them
+      const extrasNote = await codexNotes(
+        extras.map((x) => x.endpoint),
+        madeExtras,
       );
-    }
-    // the chats the bridge makes: in the Antigravity App, then the extra
-    // reviewers' ChatGPT ones (auto mode keeps its own)
-    const called = `${plan ? "Plan review" : "Review"}: ${request.trim().slice(0, 40)}`;
-    for (const x of [main, ...extras]) {
-      if (x.slug === undefined || x.endpoint) continue;
-      const t = await newAppChat({ slug: x.slug, name: (x === main && name) || called });
-      if (t.refused) return text(`Nothing was sent. ${t.refused}`);
-      if (x === main) main.made = t.endpoint;
-      else x.endpoint = t.endpoint;
-    }
-    for (const x of extras) {
-      if (x.endpoint || x.joinReviewer) continue;
-      const t = await newThread({ model: x.model ?? undefined, effort: x.effort ?? undefined, name: called, seed: REVIEWER_BRIEF, project: projectDir(extra) ?? null });
-      if (t.refused) return text(t.refused);
-      x.endpoint = { app: "openai", id: t.threadId };
-      // auto mode's reviewers changed meanwhile (another place, or another
-      // review filled it first): nothing is sent with a chat made for the old one
-      if (x.autoExtra != null && (await call("auto_extra", { endpoint: primary, slot: x.autoExtra, reviewer: x.endpoint, model: t.model ?? x.model })).stale)
-        return text(STALE_REVIEWERS);
-    }
-    const alsoArg = extras.map((x) => ({ advisor: x.endpoint ?? null, ...(x.autoExtra != null && { autoExtra: x.autoExtra }) }));
-    // with auto mode's extra reviewers, its main reviewer is checked too
-    // when the links are made (another chosen meanwhile: nothing is sent)
-    const guard = toAuto && extras.some((x) => x.autoExtra != null);
-    if (round) {
-      const r = await call("link_continue", { primary, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths, askedPaths: paths });
-      return withRules(
-        `${r.retry ? `Retry of round ${r.round}` : `Round ${r.round}`} (${r.id}) sent to the reviewer of ${round_of} (${["openai", "claude"].includes(r.advisor.app) ? `${r.advisor.app} chat ${r.advisor.id}` : `the ${chatName(r.advisor)}`}).${busy} The answer arrives as a new turn when it's ready. ${WAIT}`,
-        r,
-      );
-    }
-    // a plan auto mode consults on by its own choice goes on once approved
-    const noGate = plan && !!own_initiative && !!auto;
-    const what = plan ? "Plan review" : "Review";
-    if (reviewer === "join") {
-      const r = await call("link_create", { primary, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths: paths, also: alsoArg, ...(autoJoin && { autoReviewer: true }), ...(guard && { autoMain: null }) });
+      // with auto mode's extra reviewers, its main reviewer is checked too
+      // when the links are made (another chosen meanwhile: nothing is sent)
+      const guard = toAuto && extras.some((x) => x.autoExtra != null);
+      if (round) {
+        const r = await handOver("link_continue", { primary, ...gate, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, ...covers });
+        return withRules(
+          `${r.retry ? `Retry of round ${r.round}` : `Round ${r.round}`} (${r.id}) sent to the reviewer of ${round_of} (${["openai", "claude"].includes(r.advisor.app) ? `${r.advisor.app} chat ${r.advisor.id}` : `the ${chatName(r.advisor)}`}).${busy} The answer arrives as a new turn when it's ready. ${WAIT}`,
+          r,
+        );
+      }
+      // a plan auto mode consults on by its own choice goes on once approved
+      const noGate = plan && !!own_initiative && !!auto;
+      const what = plan ? "Plan review" : "Review";
+      if (reviewer === "join") {
+        const r = await handOver("link_create", { primary, ...gate, request: req.text, plan, noGate, ...covers, also: alsoArg, ...(autoJoin && { autoReviewer: true }), ...(guard && { autoMain: null }) });
+        if (r.stale) return text(STALE_REVIEWERS);
+        return withRules(
+          (autoJoin
+            ? `${what} ${r.id} is waiting for auto mode's reviewer. In the ${SIDE !== "openai" ? "chat that should review (any app)" : `${PEER_APP} chat that should review`}, ask it to call bridge_link_join with code ${r.joinCode}. ` +
+              "Tell the user that chat then stays auto mode's reviewer: later reviews go to it without a code."
+            : `${what} ${r.id} is waiting for a reviewer. In the chat that should review (any app), ask it to call bridge_link_join with code ${r.joinCode}.`) + groupNote(r.group) + extrasNote,
+          r,
+        );
+      }
+      if (standing) {
+        const r = await handOver("link_create", { primary, ...gate, advisor: standing, request: req.text, plan, noGate, ...covers, also: alsoArg, ...(guard && { autoMain: standing }) });
+        if (r.stale) return text(STALE_REVIEWERS);
+        return withRules(`${what} ${r.id} sent to auto mode's reviewer, the ${chatName(standing)}.${busy}${groupNote(r.group)}${extrasNote} The answer arrives as a new turn when it's ready. ${WAIT}`, { ...r, reviewer: standing });
+      }
+      if (main.made) {
+        const r = await handOver("link_create", { primary, ...gate, advisor: main.made, request: req.text, plan, noGate, ...covers, also: alsoArg });
+        return withRules(`${what} ${r.id} sent to the ${chatName(main.made)}${HEADLESS[main.made.app] ? ", which the bridge runs" : ""}.${busy}${groupNote(r.group)}${extrasNote} The answer arrives as a new turn when it's ready. ${WAIT}` + (main.slug !== undefined ? ` The bridge made this chat. To continue this work there later, pass reviewer='antigravity' and thread_id ${main.made.id}.` : ""), { ...r, reviewer: main.made });
+      }
+      let threadId = thread_id;
+      let madeIn;
+      if (!threadId) {
+        const t = await newThread({ model, effort, name: name ?? called, seed: REVIEWER_BRIEF, cwd: folder ?? undefined, project: folder ?? null });
+        if (t.refused) return text(t.refused);
+        threadId = t.threadId;
+        madeIn = t.cwd;
+        model = t.model ?? model;
+        if (auto && !separate && (await call("auto_reviewer", { endpoint: primary, reviewer: { app: "openai", id: threadId }, model, effort, ...(guard && { vacant: true }) })).stale)
+          return text(STALE_REVIEWERS);
+      }
+      const r = await handOver("link_create", { primary, ...gate, advisor: { app: "openai", id: threadId }, request: req.text, plan, noGate, ...covers, also: alsoArg, ...(guard && { autoMain: { app: "openai", id: threadId } }) });
       if (r.stale) return text(STALE_REVIEWERS);
+      const where = thread_id ? `ChatGPT thread ${threadId}` : `a new ChatGPT thread (${threadId}${model ? `, ${model}` : ""}${effort ? `, effort ${effort}` : ""})`;
       return withRules(
-        (autoJoin
-          ? `${what} ${r.id} is waiting for auto mode's reviewer. In the ${SIDE !== "openai" ? "chat that should review (any app)" : `${PEER_APP} chat that should review`}, ask it to call bridge_link_join with code ${r.joinCode}. ` +
-            "Tell the user that chat then stays auto mode's reviewer: later reviews go to it without a code."
-          : `${what} ${r.id} is waiting for a reviewer. In the chat that should review (any app), ask it to call bridge_link_join with code ${r.joinCode}.`) + groupNote(r.group),
-        r,
+        // (a thread named: its note is the one already said for the target)
+        `${what} ${r.id} sent to ${where}.${thread_id ? busy : await codexNote({ app: "openai", id: threadId }, { made: true, folder: madeIn })}${groupNote(r.group)}${extrasNote} The answer arrives as a new turn when it's ready. ${WAIT}` +
+          (auto && !separate && (thread_id ?? null) === keptThread
+            ? " Auto mode keeps using this reviewer chat."
+            : ` To continue this work in that chat later, pass thread_id ${threadId}; for other work, start a new chat.`),
+        { ...r, threadId },
       );
+    } finally {
+      if (patch && !handed) removePatches(patchDir(patch));
     }
-    if (standing) {
-      const r = await call("link_create", { primary, advisor: standing, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths: paths, also: alsoArg, ...(guard && { autoMain: standing }) });
-      if (r.stale) return text(STALE_REVIEWERS);
-      return withRules(`${what} ${r.id} sent to auto mode's reviewer, the ${chatName(standing)}.${busy}${groupNote(r.group)} The answer arrives as a new turn when it's ready. ${WAIT}`, { ...r, reviewer: standing });
-    }
-    if (main.made) {
-      const r = await call("link_create", { primary, advisor: main.made, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths: paths, also: alsoArg });
-      return withRules(`${what} ${r.id} sent to the ${chatName(main.made)}${HEADLESS[main.made.app] ? ", which the bridge runs" : ""}.${groupNote(r.group)} The answer arrives as a new turn when it's ready. ${WAIT}` + (main.slug !== undefined ? ` The bridge made this chat. To continue this work there later, pass reviewer='antigravity' and thread_id ${main.made.id}.` : ""), { ...r, reviewer: main.made });
-    }
-    let threadId = thread_id;
-    if (!threadId) {
-      const t = await newThread({ model, effort, name: name ?? called, seed: REVIEWER_BRIEF, project: projectDir(extra) ?? null });
-      if (t.refused) return text(t.refused);
-      threadId = t.threadId;
-      model = t.model ?? model;
-      if (auto && !separate && (await call("auto_reviewer", { endpoint: primary, reviewer: { app: "openai", id: threadId }, model, effort, ...(guard && { vacant: true }) })).stale)
-        return text(STALE_REVIEWERS);
-    }
-    const r = await call("link_create", { primary, advisor: { app: "openai", id: threadId }, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths: paths, also: alsoArg, ...(guard && { autoMain: { app: "openai", id: threadId } }) });
-    if (r.stale) return text(STALE_REVIEWERS);
-    const where = thread_id ? `ChatGPT thread ${threadId}` : `a new ChatGPT thread (${threadId}${model ? `, ${model}` : ""}${effort ? `, effort ${effort}` : ""})`;
-    return withRules(
-      `${what} ${r.id} sent to ${where}.${groupNote(r.group)} The answer arrives as a new turn when it's ready. ${WAIT}` +
-        (auto && !separate && (thread_id ?? null) === keptThread
-          ? " Auto mode keeps using this reviewer chat."
-          : ` To continue this work in that chat later, pass thread_id ${threadId}; for other work, start a new chat.`),
-      { ...r, threadId },
-    );
   },
 );
 
@@ -691,11 +830,11 @@ server.registerTool(
       `Auto mode: work with a ${PEER_APP} chat as your reviewer throughout. You ask for reviews yourself (bridge_review) at the moments that matter, and the bridge reminds you which; ` +
       "they all go to the same reviewer chat, and a check at the end of each turn catches changes the reviewer hasn't approved. " +
       `Turn it on when the user asks to work with or through ${PEER_APP} throughout (for example '${SIDE !== "openai" ? "work with GPT" : "work with Claude"}', 'auto mode'); off when they say so. ` +
-      `${AUTO_REVIEWER_CHAT} Gemini can be the reviewer too, or one of several (in \`also\`): ` +
-      GEMINI.trim(),
+      `${AUTO_REVIEWER_CHAT} A reviewer the bridge runs itself can be the reviewer too, or one of several (in \`also\`): ` +
+      OTHER_REVIEWERS.trim(),
     inputSchema: {
       on: z.boolean().describe("true to turn auto mode on, false to turn it off"),
-      model: z.string().optional().describe("Model for a ChatGPT reviewer chat the bridge makes, as ChatGPT lists it (id or name), or for a Gemini reviewer"),
+      model: z.string().optional().describe("Model for a ChatGPT reviewer chat the bridge makes, as ChatGPT lists it (id or name), or for a reviewer the bridge runs itself"),
       effort: z.string().optional().describe("Reasoning effort for it, e.g. low, medium, high"),
       thread_id: z.string().optional().describe("An existing ChatGPT chat to use as the reviewer (not this chat itself), or with reviewer='antigravity' a Gemini chat's id"),
       reviewer: z
@@ -703,8 +842,8 @@ server.registerTool(
         .optional()
         .describe(
           SIDE !== "openai"
-            ? "Who the reviewer is: 'openai' (default) a ChatGPT chat the bridge makes; 'join' the chat that joins with a code, in any app (for example another Claude Code chat); 'gemini' Gemini, run by the bridge; 'antigravity' a Gemini chat in the Antigravity App (a new one, or thread_id). With new_reviewer it replaces the current one"
-            : "Who the reviewer is: 'join' (default) the chat that joins with a code (a Claude Code chat, or another ChatGPT chat); 'openai' a ChatGPT chat the bridge makes; 'gemini' Gemini, run by the bridge; 'antigravity' a Gemini chat in the Antigravity App (a new one, or thread_id). With new_reviewer it replaces the current one",
+            ? `Who the reviewer is: 'openai' (default) a ChatGPT chat the bridge makes; 'join' the chat that joins with a code, in any app (for example another Claude Code chat); ${RUN_BY_BRIDGE}; 'antigravity' a Gemini chat in the Antigravity App (a new one, or thread_id). With new_reviewer it replaces the current one`
+            : `Who the reviewer is: 'join' (default) the chat that joins with a code (a Claude Code chat, or another ChatGPT chat); 'openai' a ChatGPT chat the bridge makes; ${RUN_BY_BRIDGE}; 'antigravity' a Gemini chat in the Antigravity App (a new one, or thread_id). With new_reviewer it replaces the current one`,
         ),
       new_reviewer: z
         .boolean()
@@ -762,11 +901,19 @@ server.registerTool(
     // a new one in place of a Gemini one, with nothing else said: the same again
     const same = new_reviewer && !reviewer && !thread_id && now && (HEADLESS[now.app] || (now.app === "antigravity" && madeIn(now.id)));
     if (same) reviewer = now.app;
-    const main = { reviewer, model: model ?? (same && HEADLESS[now.app] && now.model ? now.model : undefined), effort, thread_id };
+    const asNow = (k) => (same && HEADLESS[now.app] && now[k] ? now[k] : undefined);
+    const main = { reviewer, model: model ?? asNow("model"), effort: effort ?? asNow("effort"), thread_id };
     const refused = (await makeNamed([main, ...(also ?? [])])).refused;
     if (refused) return text(`Nothing changed: ${refused}`);
     if (same && main.slug === null) main.slug = now.model;
-    if (HEADLESS[main.made?.app] && now?.app === main.made.app && !new_reviewer && (!main.made.model || main.made.model === now.model)) main.made = now;
+    // asked for again as it is (the same model and effort, or none given): the one auto mode has stays
+    const asIs = (k) => !main.made[k] || main.made[k] === now[k];
+    if (HEADLESS[main.made?.app] && now?.app === main.made.app && !new_reviewer && asIs("model") && asIs("effort")) main.made = now;
+    // a reviewer with no shell gets the changes as a patch file, which a
+    // turn's review doesn't come with (refused before anything is made)
+    const turnsTo = main.made ?? (reviewer || thread_id || new_reviewer ? null : now);
+    if (everyTurn && HEADLESS[turnsTo?.app]?.patchFile)
+      return text(`Nothing changed: ${HEADLESS[turnsTo.app].name}, run by the bridge, has no shell to see a turn's changes with, so it can't review every turn. Turn every_turn off, or pick another reviewer.`);
     // a new chat in the Antigravity App is made now. Asked for again as it is
     // (the same model, or any), the one auto mode has stays, with its context
     const places = [main, ...(also ?? [])].filter((x) => x.slug !== undefined);
@@ -799,7 +946,7 @@ server.registerTool(
     let made = null;
     if (everyTurn && !keeps && !joining) {
       try {
-        made = await newThread({ model: model ?? before?.model ?? undefined, effort: effort ?? before?.effort ?? undefined, name: "Auto mode: every turn", seed: EVERY_TURN_BRIEF, project: projectDir(extra) ?? null });
+        made = await newThread({ model: model ?? before?.model ?? undefined, effort: effort ?? before?.effort ?? undefined, name: "Auto mode: every turn", seed: EVERY_TURN_BRIEF, cwd: folder ?? undefined, project: folder ?? null });
       } catch (e) {
         return text(
           `Nothing changed: couldn't make the reviewer chat in ChatGPT (${e.message || e}). ` +
@@ -835,6 +982,7 @@ server.registerTool(
     }
     return withRules(
       `Auto mode is on${kept ? `, with ${chatName(kept)} as the reviewer` : ""}.${everyTurn ? " Every turn is reviewed on its own." : ""} Tracked: ${Object.keys(entry.paths).join(", ") || "(no folder yet)"}.` +
+        (kept ? await codexNote(kept, { made: !!made && kept.id === made.threadId, folder: made?.cwd }) : "") +
         (entry.extra?.length
           ? ` Extra reviewers: ${entry.extra.map((x) => (x.endpoint ? `the ${chatName(x.endpoint)}` : x.joinReviewer ? "a chat by code (at the first review)" : "a ChatGPT chat made at the first review")).join("; ")}. ` +
             `Each review goes to all ${entry.extra.length + 1} reviewers and is approved only once all approve; their answers arrive together.`
@@ -1055,7 +1203,8 @@ server.registerTool(
     const caller = await identify(SIDE, extra);
     const endpoint = await self(extra);
     await call("report", { side: SIDE, event: "caller", data: { tool: "bridge_status", ...caller } });
-    return text(JSON.stringify({ chat: endpoint, ...(await call("status", { endpoint })), chatgptLimits: await chatgptLimits(), server: serverInfo, caller }, null, 2));
+    const configError = readConfig().error;
+    return text(JSON.stringify({ chat: endpoint, ...(await call("status", { endpoint })), chatgptLimits: await chatgptLimits(), server: serverInfo, caller, ...(configError && { configError }) }, null, 2));
   },
 );
 

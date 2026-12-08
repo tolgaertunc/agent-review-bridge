@@ -9,7 +9,8 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { dataDir } from "./platform.mjs";
+import { dataDir, foundAbove } from "./platform.mjs";
+import { shellArg, shellCommand } from "./shell.mjs";
 
 // file names, and directories whose whole content is excluded
 const SECRET_FILES = [".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.keystore", "*.jks", "id_rsa*", "id_ed25519*", "id_ecdsa*", "*secret*", "*credential*", ".netrc", ".npmrc", ".pypirc"];
@@ -112,6 +113,9 @@ function inWorkTree(cwd) {
   }
 }
 
+// is there a .git (folder, or a worktree's file) in this folder or above it
+const gitAbove = (dir) => !!foundAbove(dir, [".git"]);
+
 function headOrEmpty(cwd) {
   try {
     return git(cwd, ["rev-parse", "--verify", "-q", "HEAD"]).trim() || EMPTY_TREE;
@@ -210,19 +214,7 @@ export function snapshotSummary(cwd, base, snap) {
 // every command is given for both. Elsewhere, one POSIX shell.
 export const REVIEW_SHELLS = process.platform === "win32" ? ["posix", "powershell"] : ["posix"];
 
-// One value quoted for that shell: POSIX ('…', ' as '\'') or PowerShell
-// ('…', each single quote doubled, the Unicode ones too, which PowerShell
-// takes as quotes; $ and ` stay literal inside)
-export function shellArg(a, shell = "posix") {
-  if (shell === "powershell") return `'${String(a).replace(/['‘’‚‛]/g, (c) => c + c)}'`;
-  return `'${String(a).replace(/'/g, `'\\''`)}'`;
-}
-
-// A command from fixed words (as they are) and values ({ q }: quoted). In
-// PowerShell `--` is quoted too, so it reaches git as it is in any version.
-function shellCommand(parts, shell) {
-  return parts.map((p) => (typeof p !== "string" ? shellArg(p.q, shell) : shell === "powershell" && p === "--" ? "'--'" : p)).join(" ");
-}
+export { shellArg };
 
 // The command that shows a turn's own changes between its two snapshots
 // (secret paths left out)
@@ -235,7 +227,10 @@ export function snapshotCommand(cwd, base, snap, shell = "posix") {
 // not. `root` is what is read: the path itself, or for a link to a folder,
 // that folder (links inside it stay links). For git: the work tree's top, the
 // path relative to it (pathspec) and the HEAD commit.
-export function pathInfo(p) {
+// (`strict`: what can't be told isn't taken for an answer: a path that isn't
+// there, or a folder git can't read inside a repository, throws instead of
+// being reported as missing or outside git)
+export function pathInfo(p, { strict = false } = {}) {
   const abs = path.resolve(p);
   let st = null;
   let root = abs;
@@ -250,8 +245,17 @@ export function pathInfo(p) {
     if (e.code !== "ENOENT" && e.code !== "ENOTDIR") throw new Error(`can't read ${abs} (${e.code ?? e.message})`);
   }
   const dir = st?.isDirectory() ? root : path.dirname(abs);
-  if (!fs.existsSync(dir)) return { path: abs, root, exists: false, git: false };
-  if (!inWorkTree(dir)) return { path: abs, root, exists: !!st, git: false, dir };
+  if (!fs.existsSync(dir)) {
+    if (strict) throw new Error(`${abs} isn't there`);
+    return { path: abs, root, exists: false, git: false };
+  }
+  if (!inWorkTree(dir)) {
+    // (git failed, or ran out of time, where a repository is: not "no git")
+    if (strict && gitAbove(dir)) throw new Error(`git couldn't read the repository ${abs} is in`);
+    // (inside git, a missing file is a deletion the patch shows)
+    if (strict && !st) throw new Error(`${abs} isn't there`);
+    return { path: abs, root, exists: !!st, git: false, dir };
+  }
   const top = git(dir, ["rev-parse", "--show-toplevel"]).trim();
   // git reports the real path (macOS: /var is /private/var): compare like
   // with like. The native call also expands Windows short names (RUNNER~1),
@@ -296,9 +300,24 @@ export function reviewSummary(info, base) {
     const lines = out.trimEnd().split("\n").filter(Boolean);
     return lines.length > MAX_LIST ? [...lines.slice(0, MAX_LIST), `… ${lines.length - MAX_LIST} more ${what}`].join("\n") : lines.join("\n");
   };
-  const status = cap(git(info.top, ["status", "--short", "--untracked-files=all", "--", ...spec]), "changed or new files");
+  const status = cap(statusOf(info), "changed or new files");
   const stat = cap(git(info.top, ["diff", "--stat", base, "--", ...spec]), "lines of the stat");
   return { status, stat, command: pathCommand(info, base) };
+}
+
+// every changed or new file under one git path (secret paths left out)
+const statusOf = (info) => git(info.top, ["status", "--short", "--untracked-files=all", "--", info.spec, ...EXCLUDES]);
+// the changes under one git path as a patch, whole (secret paths left out)
+const patchOf = (info, base) => git(info.top, ["diff", "--no-ext-diff", "--no-textconv", base, "--", info.spec, ...EXCLUDES]);
+
+// The complete changes under one git path, uncut, for a reviewer that can't
+// run git: every changed or new file, then the patch. Throws when git can't
+// give them (none is better than a part taken for the whole).
+export function fullChanges(info, base) {
+  return (
+    `# Changed and new files under ${info.path} (git status --short). New files, marked ??, aren't in the patch: read them directly.\n${statusOf(info).trimEnd() || "(none)"}\n\n` +
+    `# The patch: ${pathCommand(info, base)}\n${patchOf(info, base)}`
+  );
 }
 
 // The command that shows the changes under one git path, for that shell
@@ -309,7 +328,7 @@ export function pathCommand(info, base, shell = "posix") {
 // The changes under one git path as text, for a reviewer that can't read
 // the folder itself (secret paths left out, capped)
 export function pathDiff(info, base, maxChars) {
-  const patch = git(info.top, ["diff", "--no-ext-diff", "--no-textconv", base, "--", info.spec, ...EXCLUDES]);
+  const patch = patchOf(info, base);
   return patch.length > maxChars ? patch.slice(0, maxChars) + "\n… (diff truncated)" : patch;
 }
 

@@ -75,7 +75,7 @@ At user level, so it covers every project:
 
 **Where your code goes:** the bridge runs on your computer (a small local service on `127.0.0.1`). The review request, and whatever the reviewer reads from your folders, go to the reviewer's vendor: OpenAI when Codex reviews, Anthropic when Claude does, Google when Gemini does.
 
-**Terms of use:** the bridge works through your own accounts in the official apps. Check OpenAI's, Anthropic's and, if you use Gemini, Google's terms for your plan yourself; using the bridge is your own responsibility.
+**Terms of use:** the bridge works through your own accounts in the official apps. Reviewers it runs itself (Gemini, Codex or Claude, through their CLIs) run in the background, unattended, on your account and its quota. Check OpenAI's, Anthropic's and, if you use Gemini, Google's terms for your plan yourself; using the bridge is your own responsibility.
 
 ## More things to say
 
@@ -112,7 +112,7 @@ Nits (optional, don't block approval):
 - **Always a clear decision:** an approval with must-fix items, or a rejection without any, is refused.
 - **The reviewer reads the changes itself:** the request says what to review and what deviated from the plan. For git paths it gives a short status and a read-only `git diff` command; for paths outside git it lists files for the reviewer to read directly. Nothing is pasted unless the reviewer says it can't read them.
 - **The fix loop:** after `[CHANGES REQUESTED]` the agent is told to fix what holds up, say why when a finding is wrong, and ask for the next round, which goes to the same reviewer with its previous answer. A later round checks that the must-fix items are fixed and what the fixes touched, rather than starting over. After the third `[CHANGES REQUESTED]` in a row the agent stops and asks you what to do; after 6 rounds the bridge refuses more (`AGENT_REVIEW_BRIDGE_MAX_ROUNDS`).
-- **After an approval:** the agent fixes the should-fix items or says why not. They get no round of their own: the next review covers them, and after the last one (before committing or saying it's done) one short review of just those edits.
+- **After an approval:** the agent fixes the should-fix items or says why not. They get no round of their own: the next review covers them. After the last one (before committing or saying it's done), edits made for them get one short review of their own in auto mode; otherwise the agent tells you what it changed.
 - **Plan reviews:** the reviewer's `[APPROVED]` is not your approval; the agent waits for your go-ahead.
 
 ## Auto mode
@@ -155,6 +155,15 @@ Gemini has no chat in an app here. For each request the bridge runs `agy` in the
 - **Web search:** on by default, so Gemini can check a library's current documentation, for example. It goes through Google's own search tool. Gemini is told never to put text from your project in a query; that is an instruction, which the bridge can't check. To turn it off, set `"geminiWebSearch": "off"` in `config.json`, next to `rules.md`; it holds from the next review on, with no restart (Gemini then starts a new conversation, since one keeps the tools it began with).
 - **No answer is never an approval:** a run that ends without one (a quota, a step that would have needed your approval, an hour without a verdict) is told to the agent with the reason, and it can ask again.
 - **Only reviews:** it can't be messaged (`bridge_send`) and doesn't write code.
+
+### Codex or Claude, run by the bridge
+
+Codex and Claude can review the same way, with no chat in an app: *"have Codex review this, run by the bridge"* (`reviewer='codex'`) or *"have Claude Code review it"* (`reviewer='claude-code'`). For each request the bridge runs the Codex CLI (`codex exec`) or the Claude Code CLI (`claude -p`) in the background, through your own account and its quota. As with Gemini, the reviewer has to approve, gets the next round, and keeps one conversation for the whole work. Each answer ends with the command that opens it in a terminal (`codex resume <id>`, or `claude --resume <id>` run in the bridge's own folder). `doctor` shows whether each one can run.
+
+- **Codex:** it starts in a folder of the bridge's own, without your `config.toml` (your MCP servers and settings) or execpolicy rules, and with ChatGPT's apps, plugins and hooks turned off. Its commands run in Codex's read-only sandbox: they can read your files but not write to them or reach the network, and nothing waits for an approval. (The CLI itself still keeps its own session and sign-in records.) It doesn't read a project's `AGENTS.md` either; whether your own `~/.codex/AGENTS.md` is left out too hasn't been checked. On Windows that sandbox is the one you set up in Codex (`[windows] sandbox` in `config.toml`), the one setting of yours the bridge passes on; without it, Codex reviews are refused. A Codex too old for the flags this needs is refused too, with the flag it lacks.
+- **Claude:** it starts in safe mode (no CLAUDE.md, skills, plugins, hooks or MCP servers, yours or a project's; settings your organization manages still apply) with its file reading tools only. Claude Code's write sandbox wasn't active on the Windows setup this was tested on, so it gets no shell on any system. It can't run git, so the bridge writes each review's complete changes to a patch file it reads; if that file can't be written, nothing is sent. For the same reason it can't review [every turn](#every-turn).
+- **Where they start:** in a folder inside the bridge's data folder. If that is inside a project (a `.git`, `.mcp.json`, `AGENTS.md` or `CLAUDE.md` there or in any folder above it, your home folder included when it has one of them, such as dotfiles kept in git), Codex and Claude reviews are refused, since that project's settings or instructions could load. Set `AGENT_REVIEW_BRIDGE_DIR` to a folder outside any project.
+- Checked on Windows only (ChatGPT Desktop's own codex 0.167 and the npm Codex CLI 0.174, Claude Code 2.1.337, December 2026).
 
 ### A Gemini chat in the Antigravity App
 
@@ -215,7 +224,7 @@ The bridge opens chats as it goes: ChatGPT threads named `Agent review bridge ·
 
 ## When the other side is closed
 
-If your agent starts something with the other side and it is closed (ChatGPT Desktop isn't running, or the Claude Code session isn't open), nothing is sent: the agent asks you whether to open it, and if you agree, the bridge opens ChatGPT Desktop, or that exact Claude Code session in Claude Desktop, and sends. Say "always" and it won't ask again (`"openClosedApps": "always"` in `config.json`).
+If your agent starts something with the other side and it is closed (ChatGPT Desktop isn't running, or the Claude Code session isn't open), nothing is sent: the agent asks you whether to open it, and if you agree, the bridge opens ChatGPT Desktop, or that exact Claude Code session in Claude Desktop, and sends. Say "always" and it won't ask again (`"openClosedApps": "always"` in `config.json`). A Claude Code session the bridge can't open itself (one Claude Desktop's record doesn't tie to Desktop, such as a CLI session) isn't sent to: the agent asks you to open it in Claude Desktop or resume it in a terminal, with the command. The exception is `bridge_send` through auto mode's pairing: it queues the message, which waits until that session's turn ends or it is open again; if the session isn't just busy, the agent also gets the command, in case you want it open now.
 
 A Claude Code session that is only busy isn't closed: still in a turn the bridge handed it a message in (say, a reviewer finishing up right after its answer), it gets what's sent when that turn ends, without asking you.
 
@@ -223,7 +232,7 @@ For a review the agent asks for, if the Claude reviewer hasn't picked up its req
 
 The same goes for the Antigravity App when a Gemini chat there should get a request; Gemini run through its CLI needs no app.
 
-Messages the bridge sends on its own don't ask. A message for a closed Claude session waits until you open it. Auto mode's review of a turn waits while ChatGPT is closed and goes once it's open (or, with `"openClosedApps": "always"`, opens it). The bridge's other messages to Codex start ChatGPT Desktop with its wake link.
+Messages the bridge sends on its own don't ask. A message for a closed Claude session waits until you open it. Auto mode's review of a turn waits while ChatGPT is closed and goes once it's open (or, with `"openClosedApps": "always"`, opens it). The bridge's other messages to Codex start ChatGPT Desktop with its wake link. With `"codexWake": "never"` (the Codex CLI), or `"auto"` where the bridge doesn't find ChatGPT Desktop (it then acts as `"never"`), none of this holds for Codex: ChatGPT Desktop is never asked about, opened or waited for (see [Compatibility](#compatibility)).
 
 ## Privacy and safety
 
@@ -237,7 +246,21 @@ Messages the bridge sends on its own don't ask. A message for a closed Claude se
 ## Compatibility
 
 - **Apps:** Claude Desktop (its Code tab) and Codex in ChatGPT Desktop, on macOS and Windows. Optionally the Antigravity App for Gemini chats, checked on macOS only.
-- **CLIs:** the Claude Code CLI uses the same setup and should work, but hasn't been tested; the bridge can reopen only sessions that run in Claude Desktop. The Codex CLI isn't supported: messages for the Codex side wake ChatGPT Desktop, not a terminal.
+- **CLIs:** the Claude Code CLI uses the same setup as Claude Desktop. On Windows (December 2026), checked by hand:
+  - the bridge's wake reaches an idle CLI session;
+  - a message for a closed session waits, and arrives when the session is resumed.
+
+  The bridge reopens a closed session itself only when Claude Desktop's own record ties it to Desktop. Otherwise it asks you to open it in Claude Desktop, or gives the command that resumes it in its folder: `claude --resume '<id>'`, run only once the shell is in that folder, which is taken literally. `bridge_status` and `doctor` show where each linked chat was last seen calling from (`app` or `cli`). That is an observation, not who has the chat open now. None of this has been checked on macOS.
+
+  The Codex CLI shares ChatGPT Desktop's chats. A message the bridge queues for a Codex chat is run by whichever has that chat open: the CLI, or ChatGPT Desktop. Codex lets only one of them have a chat at a time. By default the bridge also wakes ChatGPT Desktop, which then runs a message for a chat open nowhere. To use the Codex CLI, set `"codexWake": "never"` in `config.json` (where the bridge doesn't find ChatGPT Desktop, `"auto"`, set or by default, already acts that way: it looks for the codex the app installs in its usual place, so a Desktop installed elsewhere isn't found):
+  - ChatGPT Desktop is never woken, opened or waited for.
+  - A chat open in the CLI runs the message there.
+  - A chat open nowhere keeps it until you open it: the agent gives you `codex resume '<id>'`.
+  - A new reviewer chat the bridge makes is open nowhere at first. Open it that way, or have a Codex CLI chat you already have join with a code.
+
+  If `codexWake` has a value other than these two, the one read before stays. If no valid value was ever read, for example because `config.json` was broken from the start, nothing goes to a Codex chat until the file is fixed: the chat is told once, with your next message there, that one waits. Messages that were waiting then go.
+
+  This setting doesn't make messages run in the CLI. It only stops the bridge from waking Desktop: a chat still open in ChatGPT Desktop can run them there, and the agent is warned when that chat was last seen calling from Desktop. Without ChatGPT Desktop installed, the bridge uses the `codex` on your PATH. All of this was checked on Windows only (Codex CLI 0.174, December 2026). The hand-over between Desktop and the CLI, and what the Codex CLI's hooks do in auto mode, haven't been checked yet.
 - **Gemini:** a reviewer run by the bridge needs Google's Antigravity CLI (`agy`), checked on macOS. The Antigravity App side relies partly on things the App doesn't document (see [A Gemini chat in the Antigravity App](#a-gemini-chat-in-the-antigravity-app)), so an App update can affect it.
 - **The Codex side** uses the Codex App Server bundled with ChatGPT Desktop, which OpenAI documents as experimental. Delivering a message also uses the app's own thread queue and its `codex://threads/wake/<id>` link, and the notice that a reviewer may be waiting for your approval reads the app's local rollout records. These aren't public interfaces, so a ChatGPT Desktop update can affect the bridge.
 
@@ -246,12 +269,14 @@ Messages the bridge sends on its own don't ask. A message for a closed Claude se
 Run `npm run doctor` first; it prints a fix for each problem it finds.
 
 - **Codex never reviews anything:** its hooks may be untrusted. Restart ChatGPT Desktop normally, with its window open, trust the hooks, and run `doctor`.
-- **"Claude session isn't listening":** open that Claude Code session in Claude Desktop; it picks up waiting messages when it starts.
+- **"Claude session isn't listening":** open that Claude Code session in Claude Desktop, or resume it with the Claude Code CLI (`claude --resume <id>`, in the folder it started in); it picks up waiting messages when it starts.
 - **Nothing happens after an update:** re-run `node scripts/install.mjs` (with `--antigravity` if you use the App) and restart the apps.
 - **Gemini isn't found:** install the Antigravity CLI and sign in once, or set `AGENT_REVIEW_BRIDGE_AGY_BIN`; `doctor` shows which one is used.
 - **A Gemini chat in the App never answers:** run `node scripts/install.mjs --antigravity` and restart the App; `doctor` checks its plugin and sidecar.
 - **The installer can't find the Claude Code CLI:** it prints the `claude mcp add-json` command to run yourself, or set `AGENT_REVIEW_BRIDGE_CLAUDE_BIN` and run it again.
-- **The bundled `codex` isn't found:** set `AGENT_REVIEW_BRIDGE_CODEX_BIN` to ChatGPT Desktop's own `codex`; `doctor` shows which one is used.
+- **The bundled `codex` isn't found:** set `AGENT_REVIEW_BRIDGE_CODEX_BIN` to the `codex` the bridge should run; `doctor` shows which one is used. That only chooses the CLI: it doesn't tell the bridge that ChatGPT Desktop is installed. The bridge wakes ChatGPT Desktop only where it finds the `codex` the app installs in its standard place (`%LOCALAPPDATA%\OpenAI\Codex\bin` on Windows, `ChatGPT.app` in `/Applications` or `~/Applications` on macOS); otherwise `"codexWake": "auto"` acts as `"never"`.
+
+A `config.json` that is there but can't be read, or isn't valid JSON, is never taken for no settings. The settings last read from it stay in force, or the defaults until one was read. Each of the bridge's processes keeps what it read itself, so one started while the file is broken (a new chat's server, say) uses the defaults. `bridge_status` (`configError`) and `doctor` say what's wrong, and the bridge doesn't write over it. No `config.json` at all means the defaults.
 
 Other settings: `AGENT_REVIEW_BRIDGE_AGY_BIN` (Antigravity CLI), `AGENT_REVIEW_BRIDGE_CONFIG_DIR` (where `rules.md` and `config.json` live), `AGENT_REVIEW_BRIDGE_DIR` (state), `AGENT_REVIEW_BRIDGE_PORT` (broker port, default 7457), `AGENT_REVIEW_BRIDGE_MAX_ROUNDS` (default 6).
 
@@ -262,7 +287,7 @@ Other settings: `AGENT_REVIEW_BRIDGE_AGY_BIN` (Antigravity CLI), `AGENT_REVIEW_B
 
 - **The reviewer reads the changes itself,** so how carefully it reads is up to the model. In auto mode an approval covers only what was there when the review was asked for: a change made while the review ran stays unreviewed.
 - **The end-of-turn check is a safety net,** not a guarantee: it pauses an agent once for the same changes, and can't stop what happens inside a turn. It doesn't run git's filters, so a repository with line-ending conversion may ask for one review too many after a commit.
-- **A Claude Code session can only be woken while it is open in Claude Desktop;** messages for a closed one wait until it opens. Its listener runs for up to 12 hours at a time and re-arms with every turn or session start. After an API error ends a Claude turn, a waiting message arrives with your next prompt.
+- **A Claude Code session can only be woken while it is open,** in Claude Desktop or the Claude Code CLI; messages for a closed one wait until it opens. Its listener runs for up to 12 hours at a time and re-arms with every turn or session start. After an API error ends a Claude turn, a waiting message arrives with your next prompt.
 - **From Codex, a Claude reviewer joins with a code,** since the bridge can't create a Claude chat or pick its model. A Claude reviewer in its default permission mode may ask you to approve the `git` command each review gives; until you do, the review waits (you're told).
 - **Either chat may compact its context.** Requests carry what the reviewer needs, and a reviewer gets its waiting reviews back when its session starts again. A reviewer that loses track ends its turn without an answer; the requester is told and can ask again.
 - **After an update, quit and reopen the apps.** An app still running the old version is refused by the new one, with a note to restart it.

@@ -13,7 +13,7 @@ import readline from "node:readline";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { findCodexCli, openUrl, dataDir, codexHome } from "./platform.mjs";
+import { findCodexCli, openUrl, dataDir, codexHome, commandOf } from "./platform.mjs";
 import { assemble, normalizeName, inFolder } from "./readchat.mjs";
 
 // No call waits for ever: an app-server that doesn't answer is given up on
@@ -41,7 +41,8 @@ export class AppServer {
     this.listeners = new Set();
     // without our own MCP server: one spawned here would grab the broker and
     // die with this short-lived process
-    this.proc = spawn(bin, ["-c", "mcp_servers.agent_review_bridge.enabled=false", "app-server"], { stdio: ["pipe", "pipe", "pipe"] });
+    const [cmd, argv] = commandOf(bin, ["-c", "mcp_servers.agent_review_bridge.enabled=false", "app-server"]);
+    this.proc = spawn(cmd, argv, { stdio: ["pipe", "pipe", "pipe"] });
     this.proc.stderr.on("data", (d) => debug && process.stderr.write(d));
     // a process that dies or can't start fails every call still waiting
     const gone = (why) => {

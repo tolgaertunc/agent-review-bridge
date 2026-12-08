@@ -26,7 +26,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { IS_WIN, claudeConfigDir, codexHome, findClaudeCli, antigravityConfigDir, antigravityPlugin } from "../src/platform.mjs";
+import { IS_WIN, claudeConfigDir, codexHome, findClaudeCli, commandOf, antigravityConfigDir, antigravityPlugin } from "../src/platform.mjs";
 import { PLUGIN, MCP_SERVER, SIDECAR } from "../src/antigravity.mjs";
 
 const uninstall = process.argv.includes("--uninstall");
@@ -121,7 +121,7 @@ const CODEX_HOOKS = {
     console.log("Claude Code CLI not found (set AGENT_REVIEW_BRIDGE_CLAUDE_BIN). Run this yourself:");
     console.log(uninstall ? `  claude mcp remove ${NAME} -s user` : `  claude mcp add-json ${NAME} '${JSON.stringify(spec)}' -s user`);
   } else {
-    const run = (...args) => execFileSync(claude, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    const run = (...args) => execFileSync(...commandOf(claude, args), { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     try {
       run("mcp", "remove", NAME, "-s", "user");
     } catch {

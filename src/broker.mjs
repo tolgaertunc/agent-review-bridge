@@ -19,12 +19,12 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { dataDir, openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync } from "./platform.mjs";
+import { dataDir, openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf } from "./platform.mjs";
 import { autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
-import { readConfig } from "./config.mjs";
+import { readConfig, wakeUnknown, wakeHere } from "./config.mjs";
 import { MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
 import { minimalTurnRequest } from "./request.mjs";
-import { HEADLESS, RUN_LIMIT } from "./headless.mjs";
+import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, headlessBin } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { messageKey } from "./antigravity.mjs";
 import { remember } from "./made.mjs";
@@ -41,21 +41,36 @@ export const EVENTS_FILE = path.join(DATA_DIR, "events.jsonl");
 export const OUTBOX_DIR = path.join(DATA_DIR, "outbox");
 export const LISTENERS_DIR = path.join(DATA_DIR, "listeners");
 export const TURNS_DIR = path.join(DATA_DIR, "turns"); // per-chat turn baseline (git) for diffs
-const RUNS_DIR = path.join(DATA_DIR, "runs"); // a folder per run of a reviewer the bridge runs itself
+const RUNS_DIR = runsDir(); // a folder per run of a reviewer the bridge runs itself
+// how long a patch folder waits for its review's link (tests: shorter)
+const PATCH_GRACE = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PATCH_GRACE) || 10 * 60_000;
+// A folder's names; none when it's missing or can't be listed (gone
+// meanwhile, no access): the sweeps try again on a later tick
+const listed = (dir) => {
+  try {
+    return fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+};
 const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 30);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 35);
 
 export const SIDES = ["claude", "openai"];
 // Chats a listener hands their messages to, and whose hooks report the end of
 // their turns: a Claude session's own background hook, or, for all of the
 // Antigravity App's chats, one process the App runs (see antigravity.mjs).
 // (A ChatGPT thread is followed through the app itself.)
-const LISTENS = { claude: "Claude Desktop", antigravity: "Antigravity" };
-// Claude Desktop's session ids, as claude://code/continue?session= accepts them
-export const HOST_ID = /^local_[A-Za-z0-9-]{1,64}$/;
+// Where a Claude Code session runs, said to the user and the agents: its
+// listener, hooks and wake work the same in both
+export const CLAUDE_WHERE = "Claude Desktop or the Claude Code CLI";
+// where a chat can be seen calling from (see surfaceFrom)
+export const SURFACES = ["app", "cli", "unknown"];
+const LISTENS = { claude: CLAUDE_WHERE, antigravity: "Antigravity" };
+export { HOST_ID };
 const MAX_PROMPT = 6_000;
 // Claude Code's notice that a background task finished, delivered through
 // UserPromptSubmit like a prompt (measured)
@@ -187,6 +202,12 @@ function runFault(when) {
   if (process.env.AGENT_REVIEW_BRIDGE_TEST_RUN_DIES === when) process.exit(9);
 }
 const GIVEN_UP = "given up"; // in a run's claim: an owner took it, nothing was started
+// A reviewer with no shell gets a review's changes as patch files, which a
+// turn's review doesn't come with: it can't review every turn (bridge_auto
+// refuses it first; this holds for any caller)
+const noTurnReviews = (e) => {
+  if (HEADLESS[e?.app]?.patchFile) throw new Error(`${HEADLESS[e.app].name}, run by the bridge, has no shell to see a turn's changes with, so it can't review every turn`);
+};
 const onlyReviews = (e) => `the ${HEADLESS[e.app].name} reviewer only answers review requests, not messages: put it in the next round (bridge_review)`;
 function pidAlive(pid) {
   try {
@@ -235,6 +256,10 @@ function newestImage() {
 }
 // what only reads the state: answered whether or not it can be saved
 const READ_OPS = new Set(["status", "ping", "report", "read_chat_allowed", "reach", "round_info", "send_target"]);
+// marks what an op that may change the state returns when it changed
+// nothing: it isn't saved (the mark is taken off before it's returned). Not
+// for OUTBOX_OPS: a hook's file is recorded as done with the save.
+const UNCHANGED = Symbol("unchanged");
 // what's answered while the state as kept can't be read: only what shows the
 // bridge's own state, never a decision taken from an older one (whether a
 // chat may be read, where a message goes)
@@ -255,7 +280,7 @@ const autoView = ({ jobs, turn, facts, parked, told, closedLooks, ...e }) => ({ 
 // a chat as the bridge names it to agents
 // (a reviewer the bridge runs itself has no chat in an app: its model names it)
 export const chatName = (e) => {
-  if (HEADLESS[e.app]) return `${HEADLESS[e.app].name} reviewer (${[e.model ?? "its default model", e.conversation && `open it in a terminal: ${HEADLESS[e.app].open(e.conversation)}`].filter(Boolean).join("; ")})`;
+  if (HEADLESS[e.app]) return `${HEADLESS[e.app].name} reviewer (${[e.model ?? "its default model", e.effort && `effort ${e.effort}`, e.conversation && `open it in a terminal: ${HEADLESS[e.app].open(e.conversation)}`].filter(Boolean).join("; ")})`;
   if (e.app === "antigravity") return `Gemini chat ${e.id}${e.model ? ` (${e.model})` : ""} in Antigravity`;
   return e.app === "openai" ? `ChatGPT chat ${e.id}` : `Claude Code session ${e.id}`;
 };
@@ -487,9 +512,17 @@ export function bridgePrompt(state, endpoint, prompt) {
   );
 }
 
+// Does a prompt queued for a Codex thread also wake ChatGPT Desktop? Only with
+// codexWake "auto" where Desktop is installed (see wakeHere): with "never"
+// whoever has the thread open (the Codex CLI, or Desktop itself) runs it, and
+// a thread open nowhere keeps it until it's opened. (Unknown, null: nothing
+// is sent; see dispatch.)
+export const codexWakes = (wake = readConfig().codexWake) => wakeHere(wake) === "auto";
+
 // `wanted()`: still to be sent? Asked right before it is queued (a delivery
 // can take seconds to get there): a prompt called off meanwhile isn't sent.
-async function deliverToCodex(threadId, text, clientId, wanted) {
+// `wake` is the attempt's own choice (see codexWakes).
+async function deliverToCodex(threadId, text, { clientId, wake }, wanted) {
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "fail") throw new Error("ChatGPT Desktop not reachable (test)");
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "slow") await new Promise((r) => setTimeout(r, 1500));
@@ -502,7 +535,7 @@ async function deliverToCodex(threadId, text, clientId, wanted) {
     // (deliverDelay: the app-server takes that long to come up)
     if (f.deliverDelay) await new Promise((r) => setTimeout(r, f.deliverDelay));
     if (wanted && !wanted()) throw new Error("not sent: called off before it was queued");
-    logEvent({ op: "fake-codex-deliver", threadId, text, clientId });
+    logEvent({ op: "fake-codex-deliver", threadId, text, clientId, wake });
     if (f.deliverHang) await new Promise(() => {});
     if (f.deliverRejectAfter) {
       await new Promise((r) => setTimeout(r, f.deliverRejectAfter));
@@ -511,7 +544,7 @@ async function deliverToCodex(threadId, text, clientId, wanted) {
     return;
   }
   const { sendToThread } = await import("./codex.mjs");
-  await sendToThread(threadId, text, { clientId, deadlineMs: 60_000, wanted });
+  await sendToThread(threadId, text, { clientId, wake, deadlineMs: 60_000, wanted });
 }
 
 // The prompts whose fate the bridge follows: a review's request (its
@@ -669,7 +702,7 @@ class BrokerState {
     const keepRead = new Set(fresh.filter(done).slice(-500));
     s.messages = fresh.filter((m) => !done(m) || keepRead.has(m));
     s.notes = s.notes.filter((n) => !(n.deliveredAt && now - n.deliveredAt > DAY) && now - n.at < 7 * DAY);
-    for (const [k, e] of Object.entries(s.endpoints ?? {})) if (now - Math.max(e.lastOkAt ?? 0, e.lastFailure?.at ?? 0) > 7 * DAY) delete s.endpoints[k];
+    for (const [k, e] of Object.entries(s.endpoints ?? {})) if (now - Math.max(e.lastOkAt ?? 0, e.lastFailure?.at ?? 0, e.seen?.at ?? 0) > 7 * DAY) delete s.endpoints[k];
     for (const [id, l] of Object.entries(s.links)) {
       // (a review with several reviewers is kept whole until it settles)
       const open = l.group && s.links[l.group] && !s.links[l.group].groupDone;
@@ -797,11 +830,24 @@ class BrokerState {
     // why), and nothing is taken on, sent or decided from an older state
     // meanwhile
     if (this.stateWait && !WAIT_OPS.has(op)) throw new Error(CANT_READ);
+    // noWake: the server didn't ask to open ChatGPT Desktop, as it isn't woken
+    // there (see reach in server.mjs), so what this op posts for a Codex chat
+    // doesn't wake it (see post). Only while the op runs, before anything is
+    // dispatched: the ops it is passed to don't wait on anything
+    const run = () => {
+      const was = this.noWake;
+      this.noWake = !!a?.noWake;
+      try {
+        return fn.call(this, a);
+      } finally {
+        this.noWake = was;
+      }
+    };
     // what only reads has nothing to keep (the apps' keep-alive pings don't
     // rewrite the state every few seconds); deliveries due still go, as with
     // any op
     if (READ_OPS.has(op)) {
-      const result = fn.call(this, a);
+      const result = run();
       this.dispatch();
       return result;
     }
@@ -813,7 +859,14 @@ class BrokerState {
     // over twice (a Claude listener reads state.json); what it took back
     // (dropUnheard) is put back too
     const before = op === "receive" && { messages: this.s.messages.slice(), marks: this.s.messages.map((m) => [m, RECEIVE_MARKS.map((k) => m[k]), m.watch?.done]) };
-    const result = fn.call(this, a);
+    const result = run();
+    // an op that found nothing to change keeps nothing (only apps' ops mark
+    // it, none of the hooks' OUTBOX_OPS, whose file must be recorded as done)
+    if (result?.[UNCHANGED]) {
+      const { [UNCHANGED]: _, ...answer } = result;
+      this.dispatch();
+      return answer;
+    }
     // saved with the change it made, so an owner that dies before removing
     // the file doesn't apply it twice after a takeover
     if (outboxFile) this.s.outboxDone = [...(this.s.outboxDone ?? []), outboxFile].slice(-500);
@@ -882,6 +935,11 @@ class BrokerState {
     this.startRuns();
     const due = [];
     const before = [];
+    // (config.json, read once, and only when something is to be sent)
+    let cfg;
+    // a chat told why its messages are held: kept on disk even when nothing
+    // is sent, so it isn't told again after a restart
+    let told = false;
     for (const m of this.s.messages) {
       // a "sending" left behind by an owner that died mid-send is retried,
       // unless its turn already ran (the thread had it after all)
@@ -897,17 +955,35 @@ class BrokerState {
         this.reconcile(m);
         continue;
       }
+      // whether to wake ChatGPT Desktop isn't known (config.json unusable,
+      // nothing valid read before): held, not sent on a guess; it goes with
+      // the first dispatch (any op) once the setting is known. The chat it
+      // is for is told once per message (one note while it's unread),
+      // worded to read right after the file is fixed too
+      cfg ??= readConfig();
+      if (cfg.codexWake === null) {
+        const to = m.toEndpoint;
+        told =
+          this.tellWaitOnce(m, to, "codex-wake", `A message from the bridge for this chat was held while ${wakeUnknown(cfg.error)}. It is sent once config.json can be read; if it hasn't come, ask the user to fix config.json (bridge_status says what's wrong).`, `held:${autoKey(to)}:codex-wake`) || told;
+        continue;
+      }
       // the id its turn will carry, and the watch, are recorded before the
       // prompt is queued: the turn can fail before queueing even returns. A
       // resend keeps the id, so the turn is still found.
       const clientId = m.dispatch?.clientId ?? crypto.randomUUID();
       before.push([m, m.dispatch, m.watch && { ...m.watch }]);
-      m.dispatch = { state: "sending", at: Date.now(), clientId, attempt: (m.dispatch?.attempt ?? 0) + 1 };
+      // whether ChatGPT Desktop is woken for it (codexWake), chosen once per
+      // attempt and kept with it, so a setting changed meanwhile doesn't split it
+      // (never for one posted where waking wasn't asked about: see post)
+      m.dispatch = { state: "sending", at: Date.now(), clientId, attempt: (m.dispatch?.attempt ?? 0) + 1, wake: !m.noWake && codexWakes(cfg.codexWake) };
       if (watched(m) && !m.watch) m.watch = { clientId, since: Date.now(), next: Date.now() + WATCH.first, checks: 0 };
       else if (m.watch) Object.assign(m.watch, { clientId, next: Date.now() + WATCH.first });
       due.push(m);
     }
-    if (!due.length) return;
+    if (!due.length) {
+      if (told) this.save();
+      return;
+    }
     // on disk before the thread can run it, so an owner that takes over still
     // knows the prompt is the bridge's; if it can't be written, nothing is
     // sent, and the records are as they were
@@ -926,7 +1002,7 @@ class BrokerState {
       const { attempt } = m.dispatch;
       const current = () => !this.retired && m.dispatch.attempt === attempt && m.dispatch.state === "sending";
       // (called off meanwhile, as when auto mode is turned off: not queued at all)
-      deliverToCodex(m.toEndpoint.id, inlineText(m), m.dispatch.clientId, current).then(
+      deliverToCodex(m.toEndpoint.id, inlineText(m), m.dispatch, current).then(
         () => {
           if (!current()) return;
           m.dispatch = { ...m.dispatch, state: "sent", at: Date.now() };
@@ -1014,13 +1090,13 @@ class BrokerState {
       try {
         const h = HEADLESS[m.toEndpoint.app];
         const dir = path.join(RUNS_DIR, attempt);
-        const cwd = path.join(RUNS_DIR, "work"); // no project: none's own agent rules or hooks load
+        const cwd = RUN_CWD();
         for (const d of [dir, cwd]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
-        const bin = h.find();
-        if (!bin) throw new Error(h.missing);
+        const { bin, error } = headlessBin(h);
+        if (error) throw new Error(error);
         const prompt = [rulesBlock(), inlineText(m)].filter(Boolean).join("\n\n");
-        const args = h.prepare(dir, { cwd, setup, prompt, answerId: `${m.id}/${attempt}`, model: m.toEndpoint.model, conversation: kept?.setup === setup ? kept.conversation : null });
-        fs.writeFileSync(path.join(dir, "run.json"), JSON.stringify({ bin, args, cwd, limit: RUN_LIMIT() }), { mode: 0o600 });
+        const { args, env } = h.prepare(dir, { bin, cwd, setup, prompt, answerId: `${m.id}/${attempt}`, model: m.toEndpoint.model, effort: m.toEndpoint.effort, conversation: kept?.setup === setup ? kept.conversation : null });
+        fs.writeFileSync(path.join(dir, "run.json"), JSON.stringify({ bin, args, cwd, limit: RUN_LIMIT(), env }), { mode: 0o600 });
         runFault("before");
         const child = spawn(process.execPath, [HEADLESS_RUN, dir], { detached: true, stdio: "ignore", windowsHide: true });
         runFault("after");
@@ -1094,8 +1170,8 @@ class BrokerState {
         r.error = `its command failed after it answered (exit code ${code})`;
       }
       if (r.conversation) {
-        (this.s.headless ??= {})[m.toEndpoint.id] = { conversation: r.conversation, setup: run.setup };
-        remember(m.toEndpoint.app === "gemini" ? "gemini-cli" : m.toEndpoint.app, r.conversation, { reviewer: m.toEndpoint.id });
+        (this.s.headless ??= {})[m.toEndpoint.id] = { app: m.toEndpoint.app, conversation: r.conversation, setup: run.setup };
+        if (m.toEndpoint.app === "gemini") remember("gemini-cli", r.conversation, { reviewer: m.toEndpoint.id });
       }
       logEvent({ op: "run-ended", id: m.id, attempt: run.attempt, ...(r.answer ? { decision: r.answer.decision } : { error: error ?? r.error }) });
       if (over) continue;
@@ -1116,11 +1192,13 @@ class BrokerState {
 
   // Run folders whose outcome is in state.json, and any left behind. Moved
   // away first, in one step: a process that is late to start must not find its
-  // folder there with the claim already deleted
+  // folder there with the claim already deleted. (Patch files too, with or
+  // without runs: a review can write them and stop before any run.)
   dropRuns() {
-    if (this.unsaved || this.stateWait || !fs.existsSync(RUNS_DIR)) return;
+    if (this.unsaved || this.stateWait) return;
+    this.dropPatches();
     const open = new Set(this.s.messages.filter((m) => m.run && !m.run.done).map((m) => m.run.attempt));
-    for (const name of fs.readdirSync(RUNS_DIR))
+    for (const name of listed(RUNS_DIR))
       if (name !== "work" && !open.has(name))
         try {
           const gone = path.join(RUNS_DIR, name.startsWith("gone-") ? name : `gone-${name}`);
@@ -1129,6 +1207,21 @@ class BrokerState {
         } catch {
           // in use (Windows): next time
         }
+  }
+
+  // The patch files of reviews no longer open (see request.mjs). One just
+  // written has a moment before its review's link exists.
+  dropPatches() {
+    const dir = PATCHES_DIR();
+    const open = new Set(Object.values(this.s.links).filter((l) => l.active && l.patch).map((l) => l.patch));
+    for (const name of listed(dir)) {
+      const p = path.join(dir, name);
+      try {
+        if (!open.has(name) && Date.now() - fs.statSync(p).mtimeMs > PATCH_GRACE) fs.rmSync(p, { recursive: true, force: true });
+      } catch {
+        // in use (Windows), or gone meanwhile: next time
+      }
+    }
   }
 
   notHanded(m, error) {
@@ -1470,6 +1563,9 @@ class BrokerState {
           lastAdvice: advisories?.at(-1) ?? null,
           // Claude endpoints need a live listener hook to be woken
           listening: Object.fromEntries(["primary", "advisor"].filter((r) => LISTENS[l[r]?.app]).map((r) => [r, !!listenerAlive(l[r])])),
+          // where each side was last seen calling from: an observation, not
+          // who has it open now (that isn't known)
+          lastSeen: Object.fromEntries(["primary", "advisor"].filter((r) => l[r]).map((r) => [r, s.endpoints?.[autoKey(l[r])]?.seen ?? null])),
         })),
       pendingNotes: s.notes.filter((n) => !n.deliveredAt && (!endpoint || sameEndpoint(n.to, endpoint))).length,
       // the last observed failure of each chat this one is linked with
@@ -1522,6 +1618,7 @@ class BrokerState {
     // reviews the agent asks for, until runJobs sends a turn to several
     if (on && (everyTurn ?? prevOn?.everyTurn) && (extra ?? prevOn?.extra ?? []).length)
       throw new Error("extra reviewers work with the reviews the agent asks for, not with every turn reviewed on its own");
+    if (on && (everyTurn ?? prevOn?.everyTurn)) noTurnReviews(reviewer !== undefined ? reviewer : reviewerOf(prevOn));
     // one chat can't take two of its reviewer places
     if (on) {
       const all = [reviewer !== undefined ? reviewer : reviewerOf(prevOn), ...(extra ?? prevOn?.extra ?? []).map((x) => x.endpoint)].filter(Boolean);
@@ -1595,6 +1692,7 @@ class BrokerState {
     const entry = this.s.auto?.[autoKey(endpoint)];
     if (!entry?.on) return { ok: true };
     if (vacant && reviewerOf(entry)) return { ok: true, stale: true };
+    if (entry.everyTurn) noTurnReviews(reviewer);
     entry.reviewer = reviewer;
     this.bumpAuto(autoKey(endpoint));
     this.unpark(entry);
@@ -1659,11 +1757,14 @@ class BrokerState {
 
   // Why a chat's turn reviews wait (no reviewer, ChatGPT closed, its usage
   // limit), told once per wait: again only after a review has gone out since,
-  // not with every prompt meanwhile
-  tellWaitOnce(entry, to, kind, text) {
-    if (entry.told?.[kind]) return;
+  // not with every prompt meanwhile. `entry` keeps the mark: an auto mode
+  // entry, or a message held for its chat (see dispatch), with its own note
+  // key. true when told now.
+  tellWaitOnce(entry, to, kind, text, key = `auto:${autoKey(to)}:${kind}`) {
+    if (entry.told?.[kind]) return false;
     (entry.told ??= {})[kind] = Date.now();
-    this.note(to, `auto:${autoKey(to)}:${kind}`, text);
+    this.note(to, key, text);
+    return true;
   }
 
   // A note for a chat, with its next prompt and without waking it; one per
@@ -1869,6 +1970,17 @@ class BrokerState {
     }
     if (job.waitUntil && Date.now() < job.waitUntil) return false;
     if (job.factsDue && Date.now() < job.factsDue) return false;
+    // whether to wake ChatGPT Desktop isn't known (config.json unusable,
+    // nothing valid read before): dispatch would hold the request, so no
+    // review is started, and the chat is told why (not, later, that its
+    // reviewer hasn't answered). Looked at again each tick.
+    const cfg = reviewer.app === "openai" ? readConfig() : null;
+    if (cfg) {
+      if (cfg.codexWake === null) {
+        this.tellWaitOnce(entry, to, "codex-wake", `The reviews of your turns wait: ${wakeUnknown(cfg.error)}. Ask the user to fix config.json; they are sent once it can be read.`);
+        return false;
+      }
+    }
     // one review of this chat's turns out to its reviewer at a time: the next
     // waits for its answer, so that reviewer's queue never holds more than one
     // of them (one still out to a reviewer it no longer has doesn't count).
@@ -1898,8 +2010,14 @@ class BrokerState {
     // ChatGPT closed: delivering would open it, so the review waits unless
     // the user said to open closed apps (a Claude reviewer that isn't
     // listening isn't opened either: it gets the request once it's open).
-    // Looked at again later each time, until a new turn or it's open.
-    if (reviewer.app === "openai" && readConfig().openClosedApps !== "always") {
+    // Looked at again later each time, until a new turn or it's open. With
+    // codexWake "never" delivering opens nothing: ChatGPT Desktop being
+    // closed is how the Codex CLI is used, and the review goes to the queue.
+    // That choice, from the one read above, is kept with the request
+    // (noWake): a setting changed while this waits below doesn't wake it
+    // unasked (see post)
+    const noWake = !!cfg && !codexWakes(cfg.codexWake);
+    if (cfg && !noWake && cfg.openClosedApps !== "always") {
       const open = await this.chatgptOpen();
       if (!this.liveJob(key, entry, job, since, reviewer)) return false;
       if (open === false) {
@@ -1927,10 +2045,12 @@ class BrokerState {
         this.save();
         return false;
       }
-    } else if (reviewer.app === "claude" && !listenerAlive(reviewer) && readConfig().openClosedApps === "always" && this.s.hosts?.[reviewer.id] && !process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN) {
-      // the user said to open closed apps: Claude Desktop opens the session
+    } else if (reviewer.app === "claude" && !listenerAlive(reviewer) && readConfig().openClosedApps === "always") {
+      // the user said to open closed apps: Claude Desktop opens the session,
+      // if the bridge knows its Desktop id
+      const hostId = this.hostOf(reviewer);
       try {
-        openUrl(claudeSessionUrl(this.s.hosts[reviewer.id]));
+        if (hostId) openUrl(claudeSessionUrl(hostId));
       } catch {
         // it gets the request when it is opened
       }
@@ -2009,6 +2129,7 @@ class BrokerState {
       autoSince: entry.since,
       ...((prev || failed?.roundOf) && { roundOf: prev?.id ?? failed.roundOf }),
       ...(failed && { retry: true }),
+      ...(noWake && { noWake: true }),
       ...(built.reqPaths?.length && { reqPaths: built.reqPaths }),
       request: built.text,
       // what it was put together from, to send it again if it gets no answer
@@ -2183,7 +2304,7 @@ class BrokerState {
   // One review: one request, one answer, then the link closes (a later round
   // is a link of its own). The reviewer (`advisor`) is bound now (a chat the
   // bridge knows or created) or later via code.
-  op_link_create({ primary, advisor, name, request, plan, noGate, reqPaths, askedPaths, autoReviewer, everyTurn, mode, also = [], autoMain }) {
+  op_link_create({ primary, advisor, name, request, plan, noGate, reqPaths, askedPaths, patch, autoReviewer, everyTurn, mode, also = [], autoMain }) {
     this.notBeingDeleted(primary, advisor, ...also.map((x) => x.advisor));
     if (!primary?.app || !primary?.id) throw new Error("primary endpoint unknown (caller identity missing)");
     // the shapes of advisor mode (bridge_link: a mode, no request), refused
@@ -2220,6 +2341,7 @@ class BrokerState {
     if (plan && noGate) link.noGate = true; // an auto-mode consult the agent started
     if (reqPaths?.length) link.reqPaths = reqPaths; // what an approval covers
     if (askedPaths?.length) link.askedPaths = askedPaths; // what the requester named, for its next round
+    if (patch) link.patch = patch; // the complete changes, for a reviewer with no shell (see dropPatches)
     link.autoSince = this.autoSession(primary);
     // auto mode's first review where the bridge can't make the reviewer
     // chat: the chat that joins becomes auto mode's reviewer
@@ -2493,11 +2615,11 @@ class BrokerState {
   // The next round of a review: same reviewer, same kind, round + 1 (a retry
   // keeps the round). One continuation per round (checked and set in this one
   // op), and none past the emergency cap.
-  op_link_continue({ primary, roundOf, request, plan, threadId, reqPaths, askedPaths, requests }) {
+  op_link_continue({ primary, roundOf, request, plan, threadId, reqPaths, askedPaths, patch, requests }) {
     const prev = this.roundToContinue(primary, roundOf);
     this.notBeingDeleted(primary, ...(prev.group ? this.groupOf(prev.id).map((l) => l.advisor) : [prev.advisor]));
     if (plan !== undefined && !!plan !== !!prev.plan) throw new Error(`${roundOf} was a ${prev.plan ? "plan" : "code"} review; continue it as one`);
-    if (prev.group) return this.continueGroup(prev, { primary, requests, threadId, reqPaths, askedPaths });
+    if (prev.group) return this.continueGroup(prev, { primary, requests, threadId, reqPaths, askedPaths, patch });
     if (threadId && !(["openai", "antigravity"].includes(prev.advisor.app) && prev.advisor.id === threadId)) throw new Error(`${roundOf} was reviewed in another chat; continue it there`);
     const { retry, round } = this.nextRound(prev);
     if (round > MAX_ROUNDS()) throw new Error(`${round - 1} rounds without approval: stop and ask the user how to proceed`);
@@ -2512,6 +2634,7 @@ class BrokerState {
     if (retry) link.retry = true; // a failure of this one gives no new retry
     if (reqPaths?.length) link.reqPaths = reqPaths;
     if (askedPaths?.length) link.askedPaths = askedPaths;
+    if (patch) link.patch = patch;
     link.autoSince = this.autoSession(primary);
     link.request = `${heading}\n\n${request}`;
     this.s.links[id] = link;
@@ -2524,7 +2647,7 @@ class BrokerState {
   // The next round of a review sent to several reviewers: every one of them
   // again (the work changed since, or one didn't answer), each with its own
   // request (its own last answer and the others' in it), as a new group
-  continueGroup(prev, { primary, requests = {}, threadId, reqPaths, askedPaths }) {
+  continueGroup(prev, { primary, requests = {}, threadId, reqPaths, askedPaths, patch }) {
     const members = this.groupOf(prev.id);
     if (threadId) throw new Error(`${prev.id} has several reviewers; continue it without thread_id`);
     if (this.everyTurn(primary)) throw new Error(`${NO_GROUP_EVERY_TURN}: to continue ${prev.id}, switch auto mode back to key moments first`);
@@ -2545,6 +2668,7 @@ class BrokerState {
       if (retry) link.retry = true;
       if (reqPaths?.length) link.reqPaths = reqPaths;
       if (askedPaths?.length) link.askedPaths = askedPaths;
+      if (patch) link.patch = patch;
       link.autoSince = this.autoSession(primary);
       link.request = `${heading}\n\n${requests[l.id]}`;
       return link;
@@ -2812,6 +2936,15 @@ class BrokerState {
     return (this.s.endpoints[autoKey(endpoint)] ??= {});
   }
 
+  // Where a chat was last seen calling from ("app", "cli" or "unknown"; see
+  // surfaceFrom), reported by the server that served the call. An
+  // observation, never who has the chat open now: shown, not used to deliver.
+  op_seen({ endpoint, surface }) {
+    if (!endpoint?.app || !endpoint.id || !SURFACES.includes(surface)) throw new Error("not a chat and surface");
+    this.endpointState(endpoint).seen = { surface, at: Date.now() };
+    return { ok: true };
+  }
+
   // (`handled`, from Antigravity: which messages the turn handled)
   op_turn_ok({ endpoint, at, handled }) {
     if (!endpoint?.id || !at) return { skipped: true };
@@ -2851,7 +2984,7 @@ class BrokerState {
       const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
       if (!to) continue;
       m.approvalToldAt = at;
-      this.tellWaiting(m, to, `The Claude Code session ${endpoint.id} is waiting for the user to approve a tool in Claude Desktop${tool}. Its answer to ${m.id} comes after that.`);
+      this.tellWaiting(m, to, `The Claude Code session ${endpoint.id} is waiting for the user to approve a tool in ${CLAUDE_WHERE}${tool}. Its answer to ${m.id} comes after that.`);
       logEvent({ op: "waiting", id: m.id });
     }
     return { ok: true };
@@ -2912,6 +3045,10 @@ class BrokerState {
     // rendered on its own later, by the hooks too)
     const link = ["review-request", "review-result"].includes(kind) ? this.s.links[linkId] : null;
     Object.assign(msg, link?.plan && { plan: true }, link?.plan && link.noGate && !short && { noGate: true }, decision && { decision }, lastRound && { lastRound: true }, softStop && { softStop }, about && { about }, retry && { retry }, auto && { auto: true }, retried && { retried: true }, maybe && { maybe: true }, everyTurn && { everyTurn: true }, group && { group: true }, short && { short: true });
+    // one for a Codex chat posted where waking ChatGPT Desktop wasn't asked
+    // about (the server's op, see handle; auto mode's review, see runJob)
+    // never wakes it, whatever config.json says when it's sent or sent again
+    if (toEndpoint.app === "openai" && (this.noWake || link?.noWake)) msg.noWake = true;
     this.s.messages.push(msg);
     logEvent({ op: "send", id: msg.id, from, to: toEndpoint, kind, linkId, len: msg.text.length });
     return { id: msg.id };
@@ -3016,7 +3153,7 @@ class BrokerState {
     if (!e?.id) return null;
     if (e.app === "openai") return `codex:${e.id}`;
     if (e.app === "antigravity") return `gemini-app:${e.id}`;
-    const conversation = HEADLESS[e.app] && this.s.headless?.[e.id]?.conversation;
+    const conversation = e.app === "gemini" && this.s.headless?.[e.id]?.conversation;
     return conversation ? `gemini-cli:${conversation}` : null;
   }
 
@@ -3052,7 +3189,7 @@ class BrokerState {
     return {
       keys: [...this.cleanupProtected(endpoint)],
       codex: Object.keys(this.s.reviewerChats ?? {}).filter((k) => k.startsWith("openai:")).map((k) => k.slice(7)),
-      geminiCli: [...new Set(Object.values(this.s.headless ?? {}).map((h) => h.conversation).filter(Boolean))],
+      geminiCli: [...new Set(Object.values(this.s.headless ?? {}).filter((h) => !h.app || h.app === "gemini").map((h) => h.conversation).filter(Boolean))],
     };
   }
 
@@ -3108,19 +3245,38 @@ class BrokerState {
     for (const k of gone) {
       const [kind, id] = [k.slice(0, k.indexOf(":")), k.slice(k.indexOf(":") + 1)];
       if (kind === "codex") delete this.s.reviewerChats?.[`openai:${id}`];
-      if (kind === "gemini-cli") for (const [e, h] of Object.entries(this.s.headless ?? {})) if (h.conversation === id) delete this.s.headless[e];
+      if (kind === "gemini-cli") for (const [e, h] of Object.entries(this.s.headless ?? {})) if ((!h.app || h.app === "gemini") && h.conversation === id) delete this.s.headless[e];
     }
     return { ok: true };
   }
 
   // Claude Desktop's own id for a Claude Code session (claude://code/continue
-  // opens it), reported by that session's own server
+  // opens it), reported by that session's own server. Kept only when
+  // Desktop's own record says it is that session's (see desktopHostOf): the
+  // id a server sees is inherited by anything a Desktop session starts. One
+  // that doesn't hold is refused; what was kept for the session stays only
+  // while it still holds itself. A refusal is never for good (a record
+  // Desktop hasn't finished writing can match later), so the server may
+  // report it again. Nothing changed: nothing saved.
   op_host({ endpoint, hostId }) {
     if (endpoint?.app !== "claude" || !HOST_ID.test(hostId ?? "")) throw new Error("not a Claude Desktop session id");
-    this.s.hosts = { ...(this.s.hosts ?? {}), [endpoint.id]: hostId };
+    const verified = desktopHostOf(endpoint.id, hostId);
+    const hosts = { ...(this.s.hosts ?? {}) };
+    if (verified && hosts[endpoint.id] !== hostId) hosts[endpoint.id] = hostId;
+    else if (!verified && hosts[endpoint.id] && !this.hostOf(endpoint)) delete hosts[endpoint.id];
+    else return { ok: verified, [UNCHANGED]: true };
+    this.s.hosts = hosts;
     const keys = Object.keys(this.s.hosts);
     if (keys.length > 500) delete this.s.hosts[keys[0]];
-    return { ok: true };
+    return { ok: verified };
+  }
+
+  // The kept Desktop id of a Claude chat, checked again with Desktop's record
+  // each time: ids kept before that check, or by a session since removed in
+  // Desktop, are never used to open anything
+  hostOf(endpoint) {
+    const hostId = endpoint?.app === "claude" ? this.s.hosts?.[endpoint.id] : null;
+    return hostId && desktopHostOf(endpoint.id, hostId) ? hostId : null;
   }
 
   // Can a chat with a listener be reached now (its listener is up), and can it be
@@ -3134,7 +3290,7 @@ class BrokerState {
     // one from before an update: the App still runs the old version
     if (l && endpoint?.app === "antigravity" && (l.protocol ?? 0) < PROTOCOL) return { listening, old: true };
     // (in Antigravity the listener is there whenever the App is, busy or not)
-    return { listening, busy: !listening && endpoint?.app === "claude" && this.busy(endpoint), hostId: this.s.hosts?.[endpoint?.id] ?? null };
+    return { listening, busy: !listening && endpoint?.app === "claude" && this.busy(endpoint), hostId: this.hostOf(endpoint), seen: endpoint ? (this.s.endpoints?.[autoKey(endpoint)]?.seen ?? null) : null };
   }
 
   // Still in a turn the bridge handed a message to (see BUSY_MS)

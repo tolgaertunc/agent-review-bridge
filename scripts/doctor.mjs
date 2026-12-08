@@ -8,10 +8,11 @@ import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import { execFileSync, spawnSync } from "node:child_process";
-import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerFile } from "../src/broker.mjs";
+import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerFile, CLAUDE_WHERE } from "../src/broker.mjs";
 import { readRules, MAX_RULES } from "../src/rules.mjs";
-import { readConfig } from "../src/config.mjs";
-import { IS_WIN, rulesFile, claudeConfigDir, codexHome, findClaudeCli, locateCodexCli, antigravityConfigDir, antigravityPlugin } from "../src/platform.mjs";
+import { readConfig, wakeHere } from "../src/config.mjs";
+import { autoKey } from "../src/auto.mjs";
+import { IS_WIN, rulesFile, claudeConfigDir, codexHome, findClaudeCli, locateCodexCli, onPath, antigravityConfigDir, antigravityPlugin, desktopHostOf } from "../src/platform.mjs";
 import { PLUGIN, SIDECAR } from "../src/antigravity.mjs";
 import { HEADLESS, commandOf } from "../src/headless.mjs";
 
@@ -41,6 +42,9 @@ const REINSTALL = "Run `node scripts/install.mjs` from this checkout, then resta
   }
 }
 
+// The bridge's config.json, read once for every check below
+const config = readConfig();
+
 // ------------------------------------------------------------------- rules
 {
   const A = "Rules";
@@ -48,7 +52,24 @@ const REINSTALL = "Run `node scripts/install.mjs` from this checkout, then resta
   if (!r) ok(A, "rules file", `none (optional: ${rulesFile()})`);
   else if (r.truncated) warn(A, "rules file", `${r.path}, ${r.size} characters`, `Only the first ${MAX_RULES} reach the agents; shorten it.`);
   else ok(A, "rules file", `${r.path}, ${r.size} characters`);
-  ok(A, "closed apps", readConfig().openClosedApps === "always" ? "opened without asking (always)" : "the user is asked first (ask)");
+  const SET_WAKE = "Set \"codexWake\" to \"auto\" or \"never\".";
+  // what to fix, by what's wrong (see readConfig's errorKind)
+  const CONFIG_FIX = {
+    unreadable: "Make it a file the bridge can read (check its permissions, and that it isn't a folder), or remove it to use the defaults.",
+    json: "Fix the file's JSON, or remove it to use the defaults.",
+    codexWake: SET_WAKE,
+  };
+  if (config.error) fail(A, "config.json", config.error, CONFIG_FIX[config.errorKind]);
+  // (with the file unreadable, a running bridge keeps what it last read from
+  // it, which this check, a new process, can't see)
+  if (config.error) warn(A, "closed apps", "unknown while config.json can't be read", "A running bridge keeps the setting it last read; a new one asks first.");
+  else ok(A, "closed apps", config.openClosedApps === "always" ? "opened without asking (always)" : "the user is asked first (ask)");
+  const wake =
+    config.codexWake === "auto" && wakeHere(config.codexWake) === "never"
+      ? "ChatGPT Desktop wasn't found where it installs its codex (AGENT_REVIEW_BRIDGE_CODEX_BIN only chooses the codex the bridge runs), so it is never woken; whoever has a Codex chat open runs its messages (auto acts as never)"
+      : { never: "ChatGPT Desktop is never woken; whoever has a Codex chat open runs its messages (never)", auto: "messages for Codex wake ChatGPT Desktop (auto)" }[config.codexWake];
+  if (wake) ok(A, "Codex wake", wake);
+  else warn(A, "Codex wake", "unknown until config.json is fixed: messages for ChatGPT chats wait meanwhile", CONFIG_FIX[config.errorKind] ?? SET_WAKE);
 }
 
 // ------------------------------------------------------------------ broker
@@ -140,7 +161,7 @@ function runs(cmd, shell) {
   else {
     let out = "";
     try {
-      out = execFileSync(cli, ["mcp", "get", "agent-review-bridge"], { encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] });
+      out = execFileSync(...commandOf(cli, ["mcp", "get", "agent-review-bridge"]), { encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"] });
     } catch (e) {
       out = String(e.stdout ?? "") + String(e.stderr ?? "");
     }
@@ -195,10 +216,20 @@ function runs(cmd, shell) {
   const A = "ChatGPT Desktop";
   const codex = locateCodexCli();
   const cli = codex?.path ?? null;
-  if (!codex) fail(A, "bundled codex", "not found", "Install ChatGPT Desktop, or set AGENT_REVIEW_BRIDGE_CODEX_BIN.");
+  // a codex file the bridge can start itself (not a shell shim). Which codex
+  // it runs is all this chooses: ChatGPT Desktop counts as found only by its
+  // own codex where the app installs it (see the Codex wake line)
+  const CODEX_FILE = `set AGENT_REVIEW_BRIDGE_CODEX_BIN to the path of a codex${IS_WIN ? ".exe" : " executable"} or of the @openai/codex package's bin/codex.js`;
+  // (one on PATH the bridge can't start: another package manager's shim, or
+  // npm's without its package)
+  const shim = !codex && onPath("codex");
+  if (shim) fail(A, "bundled codex", `not found, and the codex on PATH (${shim}) is a shim the bridge can't start`, `Only npm's shims are followed to their script: ${CODEX_FILE} (installed with pnpm: under the folder \`pnpm root -g\` prints).`);
+  else if (!codex) fail(A, "bundled codex", "not found", `Install ChatGPT Desktop or the Codex CLI, or ${CODEX_FILE}.`);
   else if (codex.source === "app") ok(A, "bundled codex", cli);
   else if (codex.source === "override") ok(A, "bundled codex", `${cli} (set by AGENT_REVIEW_BRIDGE_CODEX_BIN)`);
-  else warn(A, "bundled codex", `not found, using ${cli} from PATH`, "Its version can differ from the app's; set AGENT_REVIEW_BRIDGE_CODEX_BIN to the app's own codex.");
+  // (from PATH only where the app's own codex isn't found: the Codex CLI
+  // alone, so no hint to use the app's)
+  else ok(A, "bundled codex", `not found, using ${cli} from PATH (the Codex CLI's)`);
   const cfgFile = path.join(codexHome(), "config.toml");
   const toml = fs.existsSync(cfgFile) ? fs.readFileSync(cfgFile, "utf8") : "";
   const block = toml.match(/# >>> agent-review-bridge[\s\S]*?# <<< agent-review-bridge/)?.[0];
@@ -213,7 +244,8 @@ function runs(cmd, shell) {
   }
   if (cli && block) {
     try {
-      execFileSync(cli, ["mcp", "get", "agent_review_bridge", "--json"], { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] });
+      const [cmd, args] = commandOf(cli, ["mcp", "get", "agent_review_bridge", "--json"]);
+      execFileSync(cmd, args, { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] });
       ok(A, "config", "codex accepts config.toml");
     } catch (e) {
       fail(A, "config", String(e.stderr || e.message).trim().split("\n").slice(-2).join(" "), "Fix the error in config.toml (a backup sits next to it).");
@@ -272,13 +304,18 @@ function runs(cmd, shell) {
 }
 
 // ------------------------------------- reviewers the bridge runs itself
+// (an area of their own: Claude Code's and ChatGPT Desktop's are the apps)
 for (const h of Object.values(HEADLESS)) {
+  const area = `${h.name} reviews`;
   const bin = h.find();
-  if (!bin) ok(h.name, "CLI", "not found (optional: only needed for its reviews)");
+  if (!bin) ok(area, "CLI", "not found (optional: only needed for its reviews)");
   else {
     const [cmd, args] = commandOf(bin, ["--version"]);
     const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 15_000, windowsHide: true });
-    r.status === 0 ? ok(h.name, "CLI", `${r.stdout.trim().split("\n")[0]} (${bin})`) : warn(h.name, "CLI", `${bin} doesn't run`, "Run it once in a terminal to see why.");
+    r.status === 0 ? ok(area, "CLI", `${r.stdout.trim().split("\n")[0]} (${bin})`) : warn(area, "CLI", `${bin} doesn't run`, "Run it once in a terminal to see why.");
+    // what it needs to run read-only (its flags; Codex's Windows sandbox)
+    const lack = r.status === 0 && h.check?.(bin);
+    if (r.status === 0) lack ? warn(area, "read-only run", lack, "Its reviews are refused until this is fixed.") : ok(area, "read-only run", "possible");
   }
 }
 
@@ -331,14 +368,20 @@ const listening = (ep) => {
   const links = activeLinks(state);
   if (!links.length) ok(A, "active links", "none");
   for (const l of links) {
-    const ends = `${l.primary.app} ${l.primary.id.slice(0, 8)}… → ${l.advisor ? `${l.advisor.app} ${l.advisor.id.slice(0, 8)}…` : "(waiting for join)"}`;
+    // each side with where it was last seen calling from (app or CLI): an
+    // observation, not who has it open now
+    const side = (e) => {
+      const seen = state?.endpoints?.[autoKey(e)]?.seen;
+      return `${e.app} ${e.id.slice(0, 8)}…${seen ? ` (last seen: ${seen.surface})` : ""}`;
+    };
+    const ends = `${side(l.primary)} → ${l.advisor ? side(l.advisor) : "(waiting for join)"}`;
     const problems = [];
     if (l.health && !l.health.ok) problems.push(`last delivery failed: ${l.health.error}`);
     for (const [role, label] of [["primary", "requester"], ["advisor", "reviewer"]])
-      if (l[role]?.app === "claude" && !listening(l[role])) problems.push(`Claude ${label} not listening${state?.hosts?.[l[role].id] ? "" : ", and the bridge can't open it (no Claude Desktop id)"}`);
+      if (l[role]?.app === "claude" && !listening(l[role])) problems.push(`Claude ${label} not listening${desktopHostOf(l[role].id, state?.hosts?.[l[role].id]) ? "" : ", and the bridge can't open it (no Claude Desktop id confirmed by Desktop's own record)"}`);
     if (l.advisor?.app === "antigravity" && !listening(l.advisor)) problems.push("the Antigravity App isn't open");
     problems.length
-      ? warn(A, `${l.id} (${l.mode})`, `${ends}; ${problems.join("; ")}`, "Open the Claude Code session in Claude Desktop (it re-arms on its next turn or start); check ChatGPT Desktop is installed and signed in; open the Antigravity App for a reviewer there.")
+      ? warn(A, `${l.id} (${l.mode})`, `${ends}; ${problems.join("; ")}`, `Open the Claude Code session in ${CLAUDE_WHERE} (it re-arms on its next turn or start); check ChatGPT Desktop is installed and signed in; open the Antigravity App for a reviewer there.`)
       : ok(A, `${l.id} (${l.mode})`, ends);
   }
   const pending = (state?.notes ?? []).filter((n) => !n.deliveredAt).length;
