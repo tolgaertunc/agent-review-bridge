@@ -67,8 +67,9 @@ const withRules = (t, structuredContent, { first = false } = {}) => {
 // The calling chat. A Claude server that belongs to that session also
 // reports the Claude Desktop id it sees, so the session can be opened later;
 // the broker keeps it only if Desktop's own record matches, and it is
-// reported again with later calls until it does (an id inherited from
-// another session never will; that costs a few folder reads per call).
+// reported again with later calls until it does: Desktop writes that record
+// as the session starts, and one read early can be partial. (An id inherited
+// from another session never matches; that costs a few folder reads per call.)
 let hostReported = false;
 async function self(extra) {
   const endpoint = await endpointOf(SIDE, extra);

@@ -170,7 +170,7 @@ function fakeRunning() {
 // Start ChatGPT Desktop in the background (its own delivery then wakes the
 // thread). Throws if the OS can't.
 export function openChatgpt() {
-  if (fakeOpen()) return;
+  if (fakeOpen("ChatGPT Desktop")) return;
   if (IS_MAC) execFileSync("open", ["-g", "-b", "com.openai.codex"], { stdio: "ignore" });
   else openUrl("codex://");
 }
@@ -186,15 +186,17 @@ export function antigravityPlugin() {
 // Start the Antigravity App in the background; the bridge's plugin there then
 // hands over what waits for its chats
 export function openAntigravity() {
-  if (fakeOpen()) return;
+  if (fakeOpen("the Antigravity App")) return;
   if (IS_MAC) execFileSync("open", ["-g", "-b", "com.google.antigravity"], { stdio: "ignore" });
   else openUrl("antigravity://");
 }
 
-// Tests: AGENT_REVIEW_BRIDGE_FAKE_OPEN=1 opens nothing, =fail fails
-function fakeOpen() {
+// Tests: AGENT_REVIEW_BRIDGE_FAKE_OPEN=1 opens nothing (what it would open is
+// a line in <data dir>/fake-opened.log), =fail fails
+function fakeOpen(what) {
   const fake = process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN;
   if (fake === "fail") throw new Error("can't open (test)");
+  if (fake === "1") fs.appendFileSync(path.join(dataDir(), "fake-opened.log"), `${what}\n`);
   return fake === "1";
 }
 
@@ -207,8 +209,8 @@ export const HOST_ID = /^local_[A-Za-z0-9-]{1,64}$/;
 // claude-code-sessions/<account>/<org>/<host id>.json, naming the Claude Code
 // session it runs (cliSessionId; a session that moved into a worktree also
 // has enteredWorktree.cliSessionId, the same id in every record measured).
-// Undocumented; measured on Windows with Claude Desktop 18.35 (December 2026).
-// The macOS folder follows the app's other files there and hasn't been checked.
+// Undocumented; measured on Windows with Claude Desktop 18.35 (December 2026),
+// and the same layout seen in a review on macOS, under Application Support.
 export function claudeDesktopSessionsDir() {
   if (process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR) return process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR;
   if (IS_WIN) return path.join(winAppData(), "Claude", "claude-code-sessions");
@@ -222,9 +224,14 @@ export function claudeDesktopSessionsDir() {
 // claude binary run by hand), so it alone proves nothing. A record naming two
 // different sessions is ambiguous (which one Desktop opens wasn't measured),
 // so it confirms neither.
-export function desktopHostOf(sessionId, hostId) {
+// "match"; "other": Desktop's record is there and isn't this session's (an
+// inherited id, or a record Desktop hasn't finished writing); "none": no
+// record (yet: Desktop writes it as the session starts), or none that can be
+// read. Neither is for good: a record seen early can match later.
+export function desktopHostState(sessionId, hostId) {
   const root = claudeDesktopSessionsDir();
-  if (!root || !sessionId || !HOST_ID.test(hostId ?? "")) return false;
+  if (!root || !sessionId || !HOST_ID.test(hostId ?? "")) return "none";
+  let found = false;
   for (const org of subdirs(root).flatMap(subdirs)) {
     let rec;
     try {
@@ -232,15 +239,18 @@ export function desktopHostOf(sessionId, hostId) {
     } catch {
       continue;
     }
-    const moved = rec?.enteredWorktree?.cliSessionId;
-    if (rec?.sessionId === hostId && rec.cliSessionId === sessionId && (!moved || moved === sessionId)) return true;
+    if (rec?.sessionId !== hostId) continue; // not a record of that id
+    const moved = rec.enteredWorktree?.cliSessionId;
+    if (rec.cliSessionId === sessionId && (!moved || moved === sessionId)) return "match";
+    found = true;
   }
-  return false;
+  return found ? "other" : "none";
 }
+export const desktopHostOf = (sessionId, hostId) => desktopHostState(sessionId, hostId) === "match";
 
 // Hand a URL (codex://…) to the OS protocol handler
 export function openUrl(url) {
-  if (fakeOpen()) return;
+  if (fakeOpen(url)) return;
   // empty title arg so `start` doesn't take the URL as the window title
   if (IS_WIN) execFileSync("cmd.exe", ["/d", "/c", "start", "", url], { stdio: "ignore" });
   else if (IS_MAC) execFileSync("open", ["-g", url], { stdio: "ignore" }); // -g: don't bring the app to the front

@@ -230,6 +230,10 @@ function newestImage() {
 }
 // what only reads the state: answered whether or not it can be saved
 const READ_OPS = new Set(["status", "ping", "report", "read_chat_allowed", "reach", "round_info", "send_target"]);
+// marks what an op that may change the state returns when it changed
+// nothing: it isn't saved (the mark is taken off before it's returned). Not
+// for OUTBOX_OPS: a hook's file is recorded as done with the save.
+const UNCHANGED = Symbol("unchanged");
 // what's answered while the state as kept can't be read: only what shows the
 // bridge's own state, never a decision taken from an older one (whether a
 // chat may be read, where a message goes)
@@ -806,6 +810,13 @@ class BrokerState {
     // (dropUnheard) is put back too
     const before = op === "receive" && { messages: this.s.messages.slice(), marks: this.s.messages.map((m) => [m, RECEIVE_MARKS.map((k) => m[k]), m.watch?.done]) };
     const result = fn.call(this, a);
+    // an op that found nothing to change keeps nothing (only apps' ops mark
+    // it, none of the hooks' OUTBOX_OPS, whose file must be recorded as done)
+    if (result?.[UNCHANGED]) {
+      const { [UNCHANGED]: _, ...answer } = result;
+      this.dispatch();
+      return answer;
+    }
     // saved with the change it made, so an owner that dies before removing
     // the file doesn't apply it twice after a takeover
     if (outboxFile) this.s.outboxDone = [...(this.s.outboxDone ?? []), outboxFile].slice(-500);
@@ -1913,7 +1924,7 @@ class BrokerState {
         this.save();
         return false;
       }
-    } else if (reviewer.app === "claude" && !listenerAlive(reviewer) && readConfig().openClosedApps === "always" && !process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN) {
+    } else if (reviewer.app === "claude" && !listenerAlive(reviewer) && readConfig().openClosedApps === "always") {
       // the user said to open closed apps: Claude Desktop opens the session,
       // if the bridge knows its Desktop id
       const hostId = this.hostOf(reviewer);
@@ -2989,14 +3000,16 @@ class BrokerState {
   // Desktop's own record says it is that session's (see desktopHostOf): the
   // id a server sees is inherited by anything a Desktop session starts. One
   // that doesn't hold is refused; what was kept for the session stays only
-  // while it still holds itself.
+  // while it still holds itself. A refusal is never for good (a record
+  // Desktop hasn't finished writing can match later), so the server may
+  // report it again. Nothing changed: nothing saved.
   op_host({ endpoint, hostId }) {
     if (endpoint?.app !== "claude" || !HOST_ID.test(hostId ?? "")) throw new Error("not a Claude Desktop session id");
-    const hosts = { ...(this.s.hosts ?? {}) };
     const verified = desktopHostOf(endpoint.id, hostId);
-    if (verified) hosts[endpoint.id] = hostId;
-    else if (hosts[endpoint.id] && !this.hostOf(endpoint)) delete hosts[endpoint.id];
-    else return { ok: false };
+    const hosts = { ...(this.s.hosts ?? {}) };
+    if (verified && hosts[endpoint.id] !== hostId) hosts[endpoint.id] = hostId;
+    else if (!verified && hosts[endpoint.id] && !this.hostOf(endpoint)) delete hosts[endpoint.id];
+    else return { ok: verified, [UNCHANGED]: true };
     this.s.hosts = hosts;
     const keys = Object.keys(this.s.hosts);
     if (keys.length > 500) delete this.s.hosts[keys[0]];

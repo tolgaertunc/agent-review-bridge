@@ -1,5 +1,6 @@
-// Where the bridge finds the apps' bundled CLIs, against fake app layouts in
-// a throwaway dir (the real apps, if installed, are never used).
+// Where the bridge finds the apps' bundled CLIs, and how it reads Claude
+// Desktop's session records, against fake app layouts in a throwaway dir (the
+// real apps, if installed, are never used).
 
 import os from "node:os";
 import fs from "node:fs";
@@ -7,7 +8,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { codexInMacApps } from "../src/platform.mjs";
+import { codexInMacApps, desktopHostState, desktopHostOf } from "../src/platform.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-platform-"));
 const touch = (...parts) => {
@@ -77,6 +78,26 @@ try {
       assert.equal(probe({}).claude, claude);
       console.log("platform 4 override labelled; Claude Desktop's bundled Claude Code found");
     } else console.log("platform 4 override labelled (no bundled Claude Code on this OS)");
+  }
+
+  // 5 Claude Desktop's record of a session, as read while Desktop writes it:
+  // none yet, then partial (no session named), then complete
+  {
+    process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR = path.join(root, "desktop-sessions");
+    const file = touch("desktop-sessions", "account", "org", "local_s-1.json");
+    const write = (text) => fs.writeFileSync(file, text);
+    write("");
+    assert.equal(desktopHostState("s", "local_s-1"), "none", "empty file: no record yet");
+    write(`{"sessionId":"local_s-1","cli`);
+    assert.equal(desktopHostState("s", "local_s-1"), "none", "cut short: no record yet");
+    write(JSON.stringify({ sessionId: "local_s-1" }));
+    assert.equal(desktopHostState("s", "local_s-1"), "other", "names no session yet");
+    write(JSON.stringify({ sessionId: "local_s-1", cliSessionId: "s" }));
+    assert.equal(desktopHostState("s", "local_s-1"), "match", "complete");
+    assert.equal(desktopHostOf("s", "local_s-1"), true);
+    assert.equal(desktopHostOf("another", "local_s-1"), false);
+    delete process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR;
+    console.log("platform 5 Desktop session record: none, then partial, then match once complete");
   }
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

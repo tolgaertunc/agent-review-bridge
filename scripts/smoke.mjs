@@ -332,6 +332,25 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     assert.match(textOf(await openai.callTool({ name: "bridge_send", arguments: { text: "hi", open: true }, _meta: asGpt(`gpt-sends-to-${id}`) })), new RegExp(`doesn't know how to open the Claude Code session ${id}`));
     await byHand.close();
   }
+  // what a server reports of its own Desktop id: before Desktop has written
+  // the session's record, or while the record names no session or another,
+  // again with later calls, kept once the record is complete and matches
+  const hosts = () => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")).hosts ?? {};
+  const late = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-late-record", CLAUDE_CODE_HOST_SESSION_ID: "local_late-1", CLAUDE_PROJECT_DIR: repo });
+  await call(late, "bridge_status");
+  assert.equal(hosts()["claude-late-record"], undefined, "no record yet: not kept");
+  desktopSession("claude-late-record", "local_late-1");
+  await call(late, "bridge_status");
+  assert.equal(hosts()["claude-late-record"], "local_late-1", "reported again, and kept once the record is there");
+  await late.close();
+  desktopSession(undefined, "local_partial-1"); // a record that names no session yet
+  const partial = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-partial-record", CLAUDE_CODE_HOST_SESSION_ID: "local_partial-1", CLAUDE_PROJECT_DIR: repo });
+  await call(partial, "bridge_status");
+  assert.equal(hosts()["claude-partial-record"], undefined, "partial record: not kept");
+  desktopSession("claude-partial-record", "local_partial-1");
+  await call(partial, "bridge_status");
+  assert.equal(hosts()["claude-partial-record"], "local_partial-1", "reported again, and kept once the record is complete");
+  await partial.close();
   console.log("5d closed side: nothing sent, agent told to ask; open=true opens then sends; remember sets always; failed open sends nothing; rounds not used up; Claude opened by the host id Desktop's record ties to it, else by hand");
 }
 
