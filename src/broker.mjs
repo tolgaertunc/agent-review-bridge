@@ -43,11 +43,20 @@ export const TURNS_DIR = path.join(DATA_DIR, "turns"); // per-chat turn baseline
 const RUNS_DIR = runsDir(); // a folder per run of a reviewer the bridge runs itself
 // how long a patch folder waits for its review's link (tests: shorter)
 const PATCH_GRACE = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PATCH_GRACE) || 10 * 60_000;
+// A folder's names; none when it's missing or can't be listed (gone
+// meanwhile, no access): the sweeps try again on a later tick
+const listed = (dir) => {
+  try {
+    return fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+};
 const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 33);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 34);
 
 export const SIDES = ["claude", "openai"];
 // Chats a listener hands their messages to, and whose hooks report the end of
@@ -1178,9 +1187,8 @@ class BrokerState {
   dropRuns() {
     if (this.unsaved || this.stateWait) return;
     this.dropPatches();
-    if (!fs.existsSync(RUNS_DIR)) return;
     const open = new Set(this.s.messages.filter((m) => m.run && !m.run.done).map((m) => m.run.attempt));
-    for (const name of fs.readdirSync(RUNS_DIR))
+    for (const name of listed(RUNS_DIR))
       if (name !== "work" && !open.has(name))
         try {
           const gone = path.join(RUNS_DIR, name.startsWith("gone-") ? name : `gone-${name}`);
@@ -1195,9 +1203,8 @@ class BrokerState {
   // written has a moment before its review's link exists.
   dropPatches() {
     const dir = PATCHES_DIR();
-    if (!fs.existsSync(dir)) return;
     const open = new Set(Object.values(this.s.links).filter((l) => l.active && l.patch).map((l) => l.patch));
-    for (const name of fs.readdirSync(dir)) {
+    for (const name of listed(dir)) {
       const p = path.join(dir, name);
       try {
         if (!open.has(name) && Date.now() - fs.statSync(p).mtimeMs > PATCH_GRACE) fs.rmSync(p, { recursive: true, force: true });

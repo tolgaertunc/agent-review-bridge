@@ -332,6 +332,31 @@ console.log("1a a Gemini reviewer's should_fix items reach the requester; answer
     fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
     console.log("7a with no run folder: an old orphan patch goes, an open review's and a fresh one stay");
   }
+
+  // 7b a patches or runs folder that can't be listed (here a file in its
+  // place: the same failure as one gone meanwhile or with no access) doesn't
+  // stop the owner; once it's a folder again, the next sweeps clear it
+  {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-headless-unlisted-"));
+    const at = (...p) => JSON.stringify(path.join(d, ...p));
+    for (const f of ["patches", "runs"]) fs.writeFileSync(path.join(d, f), "not a folder\n");
+    const make = `await b.call("link_create", { primary: { app: "claude", id: "c" }, advisor: { app: "openai", id: "t" }, request: "Review.", patch: "open" })`;
+    const ticks = `for (let i = 0; i < 20; i++) { await b.call("ping"); await sleep(50); }`;
+    const hourAgo = `new Date(Date.now() - 60 * 60_000)`;
+    const fix =
+      `for (const f of [${at("patches")}, ${at("runs")}]) fs.rmSync(f);` +
+      `for (const p of [${at("patches", "orphan")}, ${at("patches", "open")}, ${at("patches", "fresh")}, ${at("runs", "left-behind")}]) fs.mkdirSync(p, { recursive: true });` +
+      `for (const p of [${at("patches", "orphan")}, ${at("patches", "open")}]) fs.utimesSync(p, ${hourAgo}, ${hourAgo})`;
+    const wait = `for (let i = 0; i < 200 && (fs.existsSync(${at("patches", "orphan")}) || fs.existsSync(${at("runs", "left-behind")})); i++) { await b.call("ping"); await sleep(50); }`;
+    const r = owner(d, `${make}; ${ticks}; ${fix}; ${wait}`, { AGENT_REVIEW_BRIDGE_TEST_PATCH_GRACE: "600000" });
+    assert.equal(r.status, 0, `the owner kept running: ${r.stderr}`);
+    assert.ok(!fs.existsSync(path.join(d, "patches", "orphan")), "an old orphan patch goes once its folder can be listed");
+    assert.ok(!fs.existsSync(path.join(d, "runs", "left-behind")), "a left run folder goes too");
+    assert.ok(fs.existsSync(path.join(d, "patches", "open")), "an open review's stays");
+    assert.ok(fs.existsSync(path.join(d, "patches", "fresh")), "one within its grace stays");
+    fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    console.log("7b patches and runs that can't be listed don't stop the owner; once they can, the sweeps clear them as before");
+  }
 }
 
 // 8. models: a slug or name in full, the model with the effort apart (high
