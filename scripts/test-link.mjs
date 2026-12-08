@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-link-"));
-Object.assign(process.env, { AGENT_REVIEW_BRIDGE_DIR: dir, AGENT_REVIEW_BRIDGE_PORT: "7498", AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"), AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1", AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR: path.join(dir, "desktop-sessions") });
+Object.assign(process.env, { AGENT_REVIEW_BRIDGE_DIR: dir, AGENT_REVIEW_BRIDGE_PORT: "7498", AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1", AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"), AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1", AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR: path.join(dir, "desktop-sessions") });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const sameTo = (a, b) => !!a && a.app === b.app && a.id === b.id;
 
@@ -1644,7 +1644,7 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
   const reach = () => call("reach", { endpoint: R });
   const first = await call("link_create", { primary: P, advisor: R, request: "Review it." });
   const req = await until(() => state().messages.find((m) => m.linkId === first.id && m.kind === "review-request"));
-  assert.deepEqual(await reach(), { listening: false, busy: false, hostId: null }, "handed nothing yet: closed");
+  assert.deepEqual(await reach(), { listening: false, busy: false, hostId: null, seen: null }, "handed nothing yet: closed (and never seen calling)");
   await call("wake_ack", { ids: [req.id], at: Date.now() - 31 * 60_000 });
   assert.equal((await reach()).busy, false, "woken over 30 minutes ago and quiet since: no longer busy");
   await call("receive", { side: "claude", endpoint: R, id: req.id }); // read in a turn
@@ -1663,7 +1663,7 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
   const listener = path.join(dir, "listeners", "claude-claude-reach-busy.json");
   fs.mkdirSync(path.dirname(listener), { recursive: true });
   fs.writeFileSync(listener, JSON.stringify({ pid: process.pid, startedAt: Date.now(), beat: Date.now() }));
-  assert.deepEqual(await reach(), { listening: true, busy: false, hostId: null });
+  assert.deepEqual(await reach(), { listening: true, busy: false, hostId: null, seen: null });
   fs.rmSync(listener);
   console.log("45 a Claude chat without a listener is busy, not closed, from being handed a message in a turn until that turn ends (Stop or an error), for at most 30 minutes after it was last active");
 }

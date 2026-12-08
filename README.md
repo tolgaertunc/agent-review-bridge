@@ -214,7 +214,7 @@ For a review the agent asks for, if the Claude reviewer hasn't picked up its req
 
 The same goes for the Antigravity App when a Gemini chat there should get a request; Gemini run through its CLI needs no app.
 
-Messages the bridge sends on its own don't ask. A message for a closed Claude session waits until you open it. Auto mode's review of a turn waits while ChatGPT is closed and goes once it's open (or, with `"openClosedApps": "always"`, opens it). The bridge's other messages to Codex start ChatGPT Desktop with its wake link.
+Messages the bridge sends on its own don't ask. A message for a closed Claude session waits until you open it. Auto mode's review of a turn waits while ChatGPT is closed and goes once it's open (or, with `"openClosedApps": "always"`, opens it). The bridge's other messages to Codex start ChatGPT Desktop with its wake link. With `"codexWake": "never"` (the Codex CLI), or `"auto"` where the bridge doesn't find ChatGPT Desktop (it then acts as `"never"`), none of this holds for Codex: ChatGPT Desktop is never asked about, opened or waited for (see [Compatibility](#compatibility)).
 
 ## Privacy and safety
 
@@ -232,7 +232,17 @@ Messages the bridge sends on its own don't ask. A message for a closed Claude se
   - the bridge's wake reaches an idle CLI session;
   - a message for a closed session waits, and arrives when the session is resumed.
 
-  The bridge reopens a closed session itself only when Claude Desktop's own record ties it to Desktop. Otherwise it asks you to open it in Claude Desktop, or gives the command that resumes it in its folder: `claude --resume '<id>'`, run only once the shell is in that folder, which is taken literally. `bridge_status` and `doctor` show where each linked chat was last seen calling from (`app` or `cli`). That is an observation, not who has the chat open now. None of this has been checked on macOS. The Codex CLI isn't supported yet: messages for the Codex side wake ChatGPT Desktop, not a terminal.
+  The bridge reopens a closed session itself only when Claude Desktop's own record ties it to Desktop. Otherwise it asks you to open it in Claude Desktop, or gives the command that resumes it in its folder: `claude --resume '<id>'`, run only once the shell is in that folder, which is taken literally. `bridge_status` and `doctor` show where each linked chat was last seen calling from (`app` or `cli`). That is an observation, not who has the chat open now. None of this has been checked on macOS.
+
+  The Codex CLI shares ChatGPT Desktop's chats. A message the bridge queues for a Codex chat is run by whichever has that chat open: the CLI, or ChatGPT Desktop. Codex lets only one of them have a chat at a time. By default the bridge also wakes ChatGPT Desktop, which then runs a message for a chat open nowhere. To use the Codex CLI, set `"codexWake": "never"` in `config.json` (where the bridge doesn't find ChatGPT Desktop, `"auto"`, set or by default, already acts that way: it looks for the codex the app installs in its usual place, so a Desktop installed elsewhere isn't found):
+  - ChatGPT Desktop is never woken, opened or waited for.
+  - A chat open in the CLI runs the message there.
+  - A chat open nowhere keeps it until you open it: the agent gives you `codex resume '<id>'`.
+  - A new reviewer chat the bridge makes is open nowhere at first. Open it that way, or have a Codex CLI chat you already have join with a code.
+
+  If `codexWake` has a value other than these two, the one read before stays. If no valid value was ever read, for example because `config.json` was broken from the start, nothing goes to a Codex chat until the file is fixed: the chat is told once, with your next message there, that one waits. Messages that were waiting then go.
+
+  This setting doesn't make messages run in the CLI. It only stops the bridge from waking Desktop: a chat still open in ChatGPT Desktop can run them there, and the agent is warned when that chat was last seen calling from Desktop. Without ChatGPT Desktop installed, the bridge uses the `codex` on your PATH. All of this was checked on Windows only (Codex CLI 0.174, December 2026). The hand-over between Desktop and the CLI, and what the Codex CLI's hooks do in auto mode, haven't been checked yet.
 - **Gemini:** a reviewer run by the bridge needs Google's Antigravity CLI (`agy`), checked on macOS. The Antigravity App side relies partly on things the App doesn't document (see [A Gemini chat in the Antigravity App](#a-gemini-chat-in-the-antigravity-app)), so an App update can affect it.
 - **The Codex side** uses the Codex App Server bundled with ChatGPT Desktop, which OpenAI documents as experimental. Delivering a message also uses the app's own thread queue and its `codex://threads/wake/<id>` link, and the notice that a reviewer may be waiting for your approval reads the app's local rollout records. These aren't public interfaces, so a ChatGPT Desktop update can affect the bridge.
 
@@ -246,7 +256,7 @@ Run `npm run doctor` first; it prints a fix for each problem it finds.
 - **Gemini isn't found:** install the Antigravity CLI and sign in once, or set `AGENT_REVIEW_BRIDGE_AGY_BIN`; `doctor` shows which one is used.
 - **A Gemini chat in the App never answers:** run `node scripts/install.mjs --antigravity` and restart the App; `doctor` checks its plugin and sidecar.
 - **The installer can't find the Claude Code CLI:** it prints the `claude mcp add-json` command to run yourself, or set `AGENT_REVIEW_BRIDGE_CLAUDE_BIN` and run it again.
-- **The bundled `codex` isn't found:** set `AGENT_REVIEW_BRIDGE_CODEX_BIN` to ChatGPT Desktop's own `codex`; `doctor` shows which one is used.
+- **The bundled `codex` isn't found:** set `AGENT_REVIEW_BRIDGE_CODEX_BIN` to the `codex` the bridge should run; `doctor` shows which one is used. That only chooses the CLI: it doesn't tell the bridge that ChatGPT Desktop is installed. The bridge wakes ChatGPT Desktop only where it finds the `codex` the app installs in its standard place (`%LOCALAPPDATA%\OpenAI\Codex\bin` on Windows, `ChatGPT.app` in `/Applications` or `~/Applications` on macOS); otherwise `"codexWake": "auto"` acts as `"never"`.
 
 A `config.json` that is there but can't be read, or isn't valid JSON, is never taken for no settings. The settings last read from it stay in force, or the defaults until one was read. Each of the bridge's processes keeps what it read itself, so one started while the file is broken (a new chat's server, say) uses the defaults. `bridge_status` (`configError`) and `doctor` say what's wrong, and the bridge doesn't write over it. No `config.json` at all means the defaults.
 

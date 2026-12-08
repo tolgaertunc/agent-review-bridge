@@ -18,6 +18,7 @@ Object.assign(process.env, {
   AGENT_REVIEW_BRIDGE_PORT: "7485",
   AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"),
   AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1",
+  AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1",
   AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1",
   AGENT_REVIEW_BRIDGE_FAKE_OPEN: "1",
   AGENT_REVIEW_BRIDGE_AGENTAPI_BIN: path.resolve(import.meta.dirname, "fake-agentapi.mjs"),
