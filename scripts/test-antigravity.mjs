@@ -311,7 +311,7 @@ console.log("6 only the bridge's own tools are approved by its hook");
   const say = (r) => ({ text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent, isError: r.isError });
   const tool = async (name, args) => say(await claude.callTool({ name, arguments: args }));
   const inChat = async (c, name, args) => say(await app.callTool({ name, arguments: args, ...(c && { _meta: { "antigravity.google/conversation_id": c.id } }) }));
-  assert.deepEqual((await app.listTools()).tools.map((t) => t.name).sort(), ["bridge_advise", "bridge_auto", "bridge_link_join", "bridge_receive", "bridge_review", "bridge_send", "bridge_status", "bridge_unlink"]);
+  assert.deepEqual((await app.listTools()).tools.map((t) => t.name).sort(), ["bridge_advise", "bridge_auto", "bridge_cleanup", "bridge_link_join", "bridge_receive", "bridge_review", "bridge_send", "bridge_status", "bridge_unlink"]);
   // (a chat's reviews are no other's: without its id, not even the status)
   for (const [name, args] of [["bridge_status", {}], ["bridge_receive", {}], ["bridge_unlink", {}]]) {
     const r = await inChat(null, name, args);
@@ -615,6 +615,41 @@ console.log("6 only the bridge's own tools are approved by its hook");
   await kill(side);
   fs.rmSync(repo, { recursive: true, force: true });
   console.log("9 the other way round: a Gemini chat in the App asks ChatGPT for reviews, the answer wakes it there, and auto mode's end-of-turn check holds its turns");
+}
+
+// 10. the cleanup: an App chat the bridge made is deleted by the sidecar
+// (the App's own server stood in for); one it didn't make never is
+{
+  const { askToDelete } = await import("../src/appchats.mjs");
+  const made = path.join(dir, "antigravity-made");
+  const id = "0a0a0a0a-1111-4222-8333-444455556666";
+  fs.mkdirSync(made, { recursive: true });
+  fs.writeFileSync(path.join(made, id), JSON.stringify({ project: null }));
+  // a request whoever asked has given up on (it died) is dropped, not carried out later
+  const del = path.join(dir, "antigravity-delete");
+  fs.mkdirSync(del, { recursive: true });
+  fs.writeFileSync(path.join(del, `${id}.json`), "{}");
+  const old = new Date(Date.now() - 5000);
+  fs.utimesSync(path.join(del, `${id}.json`), old, old);
+  side = sidecar({ AGENT_REVIEW_BRIDGE_FAKE_LS_DELETE: "ok", AGENT_REVIEW_BRIDGE_TEST_DELETE_WAIT_MS: "2000" });
+  await until(() => !fs.existsSync(path.join(del, `${id}.json`)));
+  await sleep(600);
+  assert.ok(!fs.existsSync(path.join(del, `${id}.done.json`)), "dropped, not deleted");
+  // only while the cleanup that asked still holds the chat
+  const U = { app: "claude", id: "claude-cleans-app" };
+  assert.match((await askToDelete(id, "nope")).error, /no cleanup holds this chat/);
+  const { token } = await call("cleanup_begin", { endpoint: U, app: "gemini", items: [{ kind: "gemini-app", id }], userAt: 1 });
+  await call("cleanup_take", { endpoint: U, token, userAt: 2 });
+  assert.deepEqual(await askToDelete(id, token), { ok: true });
+  // the user's own prompt in an App chat comes wrapped; the bridge's deliveries never count
+  const { lastPrompt } = await import("../src/made.mjs");
+  const tr = path.join(dir, "transcript-cleanup.jsonl");
+  const entry = (content) => JSON.stringify({ type: "USER_INPUT", content });
+  fs.writeFileSync(tr, [entry("<USER_REQUEST>\n/agent-review-bridge-cleanup gemini\n</USER_REQUEST>"), entry("CODEX: hi (bridge message m1-1)")].join("\n") + "\n");
+  assert.deepEqual(lastPrompt({ app: "antigravity", id }, tr), { at: 1, cleanup: true });
+  assert.match((await askToDelete("0b0b0b0b-1111-4222-8333-444455556666")).error, /isn't a chat the bridge made/);
+  await kill(side);
+  console.log("10 the cleanup in the App: the sidecar deletes a chat the bridge made, never another, and drops a request nobody waits for");
 }
 
 console.log("antigravity tests passed");

@@ -98,6 +98,14 @@ install();
 assert.deepEqual(read(path.join(plugin, "hooks.json")), made.hooks, "updated by a plain install");
 assert.equal(appNow().sidecars["agent-review-bridge/wake"].projectId, "p-ours");
 console.log("Antigravity App: its plugin only when asked for, then updated by every install; the App's own settings kept");
+// the cleanup command: a command, a skill and a plugin skill only the user runs
+const cmdFile = path.join(claudeDir, "commands", "agent-review-bridge-cleanup.md");
+const skillDir = path.join(codexDir, "skills", "agent-review-bridge-cleanup");
+assert.match(fs.readFileSync(cmdFile, "utf8"), /^---\ndescription: [^\n]+\nargument-hint: [^\n]+\ndisable-model-invocation: true\n---\nCall agent-review-bridge's bridge_cleanup tool with app "\$ARGUMENTS"/);
+assert.match(fs.readFileSync(path.join(skillDir, "SKILL.md"), "utf8"), /^---\nname: agent-review-bridge-cleanup\n/);
+assert.equal(fs.readFileSync(path.join(skillDir, "agents", "openai.yaml"), "utf8"), "policy:\n  allow_implicit_invocation: false\n");
+assert.match(fs.readFileSync(path.join(plugin, "skills", "agent-review-bridge-cleanup", "SKILL.md"), "utf8"), /disable-model-invocation: true/);
+console.log("the cleanup command installed in each app, for the user only");
 
 install("--uninstall");
 assert.ok(!fs.existsSync(plugin));
@@ -108,6 +116,7 @@ codex = read(path.join(codexDir, "hooks.json"));
 assert.deepEqual(claude, { permissions: { allow: ["Bash(ls:*)"] }, hooks: { Stop: [{ hooks: [otherClaudeHook] }], Notification: [otherNotification] } });
 assert.deepEqual(codex, { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [otherCodexHook] }] } });
 assert.equal(fs.readFileSync(path.join(codexDir, "config.toml"), "utf8").trim(), 'model = "x"');
+assert.ok(!fs.existsSync(cmdFile) && !fs.existsSync(skillDir), "the cleanup command goes too");
 console.log("uninstall: only our entries removed");
 
 // Windows volume without 8.3 names: the PowerShell call-operator form is

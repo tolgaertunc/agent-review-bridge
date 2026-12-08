@@ -181,7 +181,7 @@ export function createThread(args, opts) {
 }
 
 // (on a given app-server session, so tests can stand one in)
-export async function createThreadOn(s, { model, effort, cwd, name, seed, sandbox }) {
+export async function createThreadOn(s, { model, effort, cwd, name, seed, sandbox, onCreated }) {
   if (model) model = pickModel(await listModels(s), model, effort);
   const r = await s.rpc("thread/start", {
     model: model ?? null,
@@ -190,6 +190,7 @@ export async function createThreadOn(s, { model, effort, cwd, name, seed, sandbo
     ...(effort && { config: { model_reasoning_effort: effort } }),
   });
   const threadId = r.thread.id;
+  onCreated?.(threadId); // on record before anything else can fail
   if (effort) await s.rpc("thread/settings/update", { threadId, effort });
   const text = seed ?? "This thread is driven by agent-review-bridge.";
   await s.rpc("thread/inject_items", { threadId, items: [{ type: "message", role: "developer", content: [{ type: "input_text", text }] }] });
@@ -459,6 +460,69 @@ export async function chatgptMeta(s, id) {
   } catch (e) {
     if (e.code === -32600 && NO_SUCH_THREAD.test(e.message ?? "")) throw new NoSuchThread();
     throw cantList(e);
+  }
+}
+
+// For the cleanup command. Listing every thread can hang on a machine with
+// many (measured: the app server stops answering a few pages in), so the
+// bridge's threads are found by a search for their name, and any other one
+// is read on its own. A thread a fork still references can't be deleted
+// (measured: the app refuses); one already gone answers "no rollout found".
+const shape = (t) => ({ id: t.id, name: t.name ?? "", forkedFromId: t.forkedFromId ?? null, parentThreadId: t.parentThreadId ?? null });
+
+export async function threadsNamed(s, term) {
+  const out = [];
+  try {
+    for (const archived of [false, true]) {
+      let cursor = null;
+      do {
+        const r = await s.rpc("thread/list", { limit: 100, searchTerm: term, ...(archived && { archived: true }), ...(cursor && { cursor }) });
+        for (const t of r.data ?? []) if (!out.some((o) => o.id === t.id)) out.push(shape(t));
+        cursor = r.nextCursor ?? null;
+      } while (cursor);
+    }
+  } catch (e) {
+    throw cantList(e);
+  }
+  return out;
+}
+
+// the threads spawned under one, at any depth, active and archived (the
+// list's ancestor filter answers at once where a full listing hangs)
+export async function threadsUnder(s, id) {
+  const out = new Set();
+  try {
+    for (const archived of [false, true]) {
+      let cursor = null;
+      do {
+        const r = await s.rpc("thread/list", { limit: 100, ancestorThreadId: id, ...(archived && { archived: true }), ...(cursor && { cursor }) });
+        for (const t of r.data ?? []) if (t.id !== id) out.add(t.id);
+        cursor = r.nextCursor ?? null;
+      } while (cursor);
+    }
+  } catch (e) {
+    throw cantList(e);
+  }
+  return [...out].sort();
+}
+
+// one thread as it is now, or null when it's gone
+export async function threadInfo(s, id) {
+  try {
+    return shape((await s.rpc("thread/read", { threadId: id })).thread);
+  } catch (e) {
+    if (e.code === -32600 && NO_SUCH_THREAD.test(e.message ?? "")) return null;
+    throw cantList(e);
+  }
+}
+
+export async function deleteThread(s, id) {
+  try {
+    await s.rpc("thread/delete", { threadId: id });
+    return { ok: true };
+  } catch (e) {
+    const why = String(e.message || e);
+    return /no rollout found/i.test(why) ? { gone: true } : { error: why.slice(0, 300) };
   }
 }
 

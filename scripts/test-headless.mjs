@@ -100,6 +100,21 @@ console.log("1 a Gemini reviewer, from either side: one round and the next in th
 }
 console.log("1a a Gemini reviewer's should_fix items reach the requester; answers without them still count");
 
+// 1c. the cleanup: each conversation the bridge started is on record, and
+// `agy conversations clean` deletes it; one already gone counts as gone
+{
+  const { madeOf } = await import("../src/made.mjs");
+  const { runCleanup } = await import("../src/cleanup.mjs");
+  const ids = madeOf("gemini-cli").map((m) => m.id);
+  assert.ok(ids.length >= 2 && ids.every((id) => runs().some((r) => r.conversation === id)), "every conversation it started is on record");
+  fs.writeFileSync(path.join(dir, "fake-agy-gone.json"), JSON.stringify([ids[1]]));
+  const out = await runCleanup([`gemini-cli:${ids[0]}`, `gemini-cli:${ids[1]}`], { prefix: "x" });
+  assert.deepEqual(out.map((o) => o.outcome), ["deleted", "gone"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "fake-agy-cleaned.json"), "utf8")), [ids[0]]);
+  assert.ok(!madeOf("gemini-cli").some((m) => ids.slice(0, 2).includes(m.id)), "both leave the record");
+}
+console.log("1c the cleanup: the headless reviewer's conversations are on record; agy clean deletes one, an already gone one counts as gone");
+
 // 1b. web search: on unless the user turned it off, from the next review on. A
 // conversation keeps its tools, so a change starts a new one
 {
@@ -511,6 +526,8 @@ console.log("1a a Gemini reviewer's should_fix items reach the requester; answer
   run = ran().at(-1);
   assert.ok(whole(run), "in the next round");
   assert.equal(run.resumed, ran().at(-2).session, "the same session resumed");
+  assert.ok(!(await call("cleanup_protected", { endpoint: { app: "openai", id: "gpt-cc" } })).geminiCli.includes(run.resumed), "claude-code session isn't listed as headless Gemini");
+  assert.ok(!fs.existsSync(path.join(dir, "made", "claude-code")), "claude-code session isn't recorded in made/");
   // a reviewer that has a shell alone: no patch file
   const plain = await tool("bridge_review", { reviewer: "gemini", request: "Alone.", paths: [repo] });
   assert.equal(state().links[plain.is.id].patch, undefined);
@@ -567,6 +584,8 @@ console.log("1a a Gemini reviewer's should_fix items reach the requester; answer
   run = ran().at(-1);
   assert.equal(run.resumed, ran().at(-2).thread, "the same thread resumed");
   assert.equal(run.args[1], "resume");
+  assert.ok(!(await call("cleanup_protected", { endpoint: { app: "openai", id: "gpt-cx" } })).geminiCli.includes(run.resumed), "headless codex thread isn't listed as headless Gemini");
+  assert.ok(!fs.existsSync(path.join(dir, "made", "codex", `${run.resumed}.json`)), "headless codex thread isn't recorded in made/codex/");
   await c.close();
   for (const k of ["CODEX_HOME", "AGENT_REVIEW_BRIDGE_CODEX_BIN"]) delete process.env[k];
   fs.rmSync(repo, { recursive: true, force: true });

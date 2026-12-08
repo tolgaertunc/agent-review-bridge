@@ -26,6 +26,26 @@ if (args[0] === "models") {
   process.exit(0);
 }
 
+// the cleanup: `conversations clean [flags] <id>...`, flags only before the
+// ids (after one, a flag is taken for an id, as agy does); ids in
+// fake-agy-gone.json are "not found"
+if (args[0] === "conversations" && args[1] === "clean") {
+  const rest = args.slice(2);
+  const flags = [];
+  while (rest[0]?.startsWith("-")) flags.push(rest.shift());
+  const missing = rest.find((id) => id.startsWith("-") || read("fake-agy-gone.json", []).includes(id));
+  if (missing) {
+    console.error(`Error: conversation "${missing}" not found`);
+    process.exit(1);
+  }
+  if (!flags.includes("--yes")) {
+    console.error("aborted: no confirmation");
+    process.exit(1);
+  }
+  fs.writeFileSync(path.join(dir, "fake-agy-cleaned.json"), JSON.stringify([...read("fake-agy-cleaned.json", []), ...rest]));
+  process.exit(0);
+}
+
 const opt = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : null);
 const prompt = JSON.parse(fs.readFileSync(0, "utf8")).message.content;
 const model = opt("--model");

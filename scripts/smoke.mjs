@@ -96,16 +96,17 @@ const claude = await connect("claude", { CLAUDE_CODE_SESSION_ID: SESSION, CLAUDE
 const openai = await connect("openai");
 
 // 1. tools and their approval hints
-const expected = ["bridge_advise", "bridge_auto", "bridge_link_join", "bridge_read_chat", "bridge_receive", "bridge_review", "bridge_send", "bridge_status", "bridge_unlink"];
+const expected = ["bridge_advise", "bridge_auto", "bridge_cleanup", "bridge_link_join", "bridge_read_chat", "bridge_receive", "bridge_review", "bridge_send", "bridge_status", "bridge_unlink"];
 for (const c of [claude, openai]) {
   const { tools } = await c.listTools();
   // either app can be the working chat, auto mode included; advisor mode's
   // bridge_link is gone, joining and answering a review stay
   assert.deepEqual(tools.map((t) => t.name).sort(), expected);
   assert.ok(!tools.some((t) => t.name === "bridge_link"), "no bridge_link");
-  for (const t of tools) assert.equal(t.annotations?.destructiveHint, false, `${t.name} must be marked non-destructive`);
+  // only the cleanup deletes anything (the user's own chats never)
+  for (const t of tools) assert.equal(t.annotations?.destructiveHint, t.name === "bridge_cleanup", `${t.name}: destructiveHint`);
 }
-console.log(`1 both servers expose the same ${expected.length} tools, all marked non-destructive`);
+console.log(`1 both servers expose the same ${expected.length} tools, all but the cleanup marked non-destructive`);
 
 // 2. Claude in auto mode reviewing every turn, with an existing ChatGPT chat
 // as its reviewer; identity from env / _meta
@@ -1212,6 +1213,77 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   assert.equal(JSON.parse(textOf(await call(openai, "bridge_status", {}, ME))).links.filter((l) => l.active).length, 0, "no review was opened");
   await call(openai, "bridge_auto", { on: false }, ME);
   console.log("5j several reviewers over MCP: auto mode's extra ChatGPT reviewer made once and kept; one result with both answers; the next round to both, each told the other's");
+}
+
+// 5k. the cleanup command over MCP: only on the user's own command, a list
+// first, the deletion only after the user answered; only chats the bridge
+// made (on record, or named by it and not a fork); a renamed one stays; a
+// thread a fork still references can't go; reviewer chats can't run it
+{
+  const P = "Agent review bridge · ";
+  fs.writeFileSync(path.join(dir, "fake-threads.json"), JSON.stringify([
+    { threadId: "cl-made", name: `${P}made` },
+    { threadId: "cl-made-sub", name: "a spawned one", parentThreadId: "cl-made" },
+    { threadId: "cl-made-sub-sub", name: "spawned deeper", parentThreadId: "cl-made-sub" },
+    { threadId: "cl-spawner", name: `${P}spawns later` },
+    { threadId: "cl-old", name: `${P}old one` },
+    { threadId: "cl-forked", name: `${P}has a fork` },
+    { threadId: "cl-fork", name: `${P}has a fork`, forkedFromId: "cl-forked" },
+    { threadId: "cl-renamed", name: "My own name now" },
+    { threadId: "cl-user", name: "The user's chat" },
+  ]));
+  for (const id of ["cl-made", "cl-forked", "cl-renamed"]) {
+    fs.mkdirSync(path.join(dir, "made", "codex"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "made", "codex", `${id}.json`), JSON.stringify({ id }));
+  }
+  const prompt = (p) => runHook("claude", "prompt", { session_id: SESSION, prompt: p });
+  const clean = (args) => call(claude, "bridge_cleanup", args).then(textOf);
+  await prompt("What's in the repo?");
+  assert.match(await clean({ app: "codex" }), /Nothing was listed: the cleanup runs only when the user's latest message is their own \/agent-review-bridge-cleanup command/);
+  await prompt("How does /agent-review-bridge-cleanup work?");
+  assert.match(await clean({ app: "codex" }), /Nothing was listed/, "naming the command isn't running it");
+  // the user writes again while the list is being made: that's no answer to it
+  await prompt("/agent-review-bridge-cleanup");
+  fs.writeFileSync(path.join(dir, "fake-list-delay"), "1500");
+  const slow = clean({});
+  await sleep(500);
+  await prompt("Actually, wait.");
+  assert.match(await slow, /Nothing was listed: the user wrote again meanwhile/);
+  // a list for all apps can't be confirmed as one for ChatGPT only
+  await prompt("/agent-review-bridge-cleanup");
+  const all = /confirm "([0-9a-f]+)"/.exec(await clean({}))[1];
+  await prompt("yes");
+  assert.match(await clean({ app: "codex", confirm: all }), /Nothing was deleted: that list was for all, not codex/);
+  await prompt("/agent-review-bridge-cleanup codex");
+  const list = await clean({ app: "codex" });
+  for (const id of ["cl-made", "cl-old", "cl-forked"]) assert.match(list, new RegExp(`\\(${id}\\)`));
+  assert.match(list, /\(cl-old\), not on record, found by its name/);
+  assert.match(list, /\(cl-made\), deleted with its spawned thread\(s\) cl-made-sub, cl-made-sub-sub/);
+  assert.doesNotMatch(list, /\(cl-made-sub/, "spawned threads go with their parent, not on their own");
+  assert.doesNotMatch(list, /cl-fork\)|cl-user/, "a fork and the user's own chat aren't listed");
+  assert.match(list, /Left alone:\n- ChatGPT: "My own name now" \(cl-renamed\): renamed by the user/);
+  const token = /confirm "([0-9a-f]+)"/.exec(list)[1];
+  // after the list, cl-spawner spawns a thread (and a review even starts in it)
+  fs.writeFileSync(path.join(dir, "fake-threads.json"), JSON.stringify([...JSON.parse(fs.readFileSync(path.join(dir, "fake-threads.json"), "utf8")), { threadId: "cl-new-sub", name: "new", parentThreadId: "cl-spawner" }]));
+  const inSub = (await call(claude, "bridge_review", { reviewer: "openai", thread_id: "cl-new-sub", paths: [repo], request: "In the spawned one." })).structuredContent;
+  assert.match(await clean({ confirm: token }), /Nothing was deleted: the user hasn't answered since the list was shown/, "not in the same turn");
+  await prompt("Evet, sil.");
+  fs.rmSync(path.join(dir, "fake-thread-reads.log"), { force: true });
+  const done = await clean({ confirm: token });
+  // each thread read about once, however many go (no read per pair)
+  const reads = fs.readFileSync(path.join(dir, "fake-thread-reads.log"), "utf8").trim().split("\n");
+  assert.ok(reads.length <= 4 + new Set(reads).size, `${reads.length} reads for ${new Set(reads).size} threads`);
+  assert.match(done, /codex:cl-made: deleted/);
+  assert.match(done, /codex:cl-old: deleted/);
+  assert.match(done, /codex:cl-spawner: not deleted \(its spawned threads changed since the list was shown: kept\)/);
+  void inSub; // left open: section 6 unlinks
+  assert.match(done, /codex:cl-forked: not deleted \(cannot delete thread cl-forked: forked history still references it\)/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "fake-deleted.json"), "utf8")), ["cl-made", "cl-old"]);
+  assert.ok(!fs.existsSync(path.join(dir, "made", "codex", "cl-made.json")) && fs.existsSync(path.join(dir, "made", "codex", "cl-forked.json")), "the record goes only with the chat");
+  assert.match(await clean({ confirm: token }), /Nothing was deleted: that list is unknown/, "a list is used once");
+  // a chat that reviews for another can't run it
+  assert.match(textOf(await call(openai, "bridge_cleanup", {}, asGpt(THREAD))), /a chat that reviews for another chat can't run the cleanup/);
+  console.log("5k the cleanup command: on the user's own command, a list first, deleted only after the user answered; made chats only (not forks, not renamed ones); reviewer chats refused");
 }
 
 // 6. status from the ChatGPT side knows its own chat; unlink ends reviews

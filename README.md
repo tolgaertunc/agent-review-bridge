@@ -213,6 +213,15 @@ When you review, don't run the tests.
 
 The file (up to 8,000 characters) reaches every chat that is linked or has just had a bridge message, with each prompt and with the bridge's tool results. It never travels inside a message from the other agent, so that agent can't forge your rules. What you say in a chat comes first. These are instructions, not enforcement.
 
+## Cleaning up the chats the bridge made
+
+The bridge opens chats as it goes: ChatGPT threads named `Agent review bridge · …`, its headless Gemini reviewer's conversations, Gemini chats in the Antigravity App. To delete them, run the command yourself in any of the apps: `/agent-review-bridge-cleanup` in Claude Code and the Antigravity App, the `agent-review-bridge-cleanup` skill in ChatGPT, with `codex`, `gemini` or `all` (the default).
+
+- **A list first:** the agent shows what would go and deletes nothing. Only your answer to that list deletes them, for good.
+- **Only what the bridge made:** chats it keeps a record of, plus older ChatGPT threads that still carry its name (marked as not on record). A chat you opened and brought in is never touched, nor one you renamed, a fork you made of a bridge thread, or any chat a review or auto mode is using.
+- **Only on your command:** the agent can't start it on its own, and a chat that reviews for another can't run it at all.
+- **The Antigravity App** has no documented way to delete a chat, so the bridge's sidecar uses the App's own internal one and checks afterwards that the chat is gone; the App has to be open.
+
 ## When the other side is closed
 
 If your agent starts something with the other side and it is closed (ChatGPT Desktop isn't running, or the Claude Code session isn't open), nothing is sent: the agent asks you whether to open it, and if you agree, the bridge opens ChatGPT Desktop, or that exact Claude Code session in Claude Desktop, and sends. Say "always" and it won't ask again (`"openClosedApps": "always"` in `config.json`). A Claude Code session the bridge can't open itself (one Claude Desktop's record doesn't tie to Desktop, such as a CLI session) isn't sent to: the agent asks you to open it in Claude Desktop or resume it in a terminal, with the command. The exception is `bridge_send` through auto mode's pairing: it queues the message, which waits until that session's turn ends or it is open again; if the session isn't just busy, the agent also gets the command, in case you want it open now.

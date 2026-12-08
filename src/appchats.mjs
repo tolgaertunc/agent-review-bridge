@@ -157,6 +157,76 @@ async function make(api, project, uuid) {
   return { refused: "the new chat's first turn in the Antigravity App didn't end in time; that chat isn't used." };
 }
 
+// ------------------------------------------------------------- deleting
+// The cleanup command deletes the App chats the bridge made through the
+// sidecar, which has what the App's own server needs: <id>.json asked for,
+// .taken being deleted, .done.json the outcome ({ ok }, { gone } or { error });
+// { unknown } when it was taken but no outcome came in time.
+const DEL = path.join(dataDir(), "antigravity-delete");
+export const isMade = (id) => CHAT_ID.test(id ?? "") && fs.existsSync(path.join(MADE, id.toLowerCase()));
+
+export async function askToDelete(id, token) {
+  const at = (ext) => path.join(DEL, `${id}${ext}`);
+  fs.rmSync(at(".done.json"), { force: true });
+  put(at(".json"), { at: Date.now(), token });
+  const done = () => {
+    const r = readJson(at(".done.json"));
+    if (r) fs.rmSync(at(".done.json"), { force: true });
+    return r;
+  };
+  for (const end = Date.now() + deleteWait(); Date.now() < end; await new Promise((r) => setTimeout(r, 200))) {
+    const r = done();
+    if (r) return r;
+  }
+  try {
+    fs.unlinkSync(at(".json")); // not taken: it won't be
+    return { error: "the Antigravity App didn't take the request in time. Is it open, with the bridge's plugin turned on?" };
+  } catch {
+    return done() ?? { unknown: "the Antigravity App began to delete the chat but didn't say how it went; it may still be deleted" };
+  }
+}
+const deleteWait = () => ms("DELETE_WAIT_MS", 90_000);
+
+// From the sidecar: `remove(id)` deletes one chat through the App's server.
+// Only a chat the bridge made, whatever the request says.
+export function deleteChats(remove) {
+  let names = [];
+  try {
+    names = fs.readdirSync(DEL);
+  } catch {
+    return;
+  }
+  for (const n of names) {
+    const f = path.join(DEL, n);
+    let age = 0;
+    try {
+      age = Date.now() - fs.statSync(f).mtimeMs;
+    } catch {
+      continue;
+    }
+    // whoever asked has given up (a request), or never came back (an outcome)
+    if ((n.endsWith(".json") && !n.endsWith(".done.json") && age > deleteWait()) || age > 10 * 60_000) {
+      fs.rmSync(f, { force: true });
+      continue;
+    }
+    const id = n.slice(0, -5);
+    if (!n.endsWith(".json") || n.endsWith(".done.json")) continue;
+    try {
+      fs.renameSync(f, path.join(DEL, `${id}.taken`)); // by one sidecar only
+    } catch {
+      continue;
+    }
+    const asked = readJson(path.join(DEL, `${id}.taken`));
+    (isMade(id) ? remove(id, asked?.token) : Promise.resolve({ error: "it isn't a chat the bridge made" }))
+      .catch((e) => ({ error: String(e.message || e).slice(0, 300) }))
+      .then((r) => {
+        put(path.join(DEL, `${id}.done.json`), r);
+        fs.rmSync(path.join(DEL, `${id}.taken`), { force: true });
+      })
+      .catch(() => {});
+  }
+}
+
 // From the Stop hook: the end of a new chat's first turn, if this is one
 export function seedEnded(input, failed) {
   const uuid = SEED.exec(input.lastUserInput ?? "")?.[1];

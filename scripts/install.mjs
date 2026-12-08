@@ -132,6 +132,29 @@ const CODEX_HOOKS = {
   }
 }
 
+// The cleanup command, in each app a command only the user runs (never the
+// model on its own): it asks the agent to call bridge_cleanup
+const CLEANUP = "agent-review-bridge-cleanup";
+const CLEANUP_ABOUT = "Delete the chats agent-review-bridge itself made (lists them first, asks before deleting)";
+const cleanupBody = (arg) =>
+  `Call agent-review-bridge's bridge_cleanup tool with app "${arg}" (codex, gemini or all; all if none is given). ` +
+  "Show the user the list it returns, in their language, and ask whether to delete those chats for good. " +
+  "Call it again with the confirm token only if the user's next message clearly says yes to that list.\n";
+function putCleanup(file, text) {
+  if (uninstall) {
+    fs.rmSync(path.dirname(file).endsWith(CLEANUP) ? path.dirname(file) : file, { recursive: true, force: true });
+    return;
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+}
+// Claude Code: ~/.claude/commands/<name>.md, run as /agent-review-bridge-cleanup [app]
+putCleanup(path.join(claudeConfigDir(), "commands", `${CLEANUP}.md`), `---\ndescription: ${CLEANUP_ABOUT}\nargument-hint: "[codex|gemini|all]"\ndisable-model-invocation: true\n---\n${cleanupBody("$ARGUMENTS")}`);
+// Codex (ChatGPT Desktop): a skill the model doesn't pick by itself
+putCleanup(path.join(codexHome(), "skills", CLEANUP, "SKILL.md"), `---\nname: ${CLEANUP}\ndescription: ${CLEANUP_ABOUT}. Only when the user invokes it.\n---\n${cleanupBody("named by the user, if any")}`);
+if (!uninstall) putCleanup(path.join(codexHome(), "skills", CLEANUP, "agents", "openai.yaml"), "policy:\n  allow_implicit_invocation: false\n");
+console.log(`${uninstall ? "removed" : "set"} the /${CLEANUP} command (Claude Code) and skill (ChatGPT)`);
+
 // Claude Code permissions: allow the bridge's tools without a prompt, the
 // Claude-side counterpart of default_tools_approval_mode below (Claude can be
 // the agent that gets called, and a woken session can't wait for a click)
@@ -225,6 +248,10 @@ const CODEX_HOOKS = {
     put("plugin.json", { name: PLUGIN, displayName: "Agent Review Bridge", version: "0.1.0", description: "Lets Gemini chats here review the work of Claude Code and ChatGPT chats." });
     put("mcp_config.json", { mcpServers: { [MCP_SERVER]: { command: process.execPath, args: [server, "--side", "antigravity"] } } });
     put("hooks.json", { [PLUGIN]: { PreToolUse: [{ matcher: "call_mcp_tool|mcp_.*", hooks: [hook("approve")] }], Stop: [hook("stop")] } });
+    // the cleanup command: a skill run as /agent-review-bridge-cleanup, never by the model
+    const skill = path.join(plugin, "skills", CLEANUP, "SKILL.md");
+    fs.mkdirSync(path.dirname(skill), { recursive: true });
+    fs.writeFileSync(skill, `---\nname: ${CLEANUP}\ndescription: ${CLEANUP_ABOUT}\ndisable-model-invocation: true\n---\n${cleanupBody("named by the user, if any")}`);
     put(path.join("sidecars", path.basename(SIDECAR), "sidecar.json"), {
       display_name: "Agent Review Bridge",
       description: "Hands review requests to the chats here that review.",

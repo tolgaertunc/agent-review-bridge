@@ -27,6 +27,7 @@ import { minimalTurnRequest } from "./request.mjs";
 import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, headlessBin } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { messageKey } from "./antigravity.mjs";
+import { remember } from "./made.mjs";
 
 export { MAX_TEXT, REVIEWER_ROLE };
 
@@ -56,7 +57,7 @@ const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 34);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 35);
 
 export const SIDES = ["claude", "openai"];
 // Chats a listener hands their messages to, and whose hooks report the end of
@@ -89,6 +90,9 @@ const MAX_ROUNDS = () => {
 // more); auto mode reviewing every turn stops its loop there
 const SOFT_STOP = 3;
 const DAY = 24 * 3600_000;
+// a cleanup list's token lives this long; its chats stay reserved this long at most
+const CLEANUP_TTL = 10 * 60_000;
+const CLEANUP_HOLD = 5 * 60_000;
 // bridge_status shows closed links only from the last hour, at most this many
 const STATUS_RECENT = { ms: 3600_000, count: 5 };
 // free-form peer messages (bridge_send) can ping-pong; links can't
@@ -350,6 +354,9 @@ function listenerAlive(endpoint) {
   }
 }
 
+// How a wait for the user's approval is told, so it isn't lost mid-message
+const WAIT_LINE = "put it alone on the first line of your reply, starting with ❗❗❗.";
+
 // The bridge's own rule after a plan review, never the reviewer's words: the
 // reviewer's verdict is not the user's approval.
 export const PLAN_GATE =
@@ -370,8 +377,8 @@ export function nextStep(m) {
       );
     return `${told} Ask again only if the user wants to (after the reset time, if one is given)${again}`;
   }
-  if (m.kind === "waiting" && m.maybe) return "Tell the user, in their language, that the other chat may be waiting for their approval in ChatGPT Desktop, and to check it. Don't ask again.";
-  if (m.kind === "waiting") return "Tell the user, in their language, that the other chat is waiting for their approval there. Don't ask again: the answer arrives once it's approved.";
+  if (m.kind === "waiting" && m.maybe) return `Tell the user, in their language, that the other chat may be waiting for their approval in ChatGPT Desktop, and to check it: ${WAIT_LINE} Don't ask again.`;
+  if (m.kind === "waiting") return `Tell the user, in their language, that the other chat is waiting for their approval there: ${WAIT_LINE} Don't ask again: the answer arrives once it's approved.`;
   if (m.kind === "unheard")
     return (
       "Tell the user, in their language, that this reviewer hasn't picked up the request and it isn't known whether it will. The review stays open: don't ask for it again " +
@@ -1162,7 +1169,10 @@ class BrokerState {
         delete r.answer;
         r.error = `its command failed after it answered (exit code ${code})`;
       }
-      if (r.conversation) (this.s.headless ??= {})[m.toEndpoint.id] = { conversation: r.conversation, setup: run.setup };
+      if (r.conversation) {
+        (this.s.headless ??= {})[m.toEndpoint.id] = { app: m.toEndpoint.app, conversation: r.conversation, setup: run.setup };
+        if (m.toEndpoint.app === "gemini") remember("gemini-cli", r.conversation, { reviewer: m.toEndpoint.id });
+      }
       logEvent({ op: "run-ended", id: m.id, attempt: run.attempt, ...(r.answer ? { decision: r.answer.decision } : { error: error ?? r.error }) });
       if (over) continue;
       let why = error ?? r.error;
@@ -1599,6 +1609,7 @@ class BrokerState {
 
   op_auto_set({ endpoint, on, reviewer, model, effort, paths, everyTurn, joinReviewer, extra, expect }) {
     if (!endpoint?.app || !endpoint?.id) throw new Error("this chat is unknown");
+    if (on) this.notBeingDeleted(reviewer, ...(extra ?? []).map((x) => x.endpoint));
     const key = autoKey(endpoint);
     // made from a setting read before: refused if it changed since
     if (expect !== undefined && (this.s.autoRev?.[key] ?? 0) !== expect) return { stale: true };
@@ -1677,6 +1688,7 @@ class BrokerState {
   // (`vacant`: only into a place still without a chat, as when the review
   // that made it started: one chosen meanwhile stays)
   op_auto_reviewer({ endpoint, reviewer, model, effort, vacant }) {
+    this.notBeingDeleted(reviewer);
     const entry = this.s.auto?.[autoKey(endpoint)];
     if (!entry?.on) return { ok: true };
     if (vacant && reviewerOf(entry)) return { ok: true, stale: true };
@@ -1692,6 +1704,7 @@ class BrokerState {
   // the same for one of its extra reviewers (by its place's id): not for a
   // place replaced meanwhile, or one that has its chat already
   op_auto_extra({ endpoint, slot, reviewer, model }) {
+    this.notBeingDeleted(reviewer);
     const x = this.s.auto?.[autoKey(endpoint)]?.on ? this.s.auto[autoKey(endpoint)].extra?.find((e) => e.slot === slot) : null;
     if (!x || x.endpoint) return { ok: true, stale: true };
     x.endpoint = reviewer;
@@ -2292,6 +2305,7 @@ class BrokerState {
   // is a link of its own). The reviewer (`advisor`) is bound now (a chat the
   // bridge knows or created) or later via code.
   op_link_create({ primary, advisor, name, request, plan, noGate, reqPaths, askedPaths, patch, autoReviewer, everyTurn, mode, also = [], autoMain }) {
+    this.notBeingDeleted(primary, advisor, ...also.map((x) => x.advisor));
     if (!primary?.app || !primary?.id) throw new Error("primary endpoint unknown (caller identity missing)");
     // the shapes of advisor mode (bridge_link: a mode, no request), refused
     // rather than taken for a review with nothing to send
@@ -2464,6 +2478,7 @@ class BrokerState {
   }
 
   op_link_join({ code, endpoint }) {
+    this.notBeingDeleted(endpoint);
     const link = Object.values(this.s.links).find((l) => l.active && l.joinCode && l.joinCode === code);
     if (!link) throw new Error("no open link with that join code");
     // any chat but the requester itself, in any app (auto mode's reviewer
@@ -2602,6 +2617,7 @@ class BrokerState {
   // op), and none past the emergency cap.
   op_link_continue({ primary, roundOf, request, plan, threadId, reqPaths, askedPaths, patch, requests }) {
     const prev = this.roundToContinue(primary, roundOf);
+    this.notBeingDeleted(primary, ...(prev.group ? this.groupOf(prev.id).map((l) => l.advisor) : [prev.advisor]));
     if (plan !== undefined && !!plan !== !!prev.plan) throw new Error(`${roundOf} was a ${prev.plan ? "plan" : "code"} review; continue it as one`);
     if (prev.group) return this.continueGroup(prev, { primary, requests, threadId, reqPaths, askedPaths, patch });
     if (threadId && !(["openai", "antigravity"].includes(prev.advisor.app) && prev.advisor.id === threadId)) throw new Error(`${roundOf} was reviewed in another chat; continue it there`);
@@ -2954,7 +2970,7 @@ class BrokerState {
   }
 
   // A Claude chat working for another waits on the user to approve a tool:
-  // whoever waits on what woke it is told, once per message: a review's
+  // whoever waits on what woke it is told, once per wait: a review's
   // requester, or a plain message's sender. In auto mode reviewing every turn
   // it is a note, so it can't start a turn that is reviewed again.
   op_permission_wait({ endpoint, at, what }) {
@@ -2963,7 +2979,7 @@ class BrokerState {
     const tool = asked ? ` (${asked})` : "";
     for (const m of this.s.messages) {
       if (!watched(m) || !sameEndpoint(m.toEndpoint, endpoint)) continue;
-      if (!m.wokenAt || m.wokenAt > at || m.settledAt || m.approvalToldAt || this.settled(m)) continue;
+      if (!m.wokenAt || m.wokenAt > at || m.settledAt || m.approvalToldAt >= at || this.settled(m)) continue;
       if (!this.openFor(m)) continue; // closed: no answer can come back on it
       const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
       if (!to) continue;
@@ -2979,8 +2995,9 @@ class BrokerState {
   // is reviewed again), else by a notice that wakes it
   // (a plain message to a chat in every-turn mode: a note too, as fail() does)
   tellWaiting(m, to, text, extra = {}) {
-    if (this.s.links[m.linkId]?.everyTurn) this.note(to, `${m.linkId}:waiting`, text);
-    else if (m.kind === "message" && this.everyTurn(to)) this.note(to, `${m.id}:waiting`, text);
+    const note = `${text} Tell the user: ${WAIT_LINE}`;
+    if (this.s.links[m.linkId]?.everyTurn) this.note(to, `${m.linkId}:waiting`, note);
+    else if (m.kind === "message" && this.everyTurn(to)) this.note(to, `${m.id}:waiting`, note);
     else this.post({ from: "bridge", toEndpoint: to, kind: "waiting", linkId: m.linkId, text, about: m.id, ...extra });
   }
 
@@ -2999,9 +3016,10 @@ class BrokerState {
 
   // A ChatGPT reviewer asked to run a command outside its sandbox and has no
   // result after a minute: it may be waiting on an approval nobody sees. Told
-  // once, as a possibility: its rollout records the request, never the decision.
+  // once per such request, as a possibility: its rollout records the request,
+  // never the decision.
   async checkApproval(m) {
-    if (m.to !== "openai" || m.approvalToldAt || this.settled(m)) return;
+    if (m.to !== "openai" || this.settled(m)) return;
     const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
     if (!to || !this.openFor(m)) return;
     const w = m.watch;
@@ -3010,8 +3028,10 @@ class BrokerState {
     if (!w.rollout) w.rollout = rolloutOf(m.toEndpoint.id);
     if (!w.rollout) return;
     const p = pendingEscalation(w.rollout, w.since);
-    if (!p || p.partial || Date.now() - p.at < WATCH.approval || m.approvalToldAt) return;
-    m.approvalToldAt = Date.now();
+    // every request told is remembered: an older one still open comes back
+    // as the newest once a later one has its result
+    if (!p || p.partial || Date.now() - p.at < WATCH.approval || m.approvalCalls?.includes(p.callId)) return;
+    Object.assign(m, { approvalToldAt: Date.now(), approvalCalls: [...(m.approvalCalls ?? []), p.callId] });
     const why = p.justification ? ` (${p.justification})` : "";
     const text = `The ChatGPT chat ${m.toEndpoint.id} asked to run a command outside its sandbox more than a minute ago and has no result yet${why}: it may be waiting for the user's approval in ChatGPT Desktop, or the command may still be running. Its answer to ${m.id} comes after that.`;
     this.tellWaiting(m, to, text, { maybe: true });
@@ -3118,6 +3138,116 @@ class BrokerState {
   op_read_chat_allowed({ endpoint }) {
     if (this.s.reviewerChats?.[`${endpoint.app}:${endpoint.id}`] || standingReviewer(this.s, endpoint)) return { allowed: false };
     return { allowed: !Object.values(this.s.links).some((l) => l.active && sameEndpoint(l.advisor, endpoint)) };
+  }
+
+  // ------------------------------------------------------------ cleanup
+  // The cleanup command deletes chats the bridge made, on the user's word:
+  // a list first (a token for exactly it), the deletion only after a newer
+  // prompt of the user's. The app calls happen in the MCP server; here, what
+  // must stay, the tokens, and the chats being deleted (reserved: no review
+  // may take them meanwhile).
+
+  // a chat's record key for the cleanup: "codex:<thread>", "gemini-app:<id>",
+  // "gemini-cli:<conversation>" (a headless reviewer through its conversation)
+  madeKey(e) {
+    if (!e?.id) return null;
+    if (e.app === "openai") return `codex:${e.id}`;
+    if (e.app === "antigravity") return `gemini-app:${e.id}`;
+    const conversation = e.app === "gemini" && this.s.headless?.[e.id]?.conversation;
+    return conversation ? `gemini-cli:${conversation}` : null;
+  }
+
+  // refused while the cleanup command is deleting the chat
+  notBeingDeleted(...endpoints) {
+    const now = Date.now();
+    for (const e of endpoints) {
+      const r = this.s.reserved?.[this.madeKey(e)];
+      if (r && r.until > now) throw new Error(`that chat is being deleted by the cleanup command`);
+    }
+  }
+
+  // what the cleanup must leave alone: any chat in an open review (either
+  // end, or a group not settled yet), an auto mode's reviewers, a reviewer
+  // the bridge is running now, the chat asking, and any being deleted
+  cleanupProtected(caller) {
+    const keys = new Set([this.madeKey(caller)]);
+    const add = (e) => keys.add(this.madeKey(e));
+    for (const l of Object.values(this.s.links)) {
+      const unsettled = l.group && this.s.links[l.group] && !this.s.links[l.group].groupDone;
+      if (l.active || unsettled) [l.primary, l.advisor].forEach(add);
+    }
+    for (const e of Object.values(this.s.auto ?? {})) if (e.on) reviewersOf(e).forEach(add);
+    for (const m of this.s.messages) if (m.run && !m.run.done) add(m.toEndpoint);
+    for (const [k, r] of Object.entries(this.s.reserved ?? {})) if (r.until > Date.now()) keys.add(k);
+    keys.delete(null);
+    return keys;
+  }
+
+  // what must stay, and what the bridge's state remembers it made (ChatGPT
+  // threads from before the records in made/, the headless reviewer's conversations)
+  op_cleanup_protected({ endpoint }) {
+    return {
+      keys: [...this.cleanupProtected(endpoint)],
+      codex: Object.keys(this.s.reviewerChats ?? {}).filter((k) => k.startsWith("openai:")).map((k) => k.slice(7)),
+      geminiCli: [...new Set(Object.values(this.s.headless ?? {}).filter((h) => !h.app || h.app === "gemini").map((h) => h.conversation).filter(Boolean))],
+    };
+  }
+
+  // the list shown to the user: a token for exactly it (which app, which
+  // chats, a ChatGPT thread's name and spawned threads), for this chat, for 10 minutes
+  op_cleanup_begin({ endpoint, app, items, userAt }) {
+    if (!endpoint?.id) throw new Error("this chat is unknown");
+    const now = Date.now();
+    this.s.cleanups = Object.fromEntries(Object.entries(this.s.cleanups ?? {}).filter(([, c]) => now - c.at < CLEANUP_TTL));
+    const token = crypto.randomBytes(4).toString("hex");
+    const codex = items.filter((i) => i.kind === "codex");
+    this.s.cleanups[token] = {
+      endpoint,
+      app,
+      keys: items.map((i) => `${i.kind}:${i.id}`),
+      names: Object.fromEntries(codex.map((i) => [i.id, i.name])),
+      kids: Object.fromEntries(codex.map((i) => [i.id, i.kids ?? []])),
+      at: now,
+      userAt,
+    };
+    return { token };
+  }
+
+  // the user said yes in a newer prompt: the listed chats that may still go,
+  // reserved until done (a token is used once)
+  op_cleanup_take({ endpoint, token, app, userAt }) {
+    const c = this.s.cleanups?.[token];
+    if (!c || Date.now() - c.at > CLEANUP_TTL) throw new Error("that list is unknown or over 10 minutes old: list again");
+    if (!sameEndpoint(c.endpoint, endpoint)) throw new Error("that list was made in another chat");
+    if (app && app !== c.app) throw new Error(`that list was for ${c.app}, not ${app}: list again`);
+    if (!(userAt > c.userAt)) throw new Error("the user hasn't answered since the list was shown: show it and ask first");
+    delete this.s.cleanups[token];
+    const kept = this.cleanupProtected(endpoint);
+    // a ChatGPT thread takes its spawned threads with it: kept if any of them is in use
+    const withKids = (k) => [k, ...(k.startsWith("codex:") ? (c.kids?.[k.slice(6)] ?? []).map((x) => `codex:${x}`) : [])];
+    const take = c.keys.filter((k) => !withKids(k).some((x) => kept.has(x)));
+    // long enough for each of them (an App chat can take a minute and a half)
+    const until = Date.now() + Math.max(CLEANUP_HOLD, take.length * 100_000);
+    this.s.reserved = Object.fromEntries(Object.entries(this.s.reserved ?? {}).filter(([, r]) => r.until > Date.now()));
+    for (const k of take.flatMap(withKids)) this.s.reserved[k] = { token, until };
+    return { take, skipped: c.keys.filter((k) => !take.includes(k)), names: c.names ?? {}, kids: c.kids ?? {} };
+  }
+
+  op_cleanup_drop({ token }) {
+    delete this.s.cleanups?.[token];
+    return { ok: true };
+  }
+
+  // the deletions are over: what's gone leaves the bridge's records; a chat
+  // whose outcome isn't known stays reserved until its time runs out
+  op_cleanup_done({ token, gone = [], unknown = [] }) {
+    for (const [k, r] of Object.entries(this.s.reserved ?? {})) if (r.token === token && !unknown.includes(k)) delete this.s.reserved[k];
+    for (const k of gone) {
+      const [kind, id] = [k.slice(0, k.indexOf(":")), k.slice(k.indexOf(":") + 1)];
+      if (kind === "codex") delete this.s.reviewerChats?.[`openai:${id}`];
+      if (kind === "gemini-cli") for (const [e, h] of Object.entries(this.s.headless ?? {})) if ((!h.app || h.app === "gemini") && h.conversation === id) delete this.s.headless[e];
+    }
+    return { ok: true };
   }
 
   // Claude Desktop's own id for a Claude Code session (claude://code/continue
