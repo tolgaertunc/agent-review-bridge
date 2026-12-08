@@ -10,6 +10,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { dataDir } from "./platform.mjs";
+import { shellArg, shellCommand } from "./shell.mjs";
 
 // file names, and directories whose whole content is excluded
 const SECRET_FILES = [".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.keystore", "*.jks", "id_rsa*", "id_ed25519*", "id_ecdsa*", "*secret*", "*credential*", ".netrc", ".npmrc", ".pypirc"];
@@ -210,19 +211,7 @@ export function snapshotSummary(cwd, base, snap) {
 // every command is given for both. Elsewhere, one POSIX shell.
 export const REVIEW_SHELLS = process.platform === "win32" ? ["posix", "powershell"] : ["posix"];
 
-// One value quoted for that shell: POSIX ('…', ' as '\'') or PowerShell
-// ('…', each single quote doubled, the Unicode ones too, which PowerShell
-// takes as quotes; $ and ` stay literal inside)
-export function shellArg(a, shell = "posix") {
-  if (shell === "powershell") return `'${String(a).replace(/['‘’‚‛]/g, (c) => c + c)}'`;
-  return `'${String(a).replace(/'/g, `'\\''`)}'`;
-}
-
-// A command from fixed words (as they are) and values ({ q }: quoted). In
-// PowerShell `--` is quoted too, so it reaches git as it is in any version.
-function shellCommand(parts, shell) {
-  return parts.map((p) => (typeof p !== "string" ? shellArg(p.q, shell) : shell === "powershell" && p === "--" ? "'--'" : p)).join(" ");
-}
+export { shellArg };
 
 // The command that shows a turn's own changes between its two snapshots
 // (secret paths left out)

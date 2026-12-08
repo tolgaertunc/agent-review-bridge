@@ -159,7 +159,74 @@ const RUNNING = IS_WIN
   : IS_MAC
     ? { cmd: "ps", args: ["-axo", "command="], running: (out) => /\/(ChatGPT|Codex)\.app\/Contents\/MacOS\/(ChatGPT|Codex)(\s|$)/m.test(out) }
     : null;
-if (RUNNING) RUNNING.opts = { encoding: "utf8", timeout: 10_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 };
+// (how the OS process queries here run)
+const PROC_OPTS = { encoding: "utf8", timeout: 10_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 };
+if (RUNNING) RUNNING.opts = PROC_OPTS;
+
+// A process's parent, executable ("" if not given) and command line,
+// { ppid, exe, command }, or null. Without blocking: on Windows the query
+// takes about half a second.
+function processInfo(pid) {
+  const run = (cmd, args) => new Promise((resolve) => execFile(cmd, args, PROC_OPTS, (err, out) => resolve(err ? null : String(out ?? ""))));
+  if (IS_WIN)
+    return run("powershell.exe", [
+      "-NoProfile",
+      "-Command",
+      `Get-CimInstance Win32_Process -Filter 'ProcessId=${Number(pid)}' | ForEach-Object { $_.ParentProcessId; "$($_.ExecutablePath)"; if ($_.CommandLine) { $_.CommandLine } else { $_.ExecutablePath } }`,
+    ]).then((out) => {
+      const [ppid, exe, ...command] = (out ?? "").trim().split(/\r?\n/);
+      return ppid ? { ppid: Number(ppid), exe: exe ?? "", command: command.join(" ") } : null;
+    });
+  // (Windows's executable is the OS's own full path; ps's comm is not: on
+  // macOS it's argv[0], whatever the starter passed, on Linux only a name)
+  return Promise.all([run("ps", ["-o", "ppid=,command=", "-p", String(Number(pid))]), run("ps", ["-o", "comm=", "-p", String(Number(pid))])]).then(([out, comm]) => {
+    const m = /^\s*(\d+)\s+(.*)$/s.exec((out ?? "").trim());
+    return m ? { ppid: Number(m[1]), exe: (comm ?? "").trim(), command: m[2] } : null;
+  });
+}
+
+// Where the chat a server serves runs, told from the processes above it:
+// "app" (Claude Desktop, ChatGPT Desktop), "cli" (Claude Code CLI, Codex CLI)
+// or "unknown". The server's own parent decides, never an ancestor further up
+// (a CLI started from Claude Desktop's terminal has Desktop above it), and no
+// environment variable (inherited by whatever a Desktop session starts):
+// - Claude: the claude that started the server is Desktop's bundled copy
+//   (…/Claude/claude-code/…) or another one;
+// - Codex: the app-server that started it is the CLI's managed daemon
+//   (--managed-daemon), or one ChatGPT Desktop started.
+// Measured on Windows (December 2026); the macOS forms follow the same paths.
+// Which app a process is comes from its program only, never a word among its
+// arguments: its executable (see processInfo), else what its command line
+// starts (quoted, or up to a space); and only from a full path: a bare name
+// (a macOS argv[0] started from PATH, a `cmd.exe /c …`) is too weak to tell
+// by, so it gives "" here and "unknown" there.
+const programOf = (p) => {
+  const program = (p?.exe ? String(p.exe) : String(p?.command ?? "").replace(/^"([^"]*)".*$|^(\S*).*$/s, "$1$2")).replace(/\\/g, "/");
+  return /^(\/|[A-Za-z]:\/)/.test(program) ? program : "";
+};
+export function surfaceFrom(side, parent, grandparent) {
+  const cmd = (p) => String(p?.command ?? "").replace(/\\/g, "/");
+  if (side === "claude") {
+    const program = programOf(parent);
+    if (!/\/claude(\.exe)?$/i.test(program)) return "unknown";
+    return /\/Claude\/claude-code\//i.test(program) ? "app" : "cli";
+  }
+  if (side === "openai") {
+    if (!/\bapp-server\b/.test(cmd(parent))) return "unknown";
+    if (/--managed-daemon\b/.test(cmd(parent))) return "cli";
+    return /\/(ChatGPT|Codex)\.exe$|\/(ChatGPT|Codex)\.app\/Contents\/MacOS\/(ChatGPT|Codex)$/i.test(programOf(grandparent)) ? "app" : "unknown";
+  }
+  return "unknown";
+}
+
+// This server's surface (see surfaceFrom), looked up once: a parent doesn't
+// change for as long as its child runs
+export async function serverSurface(side) {
+  if (process.env.AGENT_REVIEW_BRIDGE_TEST_SURFACE) return process.env.AGENT_REVIEW_BRIDGE_TEST_SURFACE;
+  const parent = await processInfo(process.ppid);
+  const grandparent = side === "openai" && parent?.ppid ? await processInfo(parent.ppid) : null;
+  return surfaceFrom(side, parent, grandparent);
+}
 
 // tests: AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING=1 running, =0 closed, other: unknown
 function fakeRunning() {

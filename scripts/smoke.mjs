@@ -9,6 +9,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { runPosix } from "./reviewer-shell.mjs";
+import { USER_TERMINAL } from "../src/shell.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -329,7 +330,13 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     const byHand = await connect("claude", { CLAUDE_CODE_SESSION_ID: id, CLAUDE_PROJECT_DIR: repo, ...extra });
     const bh = (await call(byHand, "bridge_review", { reviewer: "join", request: "Open review to send on." })).structuredContent;
     await call(openai, "bridge_link_join", { code: bh.joinCode }, asGpt(`gpt-sends-to-${id}`));
-    assert.match(textOf(await openai.callTool({ name: "bridge_send", arguments: { text: "hi", open: true }, _meta: asGpt(`gpt-sends-to-${id}`) })), new RegExp(`doesn't know how to open the Claude Code session ${id}`));
+    // (Desktop or the CLI: which one isn't known, so both are given; with or
+    // without open=true, since there's no leave to ask for)
+    for (const open of [true, false])
+      assert.match(
+        textOf(await openai.callTool({ name: "bridge_send", arguments: { text: "hi", open }, _meta: asGpt(`gpt-sends-to-${id}`) })),
+        new RegExp(`^Nothing was sent: the Claude Code session ${id} isn't open, and the bridge can't open it itself\\. Ask the user to open it in Claude Desktop, or, if it's a Claude Code CLI session, run this in ${USER_TERMINAL}: claude --resume '${id}'`),
+      );
     await byHand.close();
   }
   // what a server reports of its own Desktop id: before Desktop has written
@@ -351,6 +358,34 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   await call(partial, "bridge_status");
   assert.equal(hosts()["claude-partial-record"], "local_partial-1", "reported again, and kept once the record is complete");
   await partial.close();
+  // a CLI session with its transcript here: resumed in the folder it started
+  // in (not one it moved to later); its server's surface is recorded as where
+  // it was last seen calling from
+  {
+    const id = "claude-cli-moved";
+    const sub = path.join(repo, "sub");
+    const project = path.join(env.CLAUDE_CONFIG_DIR, "projects", "cli-moved");
+    fs.mkdirSync(project, { recursive: true });
+    const rec = (cwd, text) => JSON.stringify({ type: "user", sessionId: id, cwd, message: { role: "user", content: text } });
+    fs.writeFileSync(path.join(project, `${id}.jsonl`), `${rec(repo, "start here")}\n${rec(sub, "cd sub")}\n`);
+    const cli = await connect("claude", { CLAUDE_CODE_SESSION_ID: id, CLAUDE_PROJECT_DIR: repo, AGENT_REVIEW_BRIDGE_TEST_SURFACE: "cli" });
+    const code = (await call(cli, "bridge_review", { reviewer: "join", request: "Open review to send on." })).structuredContent.joinCode;
+    await call(openai, "bridge_link_join", { code }, asGpt(`gpt-sends-to-${id}`));
+    await cli.close();
+    const said = textOf(await openai.callTool({ name: "bridge_send", arguments: { text: "hi" }, _meta: asGpt(`gpt-sends-to-${id}`) }));
+    const quoted = (p) => `'${p.replace(/'/g, "''")}'`;
+    assert.ok(said.includes(quoted(repo)) && said.includes(`claude --resume '${id}'`) && !said.includes(quoted(sub)), said);
+    const seenAs = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")).endpoints?.[`claude:${id}`]?.seen;
+    assert.equal(seenAs?.surface, "cli", "where it was last seen calling from");
+    // a lookup that hangs isn't waited for: past its 2 s, the command comes
+    // without a folder
+    const slow = await connect("openai", { AGENT_REVIEW_BRIDGE_TEST_LOOKUP_HANG: "15000" });
+    const started = Date.now();
+    const late = textOf(await slow.callTool({ name: "bridge_send", arguments: { text: "hi" }, _meta: asGpt(`gpt-sends-to-${id}`) }));
+    assert.ok(Date.now() - started < 5_000,`answered in ${Date.now() - started} ms`);
+    assert.ok(late.includes(`run this in ${USER_TERMINAL}: claude --resume '${id}'`) && !late.includes(quoted(repo)), late);
+    await slow.close();
+  }
   console.log("5d closed side: nothing sent, agent told to ask; open=true opens then sends; remember sets always; failed open sends nothing; rounds not used up; Claude opened by the host id Desktop's record ties to it, else by hand");
 }
 
@@ -743,7 +778,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   // a message of its own while the working chat isn't listening: it waits for that chat's next turn, nothing is opened
   fs.rmSync(path.join(dir, "listeners", "claude-claude-channel-worker.json"), { force: true });
   const own = textOf(await call(openai, "bridge_send", { text: "One more thing: the CSV test." }, asGpt(Rv)));
-  assert.match(own, /to claude chat claude-channel-worker \(auto mode\)\. [\s\S]*That chat isn't listening right now \(it's in the middle of a turn, or not open in Claude Desktop\): it gets the message when that turn ends, or once it's open again\./);
+  assert.match(own, /to claude chat claude-channel-worker \(auto mode\)\. [\s\S]*That chat isn't listening right now \(it's in the middle of a turn, or not open in Claude Desktop or the Claude Code CLI\): it gets the message when that turn ends, or once it's open again\./);
   await receiveUntil(cw, undefined, /the CSV test/);
   // told to always open closed apps, but the bridge doesn't know how to open
   // this one (no Desktop id): sent all the same, and it waits, as under "ask"
@@ -929,7 +964,16 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   // (a watch from an earlier step can finish at any moment: not this read's doing)
   // (a message's watch is the broker's own, and a save of only that still
   // bumps the save counters: none of them is a change reading could make)
-  const stateNow = () => JSON.stringify(JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")), (k, v) => (["watch", "saveSeq", "savedAt"].includes(k) ? undefined : v));
+  // the state but for what any call may record: when and from where (app or
+  // CLI) its caller was last seen
+  const stateNow = () => {
+    const s = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+    for (const [k, e] of Object.entries(s.endpoints ?? {})) {
+      delete e.seen;
+      if (!Object.keys(e).length) delete s.endpoints[k];
+    }
+    return JSON.stringify(s, (k, v) => (["watch", "saveSeq", "savedAt"].includes(k) ? undefined : v));
+  };
   const state = stateNow();
   // where two states differ, so a failure names the field (CI cuts long diffs)
   const changes = (a, b, at = "") =>
@@ -956,11 +1000,14 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     assert.match(t, /Give a name or an id, not both/, JSON.stringify(args));
     assert.doesNotMatch(t, /couldn't be read right now/, "nothing was searched");
   }
-  // an id nobody has; and one that may exist behind something unreadable
+  // an id nobody has, even beside another session's unreadable file (only the
+  // id's own file is looked at); and one whose own file can't be read
+  const unreadable = (name) => path.join(projects, `${name}.jsonl`);
+  fs.mkdirSync(unreadable("broken"));
   assert.match(textOf(await reader({ id: "no-such-session" })), /No Claude Code session with id no-such-session on this computer\./);
-  fs.mkdirSync(path.join(projects, "broken.jsonl"));
+  fs.mkdirSync(unreadable("no-such-session"));
   assert.match(textOf(await reader({ id: "no-such-session" })), /was found, but some of its sessions couldn't be read, so it may still exist/);
-  fs.rmSync(path.join(projects, "broken.jsonl"), { recursive: true });
+  for (const name of ["broken", "no-such-session"]) fs.rmSync(unreadable(name), { recursive: true });
   // the Claude side goes to ChatGPT: never to its own app's sessions, whatever it's given
   for (const args of [{ name: "release checklist" }, { name: "release checklist", app: "claude" }]) {
     t = textOf(await call(claude, "bridge_read_chat", args));

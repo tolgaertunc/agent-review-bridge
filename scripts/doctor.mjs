@@ -8,9 +8,10 @@ import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import { execFileSync, spawnSync } from "node:child_process";
-import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerFile } from "../src/broker.mjs";
+import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerFile, CLAUDE_WHERE } from "../src/broker.mjs";
 import { readRules, MAX_RULES } from "../src/rules.mjs";
 import { readConfig } from "../src/config.mjs";
+import { autoKey } from "../src/auto.mjs";
 import { IS_WIN, rulesFile, claudeConfigDir, codexHome, findClaudeCli, locateCodexCli, antigravityConfigDir, antigravityPlugin, desktopHostOf } from "../src/platform.mjs";
 import { PLUGIN, SIDECAR } from "../src/antigravity.mjs";
 import { HEADLESS, commandOf } from "../src/headless.mjs";
@@ -48,7 +49,12 @@ const REINSTALL = "Run `node scripts/install.mjs` from this checkout, then resta
   if (!r) ok(A, "rules file", `none (optional: ${rulesFile()})`);
   else if (r.truncated) warn(A, "rules file", `${r.path}, ${r.size} characters`, `Only the first ${MAX_RULES} reach the agents; shorten it.`);
   else ok(A, "rules file", `${r.path}, ${r.size} characters`);
-  ok(A, "closed apps", readConfig().openClosedApps === "always" ? "opened without asking (always)" : "the user is asked first (ask)");
+  const cfg = readConfig();
+  if (cfg.error) fail(A, "config.json", cfg.error, "Fix the file's JSON, or remove it to use the defaults.");
+  // (with the file unreadable, a running bridge keeps what it last read from
+  // it, which this check, a new process, can't see)
+  if (cfg.error) warn(A, "closed apps", "unknown while config.json can't be read", "A running bridge keeps the setting it last read; a new one asks first.");
+  else ok(A, "closed apps", cfg.openClosedApps === "always" ? "opened without asking (always)" : "the user is asked first (ask)");
 }
 
 // ------------------------------------------------------------------ broker
@@ -331,14 +337,20 @@ const listening = (ep) => {
   const links = activeLinks(state);
   if (!links.length) ok(A, "active links", "none");
   for (const l of links) {
-    const ends = `${l.primary.app} ${l.primary.id.slice(0, 8)}… → ${l.advisor ? `${l.advisor.app} ${l.advisor.id.slice(0, 8)}…` : "(waiting for join)"}`;
+    // each side with where it was last seen calling from (app or CLI): an
+    // observation, not who has it open now
+    const side = (e) => {
+      const seen = state?.endpoints?.[autoKey(e)]?.seen;
+      return `${e.app} ${e.id.slice(0, 8)}…${seen ? ` (last seen: ${seen.surface})` : ""}`;
+    };
+    const ends = `${side(l.primary)} → ${l.advisor ? side(l.advisor) : "(waiting for join)"}`;
     const problems = [];
     if (l.health && !l.health.ok) problems.push(`last delivery failed: ${l.health.error}`);
     for (const [role, label] of [["primary", "requester"], ["advisor", "reviewer"]])
       if (l[role]?.app === "claude" && !listening(l[role])) problems.push(`Claude ${label} not listening${desktopHostOf(l[role].id, state?.hosts?.[l[role].id]) ? "" : ", and the bridge can't open it (no Claude Desktop id confirmed by Desktop's own record)"}`);
     if (l.advisor?.app === "antigravity" && !listening(l.advisor)) problems.push("the Antigravity App isn't open");
     problems.length
-      ? warn(A, `${l.id} (${l.mode})`, `${ends}; ${problems.join("; ")}`, "Open the Claude Code session in Claude Desktop (it re-arms on its next turn or start); check ChatGPT Desktop is installed and signed in; open the Antigravity App for a reviewer there.")
+      ? warn(A, `${l.id} (${l.mode})`, `${ends}; ${problems.join("; ")}`, `Open the Claude Code session in ${CLAUDE_WHERE} (it re-arms on its next turn or start); check ChatGPT Desktop is installed and signed in; open the Antigravity App for a reviewer there.`)
       : ok(A, `${l.id} (${l.mode})`, ends);
   }
   const pending = (state?.notes ?? []).filter((n) => !n.deliveredAt).length;

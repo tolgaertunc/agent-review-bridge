@@ -45,14 +45,19 @@ const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 31);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 32);
 
 export const SIDES = ["claude", "openai"];
 // Chats a listener hands their messages to, and whose hooks report the end of
 // their turns: a Claude session's own background hook, or, for all of the
 // Antigravity App's chats, one process the App runs (see antigravity.mjs).
 // (A ChatGPT thread is followed through the app itself.)
-const LISTENS = { claude: "Claude Desktop", antigravity: "Antigravity" };
+// Where a Claude Code session runs, said to the user and the agents: its
+// listener, hooks and wake work the same in both
+export const CLAUDE_WHERE = "Claude Desktop or the Claude Code CLI";
+// where a chat can be seen calling from (see surfaceFrom)
+export const SURFACES = ["app", "cli", "unknown"];
+const LISTENS = { claude: CLAUDE_WHERE, antigravity: "Antigravity" };
 export { HOST_ID };
 const MAX_PROMPT = 6_000;
 // Claude Code's notice that a background task finished, delivered through
@@ -665,7 +670,7 @@ class BrokerState {
     const keepRead = new Set(fresh.filter(done).slice(-500));
     s.messages = fresh.filter((m) => !done(m) || keepRead.has(m));
     s.notes = s.notes.filter((n) => !(n.deliveredAt && now - n.deliveredAt > DAY) && now - n.at < 7 * DAY);
-    for (const [k, e] of Object.entries(s.endpoints ?? {})) if (now - Math.max(e.lastOkAt ?? 0, e.lastFailure?.at ?? 0) > 7 * DAY) delete s.endpoints[k];
+    for (const [k, e] of Object.entries(s.endpoints ?? {})) if (now - Math.max(e.lastOkAt ?? 0, e.lastFailure?.at ?? 0, e.seen?.at ?? 0) > 7 * DAY) delete s.endpoints[k];
     for (const [id, l] of Object.entries(s.links)) {
       // (a review with several reviewers is kept whole until it settles)
       const open = l.group && s.links[l.group] && !s.links[l.group].groupDone;
@@ -1470,6 +1475,9 @@ class BrokerState {
           lastAdvice: advisories?.at(-1) ?? null,
           // Claude endpoints need a live listener hook to be woken
           listening: Object.fromEntries(["primary", "advisor"].filter((r) => LISTENS[l[r]?.app]).map((r) => [r, !!listenerAlive(l[r])])),
+          // where each side was last seen calling from: an observation, not
+          // who has it open now (that isn't known)
+          lastSeen: Object.fromEntries(["primary", "advisor"].filter((r) => l[r]).map((r) => [r, s.endpoints?.[autoKey(l[r])]?.seen ?? null])),
         })),
       pendingNotes: s.notes.filter((n) => !n.deliveredAt && (!endpoint || sameEndpoint(n.to, endpoint))).length,
       // the last observed failure of each chat this one is linked with
@@ -2808,6 +2816,15 @@ class BrokerState {
     return (this.s.endpoints[autoKey(endpoint)] ??= {});
   }
 
+  // Where a chat was last seen calling from ("app", "cli" or "unknown"; see
+  // surfaceFrom), reported by the server that served the call. An
+  // observation, never who has the chat open now: shown, not used to deliver.
+  op_seen({ endpoint, surface }) {
+    if (!endpoint?.app || !endpoint.id || !SURFACES.includes(surface)) throw new Error("not a chat and surface");
+    this.endpointState(endpoint).seen = { surface, at: Date.now() };
+    return { ok: true };
+  }
+
   // (`handled`, from Antigravity: which messages the turn handled)
   op_turn_ok({ endpoint, at, handled }) {
     if (!endpoint?.id || !at) return { skipped: true };
@@ -2847,7 +2864,7 @@ class BrokerState {
       const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
       if (!to) continue;
       m.approvalToldAt = at;
-      this.tellWaiting(m, to, `The Claude Code session ${endpoint.id} is waiting for the user to approve a tool in Claude Desktop${tool}. Its answer to ${m.id} comes after that.`);
+      this.tellWaiting(m, to, `The Claude Code session ${endpoint.id} is waiting for the user to approve a tool in ${CLAUDE_WHERE}${tool}. Its answer to ${m.id} comes after that.`);
       logEvent({ op: "waiting", id: m.id });
     }
     return { ok: true };

@@ -46,6 +46,13 @@ fs.writeFileSync(path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "rules.md"), "x".
 assert.equal(doctor().get("Rules", "rules file").status, "warn", "a file over the cap is flagged");
 fs.writeFileSync(path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "rules.md"), "Answer in Turkish.");
 assert.equal(doctor().get("Rules", "rules file").status, "ok");
+// a config.json that can't be read: the setting a running bridge uses isn't
+// known here, so it isn't reported as the default
+fs.writeFileSync(path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "config.json"), "{ not json");
+const broken = doctor();
+assert.equal(broken.get("Rules", "config.json").status, "fail");
+assert.equal(broken.get("Rules", "closed apps").status, "warn", "closed apps: unknown, not the default");
+fs.rmSync(path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "config.json"));
 console.log(`doctor 1 nothing installed: ${d.report.fails} problems reported, exit 1`);
 
 // installed into the throwaway configs: Claude side clean; Codex hooks are
