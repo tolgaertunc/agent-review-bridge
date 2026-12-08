@@ -163,6 +163,85 @@ try {
     owner.kill();
   }
   console.log("5 a broker with codexWake unknown holds Codex deliveries (telling each chat once) and starts no turn review (saying why), and sends them once it's known");
+
+  // 6 what was posted where waking ChatGPT Desktop wasn't asked about (noWake)
+  // isn't woken later, whatever config.json says by then: auto mode's review
+  // of a turn, decided with "never" and sent after a change to "auto" while
+  // it waited; a server's op (noWake), not the next op; and a send sent again
+  // by the owner that took over. (Desktop installed and closed, closed apps asked about.)
+  {
+    const data6 = path.join(dir, "broker6");
+    const cfgDir = path.join(data6, "config");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const cfg6 = path.join(cfgDir, "config.json");
+    const fakeCodex = (f) => fs.writeFileSync(path.join(data6, "fake-codex.json"), JSON.stringify(f));
+    const env6 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: data6, AGENT_REVIEW_BRIDGE_CONFIG_DIR: cfgDir, AGENT_REVIEW_BRIDGE_PORT: "7488", AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1", AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "0" };
+    const brokerUrl6 = JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href);
+    // a process that calls the broker (the owner, if none is running) and stays
+    const proc = (body, more = {}) => {
+      const p = spawn(process.execPath, ["--input-type=module", "-e", `const b = await import(${brokerUrl6}); ${body}; console.log("ready"); setInterval(() => b.call("status").catch(() => {}), 100);`], { env: { ...env6, ...more } });
+      return { p, ready: new Promise((r, j) => (p.stdout.once("data", r), p.once("exit", () => j(new Error("a broker process exited"))))) };
+    };
+    const delivered6 = (id) => {
+      try {
+        return fs.readFileSync(path.join(data6, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.op === "fake-codex-deliver" && e.threadId === id);
+      } catch {
+        return [];
+      }
+    };
+    const st6 = () => JSON.parse(fs.readFileSync(path.join(data6, "state.json"), "utf8"));
+    const toThread = (id) => st6().messages.find((m) => m.toEndpoint?.id === id);
+    const until6 = async (fn, what) => {
+      for (let i = 0; i < 300; i++) {
+        const v = fn();
+        if (v) return v;
+        await sleep(100);
+      }
+      throw new Error(`timed out waiting for ${what}`);
+    };
+    const C = (id) => JSON.stringify({ app: "claude", id });
+    const G = (id) => JSON.stringify({ app: "openai", id });
+    fs.writeFileSync(cfg6, JSON.stringify({ codexWake: "never" }));
+    // ChatGPT's limits take a while to read (up to their 8 s deadline): the
+    // turn's review waits there, its choice made with "never"
+    fakeCodex({ hang: true });
+    const first = proc(`await b.call("auto_set", { endpoint: ${C("w")}, on: true, everyTurn: true, reviewer: ${G("gw")} }); await b.call("turn_end", { endpoint: ${C("w")}, turnId: "w1", lastMessage: "Done." })`);
+    let second;
+    try {
+      await first.ready;
+      await sleep(2000);
+      // changed meanwhile; "always" so that nothing waits for Desktop from now on
+      fs.writeFileSync(cfg6, JSON.stringify({ codexWake: "auto", openClosedApps: "always" }));
+      fakeCodex({});
+      const gw = await until6(() => delivered6("gw")[0], "the turn's review");
+      assert.equal(gw.wake, false, "the turn's review decided with \"never\" doesn't wake Desktop after a change to \"auto\"");
+      assert.equal(toThread("gw").noWake, true);
+      // with "auto" read when it's decided, a turn's review wakes it
+      await proc(`await b.call("auto_set", { endpoint: ${C("w2")}, on: true, everyTurn: true, reviewer: ${G("gw2")} }); await b.call("turn_end", { endpoint: ${C("w2")}, turnId: "v1", lastMessage: "Done." }); process.exit(0)`).ready.catch(() => {});
+      assert.equal((await until6(() => delivered6("gw2")[0], "the second turn's review")).wake, true, "auto mode's review with \"auto\" wakes Desktop");
+      // a server's op with noWake: its message isn't woken; the next op's is
+      await proc(`await b.call("link_create", { primary: ${C("n")}, advisor: ${G("gn")}, request: "Not woken.", noWake: true }); await b.call("link_create", { primary: ${C("n2")}, advisor: ${G("gn2")}, request: "Woken." }); process.exit(0)`).ready.catch(() => {});
+      assert.equal((await until6(() => delivered6("gn")[0], "the noWake review")).wake, false, "noWake: not woken");
+      assert.equal((await until6(() => delivered6("gn2")[0], "the next review")).wake, true, "the next op's message is woken: noWake doesn't stay");
+      // a noWake send its owner died in the middle of: the owner that takes
+      // over sends it again, with the same id, still not woken
+      fakeCodex({ deliverDelay: 5000 });
+      await proc(`await b.call("link_create", { primary: ${C("r")}, advisor: ${G("gr")}, request: "Sent again.", noWake: true }); process.exit(0)`).ready.catch(() => {});
+      const sending = await until6(() => toThread("gr")?.dispatch?.state === "sending" && toThread("gr").dispatch, "the send to begin");
+      first.p.kill();
+      await sleep(300);
+      fakeCodex({});
+      second = proc(`await b.call("status")`, { AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.02" });
+      await second.ready;
+      const again = await until6(() => delivered6("gr")[0], "the send again");
+      assert.equal(again.clientId, sending.clientId, "sent again with the same id");
+      assert.equal(again.wake, false, "and still not woken");
+    } finally {
+      first.p.kill();
+      second?.p.kill();
+    }
+    console.log("6 noWake: auto mode's review decided with \"never\" isn't woken after a change to \"auto\"; a server's noWake op isn't (the next op is); a send taken over keeps it");
+  }
 } finally {
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
 }

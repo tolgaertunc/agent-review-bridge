@@ -45,7 +45,7 @@ const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 32);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 33);
 
 export const SIDES = ["claude", "openai"];
 // Chats a listener hands their messages to, and whose hooks report the end of
@@ -806,11 +806,24 @@ class BrokerState {
     // why), and nothing is taken on, sent or decided from an older state
     // meanwhile
     if (this.stateWait && !WAIT_OPS.has(op)) throw new Error(CANT_READ);
+    // noWake: the server didn't ask to open ChatGPT Desktop, as it isn't woken
+    // there (see reach in server.mjs), so what this op posts for a Codex chat
+    // doesn't wake it (see post). Only while the op runs, before anything is
+    // dispatched: the ops it is passed to don't wait on anything
+    const run = () => {
+      const was = this.noWake;
+      this.noWake = !!a?.noWake;
+      try {
+        return fn.call(this, a);
+      } finally {
+        this.noWake = was;
+      }
+    };
     // what only reads has nothing to keep (the apps' keep-alive pings don't
     // rewrite the state every few seconds); deliveries due still go, as with
     // any op
     if (READ_OPS.has(op)) {
-      const result = fn.call(this, a);
+      const result = run();
       this.dispatch();
       return result;
     }
@@ -822,7 +835,7 @@ class BrokerState {
     // over twice (a Claude listener reads state.json); what it took back
     // (dropUnheard) is put back too
     const before = op === "receive" && { messages: this.s.messages.slice(), marks: this.s.messages.map((m) => [m, RECEIVE_MARKS.map((k) => m[k]), m.watch?.done]) };
-    const result = fn.call(this, a);
+    const result = run();
     // an op that found nothing to change keeps nothing (only apps' ops mark
     // it, none of the hooks' OUTBOX_OPS, whose file must be recorded as done)
     if (result?.[UNCHANGED]) {
@@ -937,7 +950,8 @@ class BrokerState {
       before.push([m, m.dispatch, m.watch && { ...m.watch }]);
       // whether ChatGPT Desktop is woken for it (codexWake), chosen once per
       // attempt and kept with it, so a setting changed meanwhile doesn't split it
-      m.dispatch = { state: "sending", at: Date.now(), clientId, attempt: (m.dispatch?.attempt ?? 0) + 1, wake: codexWakes(cfg.codexWake) };
+      // (never for one posted where waking wasn't asked about: see post)
+      m.dispatch = { state: "sending", at: Date.now(), clientId, attempt: (m.dispatch?.attempt ?? 0) + 1, wake: !m.noWake && codexWakes(cfg.codexWake) };
       if (watched(m) && !m.watch) m.watch = { clientId, since: Date.now(), next: Date.now() + WATCH.first, checks: 0 };
       else if (m.watch) Object.assign(m.watch, { clientId, next: Date.now() + WATCH.first });
       due.push(m);
@@ -1911,8 +1925,8 @@ class BrokerState {
     // nothing valid read before): dispatch would hold the request, so no
     // review is started, and the chat is told why (not, later, that its
     // reviewer hasn't answered). Looked at again each tick.
-    if (reviewer.app === "openai") {
-      const cfg = readConfig();
+    const cfg = reviewer.app === "openai" ? readConfig() : null;
+    if (cfg) {
       if (cfg.codexWake === null) {
         this.tellWaitOnce(entry, to, "codex-wake", `The reviews of your turns wait: ${wakeUnknown(cfg.error)}. Ask the user to fix config.json; they are sent once it can be read.`);
         return false;
@@ -1950,7 +1964,11 @@ class BrokerState {
     // Looked at again later each time, until a new turn or it's open. With
     // codexWake "never" delivering opens nothing: ChatGPT Desktop being
     // closed is how the Codex CLI is used, and the review goes to the queue.
-    if (reviewer.app === "openai" && codexWakes() && readConfig().openClosedApps !== "always") {
+    // That choice, from the one read above, is kept with the request
+    // (noWake): a setting changed while this waits below doesn't wake it
+    // unasked (see post)
+    const noWake = !!cfg && !codexWakes(cfg.codexWake);
+    if (cfg && !noWake && cfg.openClosedApps !== "always") {
       const open = await this.chatgptOpen();
       if (!this.liveJob(key, entry, job, since, reviewer)) return false;
       if (open === false) {
@@ -2062,6 +2080,7 @@ class BrokerState {
       autoSince: entry.since,
       ...((prev || failed?.roundOf) && { roundOf: prev?.id ?? failed.roundOf }),
       ...(failed && { retry: true }),
+      ...(noWake && { noWake: true }),
       ...(built.reqPaths?.length && { reqPaths: built.reqPaths }),
       request: built.text,
       // what it was put together from, to send it again if it gets no answer
@@ -2967,6 +2986,10 @@ class BrokerState {
     // rendered on its own later, by the hooks too)
     const link = ["review-request", "review-result"].includes(kind) ? this.s.links[linkId] : null;
     Object.assign(msg, link?.plan && { plan: true }, link?.plan && link.noGate && !short && { noGate: true }, decision && { decision }, lastRound && { lastRound: true }, softStop && { softStop }, about && { about }, retry && { retry }, auto && { auto: true }, retried && { retried: true }, maybe && { maybe: true }, everyTurn && { everyTurn: true }, group && { group: true }, short && { short: true });
+    // one for a Codex chat posted where waking ChatGPT Desktop wasn't asked
+    // about (the server's op, see handle; auto mode's review, see runJob)
+    // never wakes it, whatever config.json says when it's sent or sent again
+    if (toEndpoint.app === "openai" && (this.noWake || link?.noWake)) msg.noWake = true;
     this.s.messages.push(msg);
     logEvent({ op: "send", id: msg.id, from, to: toEndpoint, kind, linkId, len: msg.text.length });
     return { id: msg.id };

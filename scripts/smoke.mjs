@@ -359,6 +359,41 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     fs.rmSync(cfg);
   }
 
+  // the server's read of codexWake says "never" while the broker's says
+  // "auto" (here the server has a config folder of its own: as after a
+  // config.json left unusable once the server read "never", or one changed
+  // meanwhile), ChatGPT Desktop installed and closed: the server asks
+  // nothing, so nothing it sends wakes Desktop either. A review, its next
+  // round, a message, a review with several reviewers and its next round
+  {
+    const ownDir = path.join(dir, "config-never");
+    fs.mkdirSync(ownDir, { recursive: true });
+    fs.writeFileSync(path.join(ownDir, "config.json"), JSON.stringify({ codexWake: "never" }));
+    const split = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-split", CLAUDE_PROJECT_DIR: repo, AGENT_REVIEW_BRIDGE_CONFIG_DIR: ownDir, AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "0" });
+    const wakes = (re) => events().filter((e) => e.op === "fake-codex-deliver" && re.test(e.text)).map((e) => e.wake);
+    const reqId = (t) => t.match(/Review request (m\d+)/)[1];
+    const changes = (t, thread) => call(openai, "bridge_advise", { request_id: reqId(t), decision: "changes_requested", blocking: [{ title: "x" }] }, asGpt(thread));
+    const a = (await call(split, "bridge_review", { reviewer: "openai", thread_id: "gpt-split", include_diff: false, request: "Split A." })).structuredContent;
+    await changes(await deliveredTo("gpt-split", /Split A\./), "gpt-split");
+    await call(split, "bridge_review", { round_of: a.id, request: "Split B." });
+    await deliveredTo("gpt-split", /Split B\./);
+    await call(split, "bridge_send", { text: "Split C." });
+    await deliveredTo("gpt-split", /Split C\./);
+    const g = (await call(split, "bridge_review", { reviewer: "openai", thread_id: "gpt-split2", also: [{ reviewer: "openai" }], include_diff: false, request: "Split D." })).structuredContent;
+    for (const { advisor } of g.group) await changes(await deliveredTo(advisor.id, /Split D\./), advisor.id);
+    await call(split, "bridge_review", { round_of: g.id, request: "Split E." });
+    for (const { advisor } of g.group) await deliveredTo(advisor.id, /Split E\./);
+    await split.close();
+    for (const x of "ABCDE") assert.deepEqual([...new Set(wakes(new RegExp(`Split ${x}\\.`)))], [false], `Split ${x}: not woken`);
+    // the broker, as it reads config.json, does wake Desktop for a server that reads it the same way
+    const same = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-same", CLAUDE_PROJECT_DIR: repo });
+    await call(same, "bridge_review", { reviewer: "openai", thread_id: "gpt-same", include_diff: false, request: "Same F." });
+    await deliveredTo("gpt-same", /Same F\./);
+    await same.close();
+    assert.deepEqual(wakes(/Same F\./), [true], "the broker's own read is \"auto\"");
+    console.log("5d' a server that reads codexWake \"never\" wakes nothing, even where the broker reads \"auto\": a review, its round, a message, several reviewers and their round");
+  }
+
   // a closed Claude session: opened through Claude Desktop with the id its own
   // server reported; without one, the user is asked to open it by hand
   const claudeOpen = await connect("claude", { ...desktopSession("claude-to-open", "local_to-open-1"), CLAUDE_PROJECT_DIR: repo });

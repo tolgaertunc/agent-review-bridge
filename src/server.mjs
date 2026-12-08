@@ -133,8 +133,11 @@ async function openClaudeByHand(id) {
   return `open it in Claude Desktop, or, if it's a Claude Code CLI session, run this in ${USER_TERMINAL}: ${resumeCommand(["claude", "--resume"], id, folder)}`;
 }
 
-// Returns a tool result to stop with, or null to go on.
-async function reach(target, { open, remember }) {
+// Returns a tool result to stop with, or null to go on. `gate`, if given, gets
+// noWake when nothing was asked because ChatGPT Desktop isn't woken here: the
+// op that sends then passes it on, so the broker doesn't wake it either, even
+// if its own read of config.json says otherwise by then (see post there)
+async function reach(target, { open, remember, gate }) {
   if (open && remember) writeConfig({ openClosedApps: "always" });
   if (!target) return null;
   // one the bridge runs itself has no app to open, only its command
@@ -151,7 +154,10 @@ async function reach(target, { open, remember }) {
   if (target.app === "openai") {
     const { codexWake, error } = readConfig();
     if (codexWake === null) return text(`Nothing was sent: ${wakeUnknown(error)}. Ask the user to fix config.json, then try again.`);
-    if (wakeHere(codexWake) === "never") return null;
+    if (wakeHere(codexWake) === "never") {
+      if (gate) gate.noWake = true;
+      return null;
+    }
   }
   const r = target.app === "openai" ? null : await call("reach", { endpoint: target });
   const isOpen = r ? r.listening || (r.busy && (!open || !r.hostId)) : chatgptRunning() === true;
@@ -352,13 +358,14 @@ server.registerTool(
     const peer = !target.linkId && target.to.app === "claude" ? await call("reach", { endpoint: target.to }) : null;
     const waits = !!peer && !peer.listening && ((!open && readConfig().openClosedApps !== "always") || !peer.hostId);
     let busy = "";
+    const gate = {};
     if (!waits) {
-      const stop = await reach(target.to, { open, remember });
+      const stop = await reach(target.to, { open, remember, gate });
       if (stop) return stop;
       busy = await sentNote(target.to);
     }
     // no link: auto mode's pairing, to the chat checked here
-    const r = await call("send", { endpoint, text: t, replyTo: reply_to, ...(target.linkId ? { linkId: target.linkId } : { channel: true, to: target.to }) });
+    const r = await call("send", { endpoint, text: t, replyTo: reply_to, ...gate, ...(target.linkId ? { linkId: target.linkId } : { channel: true, to: target.to }) });
     const f = r.lastFailure;
     return text(
       `Sent ${r.id} to ${r.to.app} chat ${r.to.id} (${r.linkId ? `link ${r.linkId}` : "auto mode"}). The user can't see tool calls: write what you sent in your reply.` +
@@ -651,8 +658,9 @@ server.registerTool(
     const reqs = Object.fromEntries((round?.group ?? []).map((g, i) => [g.roundOf, req.texts[i]]));
     // 3. The reviewers' apps open and able to answer; checked before a round is used up
     const targets = [...(round?.group ? round.group.map((g) => g.advisor) : [target]), ...extras.map((x) => x.endpoint ?? (x.joinReviewer ? null : { app: x.slug !== undefined ? "antigravity" : "openai", id: null }))].filter(Boolean);
+    const gate = {};
     for (const t of targets) {
-      const stop = await reach(t, { open, remember });
+      const stop = await reach(t, { open, remember, gate });
       if (stop) return stop;
     }
     if (targets.some((t) => t.app === "openai")) {
@@ -662,7 +670,7 @@ server.registerTool(
     const busy = await sentNote(target);
     // 4. Sent
     if (round?.group) {
-      const r = await call("link_continue", { primary, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths, askedPaths });
+      const r = await call("link_continue", { primary, ...gate, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths, askedPaths });
       return withRules(
         `Round ${r.round} (${r.group.map((g) => `${g.id}, the ${chatName(g.advisor)}${g.retry ? ", a retry" : ""}`).join("; ")}) sent to all ${r.group.length} reviewers of ${round_of}: ` +
           `it's approved only once all approve, and their answers arrive together as one result, as a new turn.${await codexNotes(r.group.map((g) => g.advisor))} ${WAIT}`,
@@ -701,7 +709,7 @@ server.registerTool(
     // when the links are made (another chosen meanwhile: nothing is sent)
     const guard = toAuto && extras.some((x) => x.autoExtra != null);
     if (round) {
-      const r = await call("link_continue", { primary, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths, askedPaths });
+      const r = await call("link_continue", { primary, ...gate, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, reqPaths: req.reqPaths, askedPaths });
       return withRules(
         `${r.retry ? `Retry of round ${r.round}` : `Round ${r.round}`} (${r.id}) sent to the reviewer of ${round_of} (${["openai", "claude"].includes(r.advisor.app) ? `${r.advisor.app} chat ${r.advisor.id}` : `the ${chatName(r.advisor)}`}).${busy} The answer arrives as a new turn when it's ready. ${WAIT}`,
         r,
@@ -711,7 +719,7 @@ server.registerTool(
     const noGate = plan && !!own_initiative && !!auto;
     const what = plan ? "Plan review" : "Review";
     if (reviewer === "join") {
-      const r = await call("link_create", { primary, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths, also: alsoArg, ...(autoJoin && { autoReviewer: true }), ...(guard && { autoMain: null }) });
+      const r = await call("link_create", { primary, ...gate, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths, also: alsoArg, ...(autoJoin && { autoReviewer: true }), ...(guard && { autoMain: null }) });
       if (r.stale) return text(STALE_REVIEWERS);
       return withRules(
         (autoJoin
@@ -722,12 +730,12 @@ server.registerTool(
       );
     }
     if (standing) {
-      const r = await call("link_create", { primary, advisor: standing, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths, also: alsoArg, ...(guard && { autoMain: standing }) });
+      const r = await call("link_create", { primary, ...gate, advisor: standing, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths, also: alsoArg, ...(guard && { autoMain: standing }) });
       if (r.stale) return text(STALE_REVIEWERS);
       return withRules(`${what} ${r.id} sent to auto mode's reviewer, the ${chatName(standing)}.${busy}${groupNote(r.group)}${extrasNote} The answer arrives as a new turn when it's ready. ${WAIT}`, { ...r, reviewer: standing });
     }
     if (main.made) {
-      const r = await call("link_create", { primary, advisor: main.made, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths, also: alsoArg });
+      const r = await call("link_create", { primary, ...gate, advisor: main.made, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths, also: alsoArg });
       return withRules(`${what} ${r.id} sent to the ${chatName(main.made)}${HEADLESS[main.made.app] ? ", which the bridge runs" : ""}.${busy}${groupNote(r.group)}${extrasNote} The answer arrives as a new turn when it's ready. ${WAIT}` + (main.slug !== undefined ? ` The bridge made this chat. To continue this work there later, pass reviewer='antigravity' and thread_id ${main.made.id}.` : ""), { ...r, reviewer: main.made });
     }
     let threadId = thread_id;
@@ -741,7 +749,7 @@ server.registerTool(
       if (auto && !separate && (await call("auto_reviewer", { endpoint: primary, reviewer: { app: "openai", id: threadId }, model, effort, ...(guard && { vacant: true }) })).stale)
         return text(STALE_REVIEWERS);
     }
-    const r = await call("link_create", { primary, advisor: { app: "openai", id: threadId }, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths, also: alsoArg, ...(guard && { autoMain: { app: "openai", id: threadId } }) });
+    const r = await call("link_create", { primary, ...gate, advisor: { app: "openai", id: threadId }, request: req.text, plan, noGate, reqPaths: req.reqPaths, askedPaths, also: alsoArg, ...(guard && { autoMain: { app: "openai", id: threadId } }) });
     if (r.stale) return text(STALE_REVIEWERS);
     const where = thread_id ? `ChatGPT thread ${threadId}` : `a new ChatGPT thread (${threadId}${model ? `, ${model}` : ""}${effort ? `, effort ${effort}` : ""})`;
     return withRules(
