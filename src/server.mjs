@@ -23,7 +23,7 @@ import { pathInfo, fingerprint } from "./git.mjs";
 import { AUTO_RULES, AUTO_RULES_EVERY, reviewerOf } from "./auto.mjs";
 import { HEADLESS, pickModel } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
-import { readConfig, writeConfig } from "./config.mjs";
+import { readConfig, writeConfig, wakeUnknown, wakeHere } from "./config.mjs";
 import { CHAT_ID } from "./antigravity.mjs";
 import { askForChat, madeIn } from "./appchats.mjs";
 import { REVIEWER_BRIEF, EVERY_TURN_BRIEF } from "./common.mjs";
@@ -143,14 +143,15 @@ async function reach(target, { open, remember }) {
     if (!antigravityPlugin()) return text(`Nothing was sent: ${NO_PLUGIN}`);
     if ((await call("reach", { endpoint: target })).old) return text(`Nothing was sent: ${OLD_PLUGIN}`);
   }
-  // with codexWake "never" nothing is opened for a Codex thread: whoever has
-  // it open runs the message, else it waits in its queue (see codexNote).
+  // with codexWake "never" (or "auto" where ChatGPT Desktop wasn't found)
+  // nothing is opened for a Codex thread: whoever has it open runs the
+  // message, else it waits in its queue (see codexNote).
   // Unknown (config.json unusable, nothing valid read before): nothing is
   // sent on a guess
   if (target.app === "openai") {
     const { codexWake, error } = readConfig();
-    if (codexWake === null) return text(`Nothing was sent: whether to wake ChatGPT Desktop isn't known (${error}). Ask the user to fix config.json, then try again.`);
-    if (codexWake === "never") return null;
+    if (codexWake === null) return text(`Nothing was sent: ${wakeUnknown(error)}. Ask the user to fix config.json, then try again.`);
+    if (wakeHere(codexWake) === "never") return null;
   }
   const r = target.app === "openai" ? null : await call("reach", { endpoint: target });
   const isOpen = r ? r.listening || (r.busy && (!open || !r.hostId)) : chatgptRunning() === true;
@@ -181,19 +182,19 @@ const sentNote = async (target) =>
   (target?.app === "claude" && (await call("reach", { endpoint: target })).busy ? " That chat is still busy with a turn: it gets this when that turn ends." : "") + (await codexNote(target));
 
 // Said after sending to a Codex thread when ChatGPT Desktop isn't woken
-// (codexWake "never"): nothing opened it, so whoever has it open runs it, and
+// (codexWake "never", or "auto" where Desktop wasn't found): nothing opened it, so whoever has it open runs it, and
 // one open nowhere keeps it until the user opens it. Where it really runs
 // isn't known: a chat last seen calling from ChatGPT Desktop may still be open
 // there. `made`: a chat the bridge just made, in `folder` (an existing one's
 // folder isn't known here). With codexWake unknown the broker holds it.
 async function codexNote(endpoint, { made = false, folder } = {}) {
   const { codexWake } = readConfig();
-  if (endpoint?.app !== "openai" || !endpoint.id || codexWake === "auto") return "";
+  if (endpoint?.app !== "openai" || !endpoint.id || wakeHere(codexWake) === "auto") return "";
   if (codexWake === null) return ` It waits for chat ${endpoint.id} until config.json's codexWake can be read (bridge_status says what's wrong).`;
   const open = made && folder ? resumeCommand(["codex", "resume"], endpoint.id, folder) : `${resumeCommand(["codex", "resume"], endpoint.id)}, run in that chat's project folder`;
   const seen = made ? null : (await call("reach", { endpoint }).catch(() => null))?.seen;
   return (
-    ` ChatGPT Desktop isn't woken for chat ${endpoint.id} (codexWake is "never").` +
+    ` ChatGPT Desktop isn't woken for chat ${endpoint.id} (${codexWake === "never" ? 'codexWake is "never"' : "it wasn't found on this computer"}).` +
     (made
       ? ` This new chat is open nowhere yet: ask the user to open it in the Codex CLI (${open}), where it then runs the request; or, to use a Codex CLI chat they already have open, ask for the review with reviewer='join' instead.`
       : ` If that chat is open in the Codex CLI, it runs it there; if it's open nowhere, it waits until the user opens it (${open}).`) +
@@ -744,7 +745,8 @@ server.registerTool(
     if (r.stale) return text(STALE_REVIEWERS);
     const where = thread_id ? `ChatGPT thread ${threadId}` : `a new ChatGPT thread (${threadId}${model ? `, ${model}` : ""}${effort ? `, effort ${effort}` : ""})`;
     return withRules(
-      `${what} ${r.id} sent to ${where}.${await codexNote({ app: "openai", id: threadId }, { made: !thread_id, folder: madeIn })}${groupNote(r.group)}${extrasNote} The answer arrives as a new turn when it's ready. ${WAIT}` +
+      // (a thread named: its note is the one already said for the target)
+      `${what} ${r.id} sent to ${where}.${thread_id ? busy : await codexNote({ app: "openai", id: threadId }, { made: true, folder: madeIn })}${groupNote(r.group)}${extrasNote} The answer arrives as a new turn when it's ready. ${WAIT}` +
         (auto && !separate && (thread_id ?? null) === keptThread
           ? " Auto mode keeps using this reviewer chat."
           : ` To continue this work in that chat later, pass thread_id ${threadId}; for other work, start a new chat.`),

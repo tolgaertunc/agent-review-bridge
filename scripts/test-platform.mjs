@@ -8,7 +8,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { codexInMacApps, surfaceFrom, desktopHostState, desktopHostOf } from "../src/platform.mjs";
+import { codexInMacApps, surfaceFrom, desktopHostState, desktopHostOf, commandOf, runnable } from "../src/platform.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-platform-"));
 const touch = (...parts) => {
@@ -68,7 +68,7 @@ try {
     const probe = (extra) => {
       // a file URL: import() doesn't take a Windows drive path
       const url = JSON.stringify(pathToFileURL(path.resolve(import.meta.dirname, "../src/platform.mjs")).href);
-      const code = `import(${url}).then((m) => console.log(JSON.stringify({ codex: m.locateCodexCli(), claude: m.findClaudeCli() })))`;
+      const code = `import(${url}).then((m) => console.log(JSON.stringify({ codex: m.locateCodexCli(), claude: m.findClaudeCli(), desktop: m.chatgptDesktopInstalled() })))`;
       const r = spawnSync(process.execPath, ["-e", code], { env: { ...env, ...extra }, encoding: "utf8" });
       assert.equal(r.status, 0, r.stderr);
       return JSON.parse(r.stdout);
@@ -84,7 +84,48 @@ try {
       assert.equal(probe(desktopless).codex, null, "a shim without its package");
       const js = touch("npm", "node_modules", "@openai", "codex", "bin", "codex.js");
       assert.deepEqual(probe(desktopless).codex, { path: js, source: "path" });
-      console.log("platform 4b no ChatGPT Desktop: npm's codex script, not its .cmd shim");
+      // ChatGPT Desktop installed: only its own codex where the app puts it
+      // says so, whichever codex the bridge is told to run
+      assert.equal(probe(desktopless).desktop, false, "the Codex CLI alone: no ChatGPT Desktop");
+      assert.equal(probe({ ...desktopless, AGENT_REVIEW_BRIDGE_CODEX_BIN: js }).desktop, false, "a standalone codex named: still none");
+      assert.equal(probe({ ...desktopless, AGENT_REVIEW_BRIDGE_CODEX_BIN: path.join(root, "gone", "codex.exe") }).desktop, false, "a named codex that's gone: none");
+      touch("home", "AppData", "Local", "OpenAI", "Codex", "bin", "1.0", "codex.exe");
+      assert.equal(probe({ ...desktopless, AGENT_REVIEW_BRIDGE_CODEX_BIN: js }).desktop, true, "the app's own codex there: installed, whatever is named");
+      fs.rmSync(path.join(home, "AppData", "Local", "OpenAI"), { recursive: true });
+      // another package manager's shim earlier on PATH doesn't hide npm's
+      touch("pnpm", "codex.cmd");
+      assert.deepEqual(probe({ ...desktopless, PATH: [path.join(root, "pnpm"), npm].join(path.delimiter) }).codex, { path: js, source: "path" }, "a shim that can't be started is skipped");
+      assert.equal(commandOf(String.raw`C:\x\codex.JS`, ["a"])[0], process.execPath, "a script's extension in capitals is still a script");
+      console.log("platform 4b no ChatGPT Desktop: npm's codex script, not its .cmd shim, nor another manager's shim before it");
+    }
+    // 4c a codex earlier on PATH that can't be started (a folder; outside
+    // Windows, a file without the exec permission) doesn't hide a later one
+    {
+      const [bad, good] = [path.join(root, "bad"), path.join(root, "good")];
+      let want;
+      if (process.platform === "win32") {
+        fs.mkdirSync(path.join(bad, "codex.exe"), { recursive: true });
+        want = touch("good", "codex.exe");
+      } else {
+        fs.chmodSync(touch("bad", "codex"), 0o644);
+        want = touch("good", "codex");
+        fs.chmodSync(want, 0o755);
+      }
+      const r = probe({ PATH: [bad, good].join(path.delimiter), LOCALAPPDATA: path.join(home, "AppData", "Local") });
+      // (a real ChatGPT.app on this Mac would be found first)
+      if (!r.desktop) assert.deepEqual(r.codex, { path: want, source: "path" }, "the first one on PATH that can be started");
+      assert.equal(runnable(bad), false, "a folder isn't a command");
+      assert.equal(runnable(path.join(bad, "codex.exe")), false);
+      // a script needs no exec permission (node starts it); outside Windows a
+      // native file does
+      const script = touch("noexec", "codex.js");
+      const native = touch("noexec", "codex");
+      if (process.platform !== "win32") for (const f of [script, native]) fs.chmodSync(f, 0o644);
+      assert.equal(runnable(script, false), true, "a script without the exec permission");
+      assert.equal(runnable(native, true), true, "Windows: no exec permission to look at");
+      // (on macOS and Linux only: a Windows file can't lose the exec permission)
+      if (process.platform !== "win32") assert.equal(runnable(native, false), false, "a native file without the exec permission");
+      console.log("platform 4c an entry on PATH that can't be started is skipped; a script needs no exec permission");
     }
     if (process.platform === "win32" || process.platform === "darwin") {
       assert.equal(probe({}).claude, claude);

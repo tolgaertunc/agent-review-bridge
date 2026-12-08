@@ -21,7 +21,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dataDir, openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf } from "./platform.mjs";
 import { autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
-import { readConfig } from "./config.mjs";
+import { readConfig, wakeUnknown, wakeHere } from "./config.mjs";
 import { MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
 import { minimalTurnRequest } from "./request.mjs";
 import { HEADLESS, RUN_LIMIT } from "./headless.mjs";
@@ -489,10 +489,11 @@ export function bridgePrompt(state, endpoint, prompt) {
 }
 
 // Does a prompt queued for a Codex thread also wake ChatGPT Desktop? Only with
-// codexWake "auto": with "never" whoever has the thread open (the Codex CLI,
-// or Desktop itself) runs it, and a thread open nowhere keeps it until it's
-// opened. (Unknown, null: nothing is sent; see dispatch.)
-export const codexWakes = (wake = readConfig().codexWake) => wake === "auto";
+// codexWake "auto" where Desktop is installed (see wakeHere): with "never"
+// whoever has the thread open (the Codex CLI, or Desktop itself) runs it, and
+// a thread open nowhere keeps it until it's opened. (Unknown, null: nothing
+// is sent; see dispatch.)
+export const codexWakes = (wake = readConfig().codexWake) => wakeHere(wake) === "auto";
 
 // `wanted()`: still to be sent? Asked right before it is queued (a delivery
 // can take seconds to get there): a prompt called off meanwhile isn't sent.
@@ -897,8 +898,11 @@ class BrokerState {
     this.startRuns();
     const due = [];
     const before = [];
-    // (codexWake, read once, and only when something is to be sent)
-    let wake;
+    // (config.json, read once, and only when something is to be sent)
+    let cfg;
+    // a chat told why its messages are held: kept on disk even when nothing
+    // is sent, so it isn't told again after a restart
+    let told = false;
     for (const m of this.s.messages) {
       // a "sending" left behind by an owner that died mid-send is retried,
       // unless its turn already ran (the thread had it after all)
@@ -916,9 +920,16 @@ class BrokerState {
       }
       // whether to wake ChatGPT Desktop isn't known (config.json unusable,
       // nothing valid read before): held, not sent on a guess; it goes with
-      // the first dispatch (any op) once the setting is known
-      if (wake === undefined) wake = readConfig().codexWake;
-      if (wake === null) continue;
+      // the first dispatch (any op) once the setting is known. The chat it
+      // is for is told once per message (one note while it's unread),
+      // worded to read right after the file is fixed too
+      cfg ??= readConfig();
+      if (cfg.codexWake === null) {
+        const to = m.toEndpoint;
+        told =
+          this.tellWaitOnce(m, to, "codex-wake", `A message from the bridge for this chat was held while ${wakeUnknown(cfg.error)}. It is sent once config.json can be read; if it hasn't come, ask the user to fix config.json (bridge_status says what's wrong).`, `held:${autoKey(to)}:codex-wake`) || told;
+        continue;
+      }
       // the id its turn will carry, and the watch, are recorded before the
       // prompt is queued: the turn can fail before queueing even returns. A
       // resend keeps the id, so the turn is still found.
@@ -926,12 +937,15 @@ class BrokerState {
       before.push([m, m.dispatch, m.watch && { ...m.watch }]);
       // whether ChatGPT Desktop is woken for it (codexWake), chosen once per
       // attempt and kept with it, so a setting changed meanwhile doesn't split it
-      m.dispatch = { state: "sending", at: Date.now(), clientId, attempt: (m.dispatch?.attempt ?? 0) + 1, wake: codexWakes(wake) };
+      m.dispatch = { state: "sending", at: Date.now(), clientId, attempt: (m.dispatch?.attempt ?? 0) + 1, wake: codexWakes(cfg.codexWake) };
       if (watched(m) && !m.watch) m.watch = { clientId, since: Date.now(), next: Date.now() + WATCH.first, checks: 0 };
       else if (m.watch) Object.assign(m.watch, { clientId, next: Date.now() + WATCH.first });
       due.push(m);
     }
-    if (!due.length) return;
+    if (!due.length) {
+      if (told) this.save();
+      return;
+    }
     // on disk before the thread can run it, so an owner that takes over still
     // knows the prompt is the bridge's; if it can't be written, nothing is
     // sent, and the records are as they were
@@ -1680,11 +1694,14 @@ class BrokerState {
 
   // Why a chat's turn reviews wait (no reviewer, ChatGPT closed, its usage
   // limit), told once per wait: again only after a review has gone out since,
-  // not with every prompt meanwhile
-  tellWaitOnce(entry, to, kind, text) {
-    if (entry.told?.[kind]) return;
+  // not with every prompt meanwhile. `entry` keeps the mark: an auto mode
+  // entry, or a message held for its chat (see dispatch), with its own note
+  // key. true when told now.
+  tellWaitOnce(entry, to, kind, text, key = `auto:${autoKey(to)}:${kind}`) {
+    if (entry.told?.[kind]) return false;
     (entry.told ??= {})[kind] = Date.now();
-    this.note(to, `auto:${autoKey(to)}:${kind}`, text);
+    this.note(to, key, text);
+    return true;
   }
 
   // A note for a chat, with its next prompt and without waking it; one per
@@ -1890,6 +1907,17 @@ class BrokerState {
     }
     if (job.waitUntil && Date.now() < job.waitUntil) return false;
     if (job.factsDue && Date.now() < job.factsDue) return false;
+    // whether to wake ChatGPT Desktop isn't known (config.json unusable,
+    // nothing valid read before): dispatch would hold the request, so no
+    // review is started, and the chat is told why (not, later, that its
+    // reviewer hasn't answered). Looked at again each tick.
+    if (reviewer.app === "openai") {
+      const cfg = readConfig();
+      if (cfg.codexWake === null) {
+        this.tellWaitOnce(entry, to, "codex-wake", `The reviews of your turns wait: ${wakeUnknown(cfg.error)}. Ask the user to fix config.json; they are sent once it can be read.`);
+        return false;
+      }
+    }
     // one review of this chat's turns out to its reviewer at a time: the next
     // waits for its answer, so that reviewer's queue never holds more than one
     // of them (one still out to a reviewer it no longer has doesn't count).

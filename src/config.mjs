@@ -8,7 +8,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { configDir } from "./platform.mjs";
+import { configDir, chatgptDesktopInstalled } from "./platform.mjs";
 
 const OPEN = ["ask", "always"];
 // auto mode: the agent asks at the moments that matter, or every turn is
@@ -24,20 +24,21 @@ const DEFAULTS = { openClosedApps: "ask", autoReviews: "key-moments", geminiWebS
 export const configFile = () => path.join(configDir(), "config.json");
 
 // What the file holds: { raw, found } (raw {} with no file), or { raw: {},
-// error } when it is there but unusable
+// error, kind } when it is there but unusable: kind "unreadable" (no access,
+// a folder, ...) or "json"
 function readRaw() {
   let text;
   try {
     text = fs.readFileSync(configFile(), "utf8");
   } catch (e) {
-    return e.code === "ENOENT" ? { raw: {}, found: false } : { raw: {}, error: `can't be read (${e.code ?? e.message})` };
+    return e.code === "ENOENT" ? { raw: {}, found: false } : { raw: {}, error: `can't be read (${e.code ?? e.message})`, kind: "unreadable" };
   }
   try {
     // (a byte order mark, as PowerShell writes one, isn't part of the JSON)
     const raw = JSON.parse(text.replace(/^\uFEFF/, ""));
-    return raw && typeof raw === "object" && !Array.isArray(raw) ? { raw, found: true } : { raw: {}, error: "isn't a JSON object" };
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? { raw, found: true } : { raw: {}, error: "isn't a JSON object", kind: "json" };
   } catch (e) {
-    return { raw: {}, error: `isn't valid JSON (${e.message})` };
+    return { raw: {}, error: `isn't valid JSON (${e.message})`, kind: "json" };
   }
 }
 
@@ -46,13 +47,23 @@ function readRaw() {
 let lastGood = null;
 let lastWake = null;
 
+// codexWake as it acts on this computer: "auto" wakes ChatGPT Desktop only
+// where it is found (its own codex where the app installs it), and
+// otherwise (the Codex CLI alone, or a Desktop installed somewhere else)
+// acts as "never", set in config.json or not. Which codex the bridge runs
+// (AGENT_REVIEW_BRIDGE_CODEX_BIN) doesn't count. Unknown (null) stays
+// unknown. Looked at each time: Desktop may be installed meanwhile.
+export const wakeHere = (wake = readConfig().codexWake) => (wake === "auto" && !chatgptDesktopInstalled() ? "never" : wake);
+
+// Why something for a Codex chat waits or isn't sent while codexWake is
+// unknown, with readConfig's error
+export const wakeUnknown = (error) => `whether to wake ChatGPT Desktop isn't known (${error})`;
+
 export function readConfig() {
-  const { raw: read, found, error } = readRaw();
+  const { raw: read, found, error, kind } = readRaw();
   if (found) lastGood = read;
   else if (!error) lastGood = null;
   const raw = error ? (lastGood ?? {}) : read;
-  // (an "error" the user put in the file isn't a problem reading it)
-  const { error: _, ...settings } = raw;
   // codexWake decides whether ChatGPT Desktop is opened, so it is never
   // guessed: unset is "auto"; an unknown value or a file that can't be used
   // keeps the value last read, and with none it is null (unknown): messages
@@ -64,6 +75,8 @@ export function readConfig() {
     error && (lastGood ? "the settings last read from it are kept" : "the defaults are used"),
     lastWake === null ? "messages for ChatGPT chats wait" : wakeBad && !error && `codexWake stays ${JSON.stringify(lastWake)}, as last read`,
   ].filter(Boolean);
+  // (an "error" the user put in the file isn't a problem reading it)
+  const { error: _, ...settings } = raw;
   return {
     ...settings,
     openClosedApps: OPEN.includes(raw.openClosedApps) ? raw.openClosedApps : DEFAULTS.openClosedApps,
@@ -71,7 +84,9 @@ export function readConfig() {
     // (false means off too: taking it for an invalid value would turn it on)
     geminiWebSearch: raw.geminiWebSearch === false ? "off" : ON_OFF.includes(raw.geminiWebSearch) ? raw.geminiWebSearch : DEFAULTS.geminiWebSearch,
     codexWake: lastWake,
-    ...(problem && { error: `${configFile()} ${problem}; ${kept.join(", and ")} until it's fixed` }),
+    // and what's wrong, for what to fix: "unreadable", "json", or (the file
+    // is fine as JSON) "codexWake"
+    ...(problem && { error: `${configFile()} ${problem}; ${kept.join(", and ")} until it's fixed`, errorKind: kind ?? "codexWake" }),
   };
 }
 

@@ -14,6 +14,7 @@ Object.assign(process.env, {
   AGENT_REVIEW_BRIDGE_DIR: dir,
   AGENT_REVIEW_BRIDGE_PORT: "7487",
   AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1",
+  AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1",
   AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.0002",
   AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"),
   // ChatGPT Desktop counts as running unless a step says otherwise

@@ -22,8 +22,11 @@ const env = {
 for (const d of [env.CLAUDE_CONFIG_DIR, env.CODEX_HOME]) fs.mkdirSync(d);
 fs.writeFileSync(path.join(env.CODEX_HOME, "config.toml"), 'model = "x"\n');
 
-function doctor() {
-  const r = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "doctor.mjs"), "--json"], { env, encoding: "utf8", timeout: 180_000 });
+// (`extra` replaces a variable whatever its case: Windows has Path, not PATH)
+function doctor(extra = {}) {
+  const names = Object.keys(extra).map((k) => k.toLowerCase());
+  const e = { ...Object.fromEntries(Object.entries(env).filter(([k]) => !names.includes(k.toLowerCase()))), ...extra };
+  const r = spawnSync(process.execPath, [path.resolve(import.meta.dirname, "doctor.mjs"), "--json"], { env: e, encoding: "utf8", timeout: 180_000 });
   const report = JSON.parse(r.stdout);
   const get = (area, name) => report.results.find((x) => x.area === area && x.name === name);
   return { code: r.status, report, get };
@@ -53,6 +56,55 @@ const broken = doctor();
 assert.equal(broken.get("Rules", "config.json").status, "fail");
 assert.equal(broken.get("Rules", "closed apps").status, "warn", "closed apps: unknown, not the default");
 fs.rmSync(path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "config.json"));
+// what to fix: the JSON when it isn't JSON, else the codexWake it doesn't take
+const cfgFile = path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "config.json");
+// (the Codex wake row, unknown meanwhile, says the same as the file's row)
+const fixes = (d = doctor()) => [d.get("Rules", "config.json").fix, d.get("Rules", "Codex wake").fix];
+fs.writeFileSync(cfgFile, "{ not json");
+let [fileFix, wakeFix] = fixes();
+assert.match(fileFix, /Fix the file's JSON/);
+assert.equal(wakeFix, fileFix, "Codex wake: fix the file first");
+fs.writeFileSync(cfgFile, JSON.stringify({ codexWake: "sometimes" }));
+[fileFix, wakeFix] = fixes();
+assert.match(fileFix, /^Set "codexWake" to "auto" or "never"\.$/, "valid JSON: the setting is what's fixed");
+assert.equal(wakeFix, fileFix);
+fs.rmSync(cfgFile);
+// one that can't be read at all (here a folder): its access or path, not its JSON
+fs.mkdirSync(cfgFile);
+const unreadableDoctor = doctor();
+const unreadable = unreadableDoctor.get("Rules", "config.json");
+assert.equal(unreadableDoctor.get("Rules", "Codex wake").fix, unreadable.fix);
+assert.match(unreadable.detail, /can't be read \(EISDIR\)/);
+assert.match(unreadable.fix, /permissions, and that it isn't a folder/);
+assert.doesNotMatch(unreadable.fix, /JSON/);
+fs.rmSync(cfgFile, { recursive: true });
+// which codex, on a machine without ChatGPT Desktop (a throwaway
+// LOCALAPPDATA; on macOS a real ChatGPT.app would be found, so Windows only)
+if (process.platform === "win32") {
+  const cliOnly = (dir) => ({ PATH: [path.join(root, dir), path.dirname(process.execPath)].join(path.delimiter), LOCALAPPDATA: path.join(root, "local") });
+  const codexRow = (dir) => doctor(cliOnly(dir)).get("ChatGPT Desktop", "bundled codex");
+  const touch = (...p) => (fs.mkdirSync(path.join(root, ...p.slice(0, -1)), { recursive: true }), fs.writeFileSync(path.join(root, ...p), ""));
+  // pnpm's shim only: named as what can't be started, with the file to name instead
+  touch("pnpm", "codex.cmd");
+  let row = codexRow("pnpm");
+  assert.equal(row.status, "fail");
+  assert.match(row.detail, /the codex on PATH \(.*codex\.cmd\) is a shim the bridge can't start/);
+  assert.match(row.fix, /set AGENT_REVIEW_BRIDGE_CODEX_BIN to the path of a codex\.exe or of the @openai\/codex package's bin\/codex\.js \(installed with pnpm: under the folder `pnpm root -g` prints\)/);
+  // npm's: the Codex CLI alone, with no hint to use the app's codex
+  touch("npm", "codex.cmd");
+  touch("npm", "node_modules", "@openai", "codex", "bin", "codex.js");
+  const d2 = doctor(cliOnly("npm"));
+  row = d2.get("ChatGPT Desktop", "bundled codex");
+  assert.equal(row.status, "ok");
+  assert.match(row.detail, /from PATH \(the Codex CLI's\)$/);
+  assert.match(d2.get("Rules", "Codex wake").detail, /AGENT_REVIEW_BRIDGE_CODEX_BIN only chooses the codex the bridge runs\), so it is never woken.*\(auto acts as never\)$/);
+  // none at all
+  fs.mkdirSync(path.join(root, "empty"));
+  row = codexRow("empty");
+  assert.equal(row.status, "fail");
+  assert.match(row.fix, /^Install ChatGPT Desktop or the Codex CLI, or set AGENT_REVIEW_BRIDGE_CODEX_BIN to the path of a codex\.exe/);
+  console.log("doctor 1b which codex without ChatGPT Desktop: a shim it can't start, npm's script, none");
+}
 console.log(`doctor 1 nothing installed: ${d.report.fails} problems reported, exit 1`);
 
 // installed into the throwaway configs: Claude side clean; Codex hooks are

@@ -38,17 +38,35 @@ export const codexHome = () => process.env.CODEX_HOME || path.join(home, ".codex
 export const claudeConfigDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
 
 const exe = (name) => (IS_WIN ? `${name}.exe` : name);
+// a CLI that is a script, started with this node (see commandOf)
+const SCRIPT = /\.m?js$/i;
 
-function onPath(name) {
+// Can p be started as a command: a file (not a folder) and, outside Windows,
+// one with the exec permission, unless it's a script run with node (see
+// commandOf). Windows has no exec bit: its extension (PATHEXT) decides.
+export function runnable(p, win = IS_WIN) {
+  try {
+    if (!fs.statSync(p).isFile()) return false;
+    if (!win && !SCRIPT.test(p)) fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Every file a command name finds on PATH that can be started, in the order
+// the shell tries them: one that can't (a folder, no exec permission)
+// doesn't hide one later on PATH
+function* allOnPath(name) {
   const exts = IS_WIN ? (process.env.PATHEXT || ".EXE;.CMD").split(";") : [""];
   for (const dir of (process.env.PATH || "").split(path.delimiter)) {
     for (const ext of exts) {
       const p = path.join(dir, name + ext.toLowerCase());
-      if (dir && fs.existsSync(p)) return p;
+      if (dir && runnable(p)) yield p;
     }
   }
-  return null;
 }
+export const onPath = (name) => allOnPath(name).next().value ?? null;
 
 // The folders right under d (none if it can't be read)
 function subdirs(d) {
@@ -89,19 +107,25 @@ export function findAgyCli() {
   return onPath("agy") ?? firstExisting([path.join(home, ".local", "bin", exe("agy")), IS_WIN && path.join(winLocalAppData(), "agy", "bin", "agy.exe")]);
 }
 
+// ChatGPT Desktop's own codex where the app installs it, or null
+const desktopCodex = () =>
+  IS_WIN ? newestIn(path.join(winLocalAppData(), "OpenAI", "Codex", "bin"), 1, "codex.exe") : IS_MAC ? codexInMacApps(["/Applications", path.join(home, "Applications")]) : null;
+
 // Codex CLI bundled with ChatGPT Desktop (the app server API we drive), and
 // where it came from: "override" (AGENT_REVIEW_BRIDGE_CODEX_BIN), "app", or "path". A
 // codex on PATH is a separate install whose version can differ from the app's.
 export function locateCodexCli() {
   if (process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN) return { path: process.env.AGENT_REVIEW_BRIDGE_CODEX_BIN, source: "override" };
-  const app = IS_WIN
-    ? newestIn(path.join(winLocalAppData(), "OpenAI", "Codex", "bin"), 1, "codex.exe")
-    : IS_MAC
-      ? codexInMacApps(["/Applications", path.join(home, "Applications")])
-      : null;
+  const app = desktopCodex();
   if (app) return { path: app, source: "app" };
-  const found = npmShimScript(onPath("codex"));
-  return found ? { path: found, source: "path" } : null;
+  // (one that can't be started, such as another package manager's shim on
+  // Windows or a file without the exec permission, doesn't hide one later on
+  // PATH)
+  for (const bin of allOnPath("codex")) {
+    const found = npmShimScript(bin);
+    if (found) return { path: found, source: "path" };
+  }
+  return null;
 }
 
 // npm installs a CLI on Windows as a .cmd shim, which can't be started without
@@ -115,9 +139,19 @@ function npmShimScript(bin) {
 }
 
 // How to start a CLI: a script with this node, anything else as it is
-export const commandOf = (bin, args) => (/\.m?js$/.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args]);
+export const commandOf = (bin, args) => (SCRIPT.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args]);
 
 export const findCodexCli = () => locateCodexCli()?.path ?? null;
+
+// ChatGPT Desktop installed here: its own codex where the app installs it,
+// whichever codex the bridge runs (one AGENT_REVIEW_BRIDGE_CODEX_BIN names
+// may be the Codex CLI's, or gone). (tests: AGENT_REVIEW_BRIDGE_FAKE_DESKTOP
+// "1" or "0")
+export function chatgptDesktopInstalled() {
+  const fake = process.env.AGENT_REVIEW_BRIDGE_FAKE_DESKTOP;
+  if (fake) return fake === "1";
+  return !!desktopCodex();
+}
 
 // ChatGPT.app first: the queue we drive is ChatGPT Desktop's. Current builds
 // ship the CLI in Resources/codex-cli, described by codex-package.json; older
