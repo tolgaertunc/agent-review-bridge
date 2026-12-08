@@ -75,7 +75,7 @@ At user level, so it covers every project:
 
 **Where your code goes:** the bridge runs on your computer (a small local service on `127.0.0.1`). The review request, and whatever the reviewer reads from your folders, go to the reviewer's vendor: OpenAI when Codex reviews, Anthropic when Claude does, Google when Gemini does.
 
-**Terms of use:** the bridge works through your own accounts in the official apps. Check OpenAI's, Anthropic's and, if you use Gemini, Google's terms for your plan yourself; using the bridge is your own responsibility.
+**Terms of use:** the bridge works through your own accounts in the official apps. Reviewers it runs itself (Gemini, Codex or Claude, through their CLIs) run in the background, unattended, on your account and its quota. Check OpenAI's, Anthropic's and, if you use Gemini, Google's terms for your plan yourself; using the bridge is your own responsibility.
 
 ## More things to say
 
@@ -155,6 +155,15 @@ Gemini has no chat in an app here. For each request the bridge runs `agy` in the
 - **Web search:** on by default, so Gemini can check a library's current documentation, for example. It goes through Google's own search tool. Gemini is told never to put text from your project in a query; that is an instruction, which the bridge can't check. To turn it off, set `"geminiWebSearch": "off"` in `config.json`, next to `rules.md`; it holds from the next review on, with no restart (Gemini then starts a new conversation, since one keeps the tools it began with).
 - **No answer is never an approval:** a run that ends without one (a quota, a step that would have needed your approval, an hour without a verdict) is told to the agent with the reason, and it can ask again.
 - **Only reviews:** it can't be messaged (`bridge_send`) and doesn't write code.
+
+### Codex or Claude, run by the bridge
+
+Codex and Claude can review the same way, with no chat in an app: *"have Codex review this, run by the bridge"* (`reviewer='codex'`) or *"have Claude Code review it"* (`reviewer='claude-code'`). For each request the bridge runs the Codex CLI (`codex exec`) or the Claude Code CLI (`claude -p`) in the background, through your own account and its quota. As with Gemini, the reviewer has to approve, gets the next round, and keeps one conversation for the whole work. Each answer ends with the command that opens it in a terminal (`codex resume <id>`, or `claude --resume <id>` run in the bridge's own folder). `doctor` shows whether each one can run.
+
+- **Codex:** it starts in a folder of the bridge's own, without your `config.toml` (your MCP servers and settings) or execpolicy rules, and with ChatGPT's apps, plugins and hooks turned off. Its commands run in Codex's read-only sandbox: they can read your files but not write to them or reach the network, and nothing waits for an approval. (The CLI itself still keeps its own session and sign-in records.) It doesn't read a project's `AGENTS.md` either; whether your own `~/.codex/AGENTS.md` is left out too hasn't been checked. On Windows that sandbox is the one you set up in Codex (`[windows] sandbox` in `config.toml`), the one setting of yours the bridge passes on; without it, Codex reviews are refused. A Codex too old for the flags this needs is refused too, with the flag it lacks.
+- **Claude:** it starts in safe mode (no CLAUDE.md, skills, plugins, hooks or MCP servers, yours or a project's; settings your organization manages still apply) with its file reading tools only. Claude Code's write sandbox wasn't active on the Windows setup this was tested on, so it gets no shell on any system. It can't run git, so the bridge writes each review's complete changes to a patch file it reads; if that file can't be written, nothing is sent. For the same reason it can't review [every turn](#every-turn).
+- **Where they start:** in a folder inside the bridge's data folder. If that is inside a project (a `.git`, `.mcp.json`, `AGENTS.md` or `CLAUDE.md` there or in any folder above it, your home folder included when it has one of them, such as dotfiles kept in git), Codex and Claude reviews are refused, since that project's settings or instructions could load. Set `AGENT_REVIEW_BRIDGE_DIR` to a folder outside any project.
+- Checked on Windows only (ChatGPT Desktop's own codex 0.167 and the npm Codex CLI 0.174, Claude Code 2.1.337, December 2026).
 
 ### A Gemini chat in the Antigravity App
 

@@ -24,7 +24,7 @@ import { autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./
 import { readConfig, wakeUnknown, wakeHere } from "./config.mjs";
 import { MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
 import { minimalTurnRequest } from "./request.mjs";
-import { HEADLESS, RUN_LIMIT } from "./headless.mjs";
+import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, headlessBin } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { messageKey } from "./antigravity.mjs";
 
@@ -40,12 +40,23 @@ export const EVENTS_FILE = path.join(DATA_DIR, "events.jsonl");
 export const OUTBOX_DIR = path.join(DATA_DIR, "outbox");
 export const LISTENERS_DIR = path.join(DATA_DIR, "listeners");
 export const TURNS_DIR = path.join(DATA_DIR, "turns"); // per-chat turn baseline (git) for diffs
-const RUNS_DIR = path.join(DATA_DIR, "runs"); // a folder per run of a reviewer the bridge runs itself
+const RUNS_DIR = runsDir(); // a folder per run of a reviewer the bridge runs itself
+// how long a patch folder waits for its review's link (tests: shorter)
+const PATCH_GRACE = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PATCH_GRACE) || 10 * 60_000;
+// A folder's names; none when it's missing or can't be listed (gone
+// meanwhile, no access): the sweeps try again on a later tick
+const listed = (dir) => {
+  try {
+    return fs.readdirSync(dir);
+  } catch {
+    return [];
+  }
+};
 const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 33);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 34);
 
 export const SIDES = ["claude", "openai"];
 // Chats a listener hands their messages to, and whose hooks report the end of
@@ -187,6 +198,12 @@ function runFault(when) {
   if (process.env.AGENT_REVIEW_BRIDGE_TEST_RUN_DIES === when) process.exit(9);
 }
 const GIVEN_UP = "given up"; // in a run's claim: an owner took it, nothing was started
+// A reviewer with no shell gets a review's changes as patch files, which a
+// turn's review doesn't come with: it can't review every turn (bridge_auto
+// refuses it first; this holds for any caller)
+const noTurnReviews = (e) => {
+  if (HEADLESS[e?.app]?.patchFile) throw new Error(`${HEADLESS[e.app].name}, run by the bridge, has no shell to see a turn's changes with, so it can't review every turn`);
+};
 const onlyReviews = (e) => `the ${HEADLESS[e.app].name} reviewer only answers review requests, not messages: put it in the next round (bridge_review)`;
 function pidAlive(pid) {
   try {
@@ -259,7 +276,7 @@ const autoView = ({ jobs, turn, facts, parked, told, closedLooks, ...e }) => ({ 
 // a chat as the bridge names it to agents
 // (a reviewer the bridge runs itself has no chat in an app: its model names it)
 export const chatName = (e) => {
-  if (HEADLESS[e.app]) return `${HEADLESS[e.app].name} reviewer (${[e.model ?? "its default model", e.conversation && `open it in a terminal: ${HEADLESS[e.app].open(e.conversation)}`].filter(Boolean).join("; ")})`;
+  if (HEADLESS[e.app]) return `${HEADLESS[e.app].name} reviewer (${[e.model ?? "its default model", e.effort && `effort ${e.effort}`, e.conversation && `open it in a terminal: ${HEADLESS[e.app].open(e.conversation)}`].filter(Boolean).join("; ")})`;
   if (e.app === "antigravity") return `Gemini chat ${e.id}${e.model ? ` (${e.model})` : ""} in Antigravity`;
   return e.app === "openai" ? `ChatGPT chat ${e.id}` : `Claude Code session ${e.id}`;
 };
@@ -1066,13 +1083,13 @@ class BrokerState {
       try {
         const h = HEADLESS[m.toEndpoint.app];
         const dir = path.join(RUNS_DIR, attempt);
-        const cwd = path.join(RUNS_DIR, "work"); // no project: none's own agent rules or hooks load
+        const cwd = RUN_CWD();
         for (const d of [dir, cwd]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
-        const bin = h.find();
-        if (!bin) throw new Error(h.missing);
+        const { bin, error } = headlessBin(h);
+        if (error) throw new Error(error);
         const prompt = [rulesBlock(), inlineText(m)].filter(Boolean).join("\n\n");
-        const args = h.prepare(dir, { cwd, setup, prompt, answerId: `${m.id}/${attempt}`, model: m.toEndpoint.model, conversation: kept?.setup === setup ? kept.conversation : null });
-        fs.writeFileSync(path.join(dir, "run.json"), JSON.stringify({ bin, args, cwd, limit: RUN_LIMIT() }), { mode: 0o600 });
+        const { args, env } = h.prepare(dir, { bin, cwd, setup, prompt, answerId: `${m.id}/${attempt}`, model: m.toEndpoint.model, effort: m.toEndpoint.effort, conversation: kept?.setup === setup ? kept.conversation : null });
+        fs.writeFileSync(path.join(dir, "run.json"), JSON.stringify({ bin, args, cwd, limit: RUN_LIMIT(), env }), { mode: 0o600 });
         runFault("before");
         const child = spawn(process.execPath, [HEADLESS_RUN, dir], { detached: true, stdio: "ignore", windowsHide: true });
         runFault("after");
@@ -1165,11 +1182,13 @@ class BrokerState {
 
   // Run folders whose outcome is in state.json, and any left behind. Moved
   // away first, in one step: a process that is late to start must not find its
-  // folder there with the claim already deleted
+  // folder there with the claim already deleted. (Patch files too, with or
+  // without runs: a review can write them and stop before any run.)
   dropRuns() {
-    if (this.unsaved || this.stateWait || !fs.existsSync(RUNS_DIR)) return;
+    if (this.unsaved || this.stateWait) return;
+    this.dropPatches();
     const open = new Set(this.s.messages.filter((m) => m.run && !m.run.done).map((m) => m.run.attempt));
-    for (const name of fs.readdirSync(RUNS_DIR))
+    for (const name of listed(RUNS_DIR))
       if (name !== "work" && !open.has(name))
         try {
           const gone = path.join(RUNS_DIR, name.startsWith("gone-") ? name : `gone-${name}`);
@@ -1178,6 +1197,21 @@ class BrokerState {
         } catch {
           // in use (Windows): next time
         }
+  }
+
+  // The patch files of reviews no longer open (see request.mjs). One just
+  // written has a moment before its review's link exists.
+  dropPatches() {
+    const dir = PATCHES_DIR();
+    const open = new Set(Object.values(this.s.links).filter((l) => l.active && l.patch).map((l) => l.patch));
+    for (const name of listed(dir)) {
+      const p = path.join(dir, name);
+      try {
+        if (!open.has(name) && Date.now() - fs.statSync(p).mtimeMs > PATCH_GRACE) fs.rmSync(p, { recursive: true, force: true });
+      } catch {
+        // in use (Windows), or gone meanwhile: next time
+      }
+    }
   }
 
   notHanded(m, error) {
@@ -1573,6 +1607,7 @@ class BrokerState {
     // reviews the agent asks for, until runJobs sends a turn to several
     if (on && (everyTurn ?? prevOn?.everyTurn) && (extra ?? prevOn?.extra ?? []).length)
       throw new Error("extra reviewers work with the reviews the agent asks for, not with every turn reviewed on its own");
+    if (on && (everyTurn ?? prevOn?.everyTurn)) noTurnReviews(reviewer !== undefined ? reviewer : reviewerOf(prevOn));
     // one chat can't take two of its reviewer places
     if (on) {
       const all = [reviewer !== undefined ? reviewer : reviewerOf(prevOn), ...(extra ?? prevOn?.extra ?? []).map((x) => x.endpoint)].filter(Boolean);
@@ -1645,6 +1680,7 @@ class BrokerState {
     const entry = this.s.auto?.[autoKey(endpoint)];
     if (!entry?.on) return { ok: true };
     if (vacant && reviewerOf(entry)) return { ok: true, stale: true };
+    if (entry.everyTurn) noTurnReviews(reviewer);
     entry.reviewer = reviewer;
     this.bumpAuto(autoKey(endpoint));
     this.unpark(entry);
@@ -2255,7 +2291,7 @@ class BrokerState {
   // One review: one request, one answer, then the link closes (a later round
   // is a link of its own). The reviewer (`advisor`) is bound now (a chat the
   // bridge knows or created) or later via code.
-  op_link_create({ primary, advisor, name, request, plan, noGate, reqPaths, askedPaths, autoReviewer, everyTurn, mode, also = [], autoMain }) {
+  op_link_create({ primary, advisor, name, request, plan, noGate, reqPaths, askedPaths, patch, autoReviewer, everyTurn, mode, also = [], autoMain }) {
     if (!primary?.app || !primary?.id) throw new Error("primary endpoint unknown (caller identity missing)");
     // the shapes of advisor mode (bridge_link: a mode, no request), refused
     // rather than taken for a review with nothing to send
@@ -2291,6 +2327,7 @@ class BrokerState {
     if (plan && noGate) link.noGate = true; // an auto-mode consult the agent started
     if (reqPaths?.length) link.reqPaths = reqPaths; // what an approval covers
     if (askedPaths?.length) link.askedPaths = askedPaths; // what the requester named, for its next round
+    if (patch) link.patch = patch; // the complete changes, for a reviewer with no shell (see dropPatches)
     link.autoSince = this.autoSession(primary);
     // auto mode's first review where the bridge can't make the reviewer
     // chat: the chat that joins becomes auto mode's reviewer
@@ -2563,10 +2600,10 @@ class BrokerState {
   // The next round of a review: same reviewer, same kind, round + 1 (a retry
   // keeps the round). One continuation per round (checked and set in this one
   // op), and none past the emergency cap.
-  op_link_continue({ primary, roundOf, request, plan, threadId, reqPaths, askedPaths, requests }) {
+  op_link_continue({ primary, roundOf, request, plan, threadId, reqPaths, askedPaths, patch, requests }) {
     const prev = this.roundToContinue(primary, roundOf);
     if (plan !== undefined && !!plan !== !!prev.plan) throw new Error(`${roundOf} was a ${prev.plan ? "plan" : "code"} review; continue it as one`);
-    if (prev.group) return this.continueGroup(prev, { primary, requests, threadId, reqPaths, askedPaths });
+    if (prev.group) return this.continueGroup(prev, { primary, requests, threadId, reqPaths, askedPaths, patch });
     if (threadId && !(["openai", "antigravity"].includes(prev.advisor.app) && prev.advisor.id === threadId)) throw new Error(`${roundOf} was reviewed in another chat; continue it there`);
     const { retry, round } = this.nextRound(prev);
     if (round > MAX_ROUNDS()) throw new Error(`${round - 1} rounds without approval: stop and ask the user how to proceed`);
@@ -2581,6 +2618,7 @@ class BrokerState {
     if (retry) link.retry = true; // a failure of this one gives no new retry
     if (reqPaths?.length) link.reqPaths = reqPaths;
     if (askedPaths?.length) link.askedPaths = askedPaths;
+    if (patch) link.patch = patch;
     link.autoSince = this.autoSession(primary);
     link.request = `${heading}\n\n${request}`;
     this.s.links[id] = link;
@@ -2593,7 +2631,7 @@ class BrokerState {
   // The next round of a review sent to several reviewers: every one of them
   // again (the work changed since, or one didn't answer), each with its own
   // request (its own last answer and the others' in it), as a new group
-  continueGroup(prev, { primary, requests = {}, threadId, reqPaths, askedPaths }) {
+  continueGroup(prev, { primary, requests = {}, threadId, reqPaths, askedPaths, patch }) {
     const members = this.groupOf(prev.id);
     if (threadId) throw new Error(`${prev.id} has several reviewers; continue it without thread_id`);
     if (this.everyTurn(primary)) throw new Error(`${NO_GROUP_EVERY_TURN}: to continue ${prev.id}, switch auto mode back to key moments first`);
@@ -2614,6 +2652,7 @@ class BrokerState {
       if (retry) link.retry = true;
       if (reqPaths?.length) link.reqPaths = reqPaths;
       if (askedPaths?.length) link.askedPaths = askedPaths;
+      if (patch) link.patch = patch;
       link.autoSince = this.autoSession(primary);
       link.request = `${heading}\n\n${requests[l.id]}`;
       return link;
