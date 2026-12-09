@@ -30,6 +30,19 @@ const codexConfig = (text) => fs.writeFileSync(path.join(process.env.CODEX_HOME,
 codexConfig('model = "x"\n[windows]\nsandbox = "elevated"\n[other]\nsandbox = "nope"\n');
 
 try {
+  const { REVIEWERS } = await import("../src/reviewers.mjs");
+  const lines = fs.readFileSync(new URL("../docs/reference.md", import.meta.url), "utf8").split(/\r?\n/);
+  const header = lines.findIndex((line) => line.startsWith("| Value | Where the review runs |"));
+  assert.notEqual(header, -1, "docs/reference.md must include the reviewer choices table");
+  const documented = [];
+  for (const row of lines.slice(header + 2)) {
+    if (!row.startsWith("|")) break;
+    const match = /^\| `([a-z-]+)` \|/.exec(row);
+    assert.ok(match, `invalid reviewer choice row: ${row}`);
+    documented.push(match[1]);
+  }
+  assert.deepEqual(documented.sort(), [...REVIEWERS].sort(), "reference must list each accepted reviewer exactly once");
+
   // 1 the environment of one run: names dropped (a trailing _ drops a whole
   // prefix), others added, the bridge's own left as it is
   {

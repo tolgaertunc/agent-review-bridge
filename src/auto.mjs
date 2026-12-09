@@ -2,6 +2,8 @@
 // at the moments that matter, in one reviewer chat, with a few checks on top.
 // These are the bridge's fixed words, shared by the server and the hooks.
 
+import { sameEndpoint } from "./common.mjs";
+
 // After this many turns without consulting, a gentle reminder
 export const REMIND_AFTER = 5;
 
@@ -16,7 +18,7 @@ export const reviewerOf = (entry) => entry?.reviewer ?? (entry?.thread ? { app: 
 // extra ones it has so far (each review goes to all of them)
 export const reviewersOf = (entry) => [reviewerOf(entry), ...(entry?.extra ?? []).map((x) => x.endpoint)].filter(Boolean);
 
-const keeps = (e, endpoint) => !!e?.on && reviewersOf(e).some((r) => r.app === endpoint.app && r.id === endpoint.id);
+const keeps = (e, endpoint) => !!e?.on && reviewersOf(e).some((r) => sameEndpoint(r, endpoint));
 
 // Is this chat a reviewer of an auto mode that is on? It stays one between
 // reviews: it keeps listening for the next one, and doesn't read other chats.

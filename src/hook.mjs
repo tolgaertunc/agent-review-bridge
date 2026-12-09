@@ -25,6 +25,7 @@
 // No network: the broker may be unreachable from a sandbox, so hooks read
 // state.json and write outbox files.
 
+import { sameEndpoint } from "./common.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
@@ -43,8 +44,6 @@ const opt = (name) => {
 const app = opt("--app");
 const event = opt("--event");
 const LISTEN_MAX_MS = Number(process.env.AGENT_REVIEW_BRIDGE_LISTEN_MAX_S || 12 * 3600) * 1000;
-
-const sameEndpoint = (a, b) => !!a && !!b && a.app === b.app && a.id === b.id;
 
 function hookLog(entry) {
   try {
