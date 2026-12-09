@@ -538,6 +538,9 @@ function deliverToCodex(threadId, text, dispatch, wanted, permissions) {
   return run;
 }
 
+// (resolves with `{ applied }` when `permissions` were asked for: false with
+// `why` when ChatGPT Desktop has the chat open and they couldn't be set, the
+// message sent all the same; nothing when none were)
 async function deliverOnce(threadId, text, { clientId, wake }, wanted, permissions) {
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "fail") throw new Error("ChatGPT Desktop not reachable (test)");
@@ -550,11 +553,14 @@ async function deliverOnce(threadId, text, { clientId, wake }, wanted, permissio
     }
     // (deliverDelay: the app-server takes that long to come up)
     if (f.deliverDelay) await new Promise((r) => setTimeout(r, f.deliverDelay));
-    // (settingsFail: ChatGPT refuses the chat's settings; settingsDelay: setting them takes that long)
+    // (settingsFail: ChatGPT refuses the chat's settings; settingsOpen: ChatGPT
+    // Desktop has the chat open, so they can't be set; settingsDelay: setting them takes that long)
+    let set;
     if (permissions) {
       logEvent({ op: "fake-codex-settings-start", threadId });
       if (f.settingsDelay) await new Promise((r) => setTimeout(r, f.settingsDelay));
-      logEvent({ op: "fake-codex-settings", threadId, permissions, ok: !f.settingsFail });
+      set = f.settingsOpen ? { applied: false, why: `ChatGPT Desktop has this chat open (${f.settingsOpen})` } : { applied: !f.settingsFail };
+      logEvent({ op: "fake-codex-settings", threadId, permissions, ok: set.applied });
       if (f.settingsFail) throw new Error(`${NOT_SET}: ${f.settingsFail}`);
     }
     if (wanted && !wanted()) throw new Error("not sent: called off before it was queued");
@@ -564,19 +570,21 @@ async function deliverOnce(threadId, text, { clientId, wake }, wanted, permissio
       await new Promise((r) => setTimeout(r, f.deliverRejectAfter));
       throw new Error("no answer from ChatGPT Desktop within 60 s (test)");
     }
-    return;
+    return set;
   }
   const { sendToThread, setPermissions } = await import("./codex.mjs");
+  let set;
   if (permissions) {
     // (called off already: not even its settings)
     if (wanted && !wanted()) throw new Error("not sent: called off before it was queued");
     // (however that fails, as when ChatGPT doesn't answer, nothing was queued)
-    await setPermissions(threadId, permissions, { wake, deadlineMs: 60_000 }).catch((e) => {
+    set = await setPermissions(threadId, permissions, { wake, deadlineMs: 60_000 }).catch((e) => {
       const why = String(e.message || e);
       throw why.startsWith(NOT_SET) ? e : new Error(`${NOT_SET}: ${why}`);
     });
   }
   await sendToThread(threadId, text, { clientId, wake, deadlineMs: 60_000, wanted });
+  return set;
 }
 
 // The prompts whose fate the bridge follows: a review's request (its
@@ -1041,14 +1049,15 @@ class BrokerState {
       const permissions = isRecorded("codex", m.toEndpoint.id) ? codexPermissions(cfg) : null;
       // (called off meanwhile, as when auto mode is turned off: not queued at all)
       deliverToCodex(m.toEndpoint.id, inlineText(m), m.dispatch, current, permissions).then(
-        () => {
+        (set) => {
           if (!current()) return;
-          m.dispatch = { ...m.dispatch, state: "sent", at: Date.now() };
+          m.dispatch = { ...m.dispatch, state: "sent", at: Date.now(), ...(set && { permissions: set.applied ? "applied" : "not applied" }) };
           // the text is in the thread itself now (its queue, then its
           // history), so bridge_receive has nothing left to hand over
           m.readAt ??= Date.now();
           this.health(m, true);
-          logEvent({ op: "dispatch", id: m.id, to: m.toEndpoint, ok: true });
+          if (set) this.permissionsSet(m, permissions, set);
+          logEvent({ op: "dispatch", id: m.id, to: m.toEndpoint, ok: true, ...(set && { permissionsApplied: set.applied }) });
           this.save();
         },
         (e) => {
@@ -1289,6 +1298,33 @@ class BrokerState {
       );
     logEvent({ op: "held", id: m.id, error });
     this.save();
+  }
+
+  // A message went to a chat the bridge made whose sandbox and approvals
+  // couldn't be set first, because ChatGPT Desktop had it open (`set`, see
+  // setPermissions): sent all the same, as the user chose, but the chat may
+  // run with other permissions than codexSandbox and codexApprovals ask for,
+  // wider or narrower, and which ones isn't known. Whoever waits is told once
+  // per chat, and again only after they could be set in between.
+  permissionsSet(m, asked, set) {
+    const chat = m.toEndpoint.id;
+    this.s.permsUnapplied ??= {};
+    if (set.applied) {
+      delete this.s.permsUnapplied[chat];
+      return;
+    }
+    if (this.s.permsUnapplied[chat]) return;
+    this.s.permsUnapplied[chat] = Date.now();
+    const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
+    if (!to) return;
+    this.note(
+      to,
+      `perms:${chat}:${this.s.permsUnapplied[chat]}`,
+      `${m.kind === "review-request" ? "Review request" : "Message"} ${m.id} went to the ChatGPT chat ${chat}, but its permissions couldn't be set first: ${set.why}. ` +
+        `config.json asks for sandbox "${asked.sandbox}" with ${asked.approvalsReviewer === "user" ? "the user" : "ChatGPT's own reviewer"} answering its requests; ` +
+        "what that chat actually runs with isn't known (it may be wider or narrower). Tell the user. The bridge tries again before each message, and says nothing more about this chat until they could be set.",
+    );
+    logEvent({ op: "permissions_not_applied", id: m.id, chat, why: set.why });
   }
 
   // ----------------------------------------------------- no answer coming
@@ -1639,6 +1675,9 @@ class BrokerState {
           .filter((e) => e && !sameEndpoint(e, endpoint) && s.endpoints?.[autoKey(e)]?.lastFailure)
           .map((e) => [autoKey(e), s.endpoints[autoKey(e)].lastFailure]),
       ),
+      // ChatGPT chats the bridge made whose permissions couldn't be set before
+      // the last message (ChatGPT Desktop had them open), with since when
+      ...(Object.keys(s.permsUnapplied ?? {}).length && { permissionsNotApplied: s.permsUnapplied }),
       // auto mode, without the turns' own texts
       ...(endpoint &&
         s.auto?.[autoKey(endpoint)] && {

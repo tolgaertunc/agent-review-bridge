@@ -336,10 +336,34 @@ try {
       assert.deepEqual(events7().filter((e) => e.op === "fake-codex-settings").at(-1), { ...events7().filter((e) => e.op === "fake-codex-settings").at(-1), ok: true, permissions: { sandbox: "read-only", approvalPolicy: "on-request", approvalsReviewer: "user" } });
       await until7(() => narrowed()?.dispatch?.state === "sent", "it to count as sent");
       assert.ok(st7().links[held.linkId].active, "and its review is still open for the answer");
+
+      // ChatGPT Desktop has the chat open, so its settings can't be set: two
+      // messages in a row both go all the same; whoever waits is told once
+      // that what the chat runs with isn't known, and it's in bridge_status
+      fs.writeFileSync(path.join(data7, "fake-codex.json"), JSON.stringify({ settingsOpen: "thread gm already has an active writer" }));
+      const notApplied = () => st7().notes.filter((n) => /couldn't be set first: ChatGPT Desktop has this chat open \(thread gm already has an active writer\)/.test(n.text));
+      owner7.stdin.write(review("gm", "Open one."));
+      await until7(() => deliveredTo("gm", "Open one."), "the first while Desktop has the chat open");
+      owner7.stdin.write(review("gm", "Open two!"));
+      await until7(() => deliveredTo("gm", "Open two!"), "the second");
+      const sentOpen = st7().messages.filter((m) => m.toEndpoint?.id === "gm" && /Open (one\.|two!)/.test(m.text ?? ""));
+      assert.deepEqual(sentOpen.map((m) => [m.dispatch.state, m.dispatch.permissions]), [["sent", "not applied"], ["sent", "not applied"]], "both sent, neither with its settings applied");
+      assert.equal(notApplied().length, 1, "told once");
+      assert.match(notApplied()[0].text, /config\.json asks for sandbox "read-only" with the user answering its requests; what that chat actually runs with isn't known/);
+      assert.ok(st7().permsUnapplied?.gm, "kept, for bridge_status");
+      // set again later: the mark goes, and a later refusal is told again
+      fs.writeFileSync(path.join(data7, "fake-codex.json"), JSON.stringify({}));
+      owner7.stdin.write(review("gm", "Closed again."));
+      await until7(() => deliveredTo("gm", "Closed again."), "one with its settings set");
+      await until7(() => !st7().permsUnapplied?.gm, "the mark to go");
+      fs.writeFileSync(path.join(data7, "fake-codex.json"), JSON.stringify({ settingsOpen: "thread gm already has an active writer" }));
+      owner7.stdin.write(review("gm", "Open three"));
+      await until7(() => deliveredTo("gm", "Open three"), "the third while open");
+      await until7(() => notApplied().length === 2, "told again after they could be set in between");
     } finally {
       owner7.kill();
     }
-    console.log("7 codexSandbox and codexApprovals: set before each message to a chat the bridge made, none for the user's; refused, the message is held (told once), tried again, and goes once they can be set");
+    console.log("7 codexSandbox and codexApprovals: set before each message to a chat the bridge made, none for the user's; refused, the message is held (told once), tried again, and goes once they can be set; with the chat open in Desktop, sent all the same and told once that its permissions aren't known");
   }
 } finally {
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

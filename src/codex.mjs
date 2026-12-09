@@ -222,10 +222,14 @@ export async function sendToThread(threadId, prompt, { wake = true, clientId = c
 // while the chat's queue holds anything: loaded here, the chat could run it
 // itself. Then ChatGPT Desktop is woken to run what's queued, if this
 // delivery may wake it (`wake`, see codexWakes). Throws NOT_SET's error when
-// they can't be set.
+// they can't be set. A chat ChatGPT Desktop has open can't be loaded
+// anywhere else (measured: "already has an active writer"), so there they
+// can't be set at all: { applied: false, why }, and the message goes all the
+// same (the user's choice), with the chat's permissions unknown. Otherwise
+// { applied: true }.
 export async function setPermissions(threadId, permissions, { wake = false, ...opts } = {}) {
   try {
-    await withServer((s) => setPermissionsOn(s, threadId, permissions), opts);
+    return await withServer((s) => setPermissionsOn(s, threadId, permissions), opts);
   } catch (e) {
     if (!e.queued) throw e;
     if (wake) openUrl(`codex://threads/wake/${threadId}`);
@@ -241,11 +245,17 @@ export async function setPermissionsOn(s, threadId, permissions) {
     if (queued) throw new Error(`the chat still has ${queued} message(s) queued, which loading it here could run`);
     await s.rpc("thread/resume", { threadId, excludeTurns: true, ...permissions });
   } catch (e) {
-    throw Object.assign(new Error(`${NOT_SET}: ${e.message || e}`), { queued });
+    const why = String(e.message || e);
+    if (!queued && HELD_OPEN.test(why)) return { applied: false, why: `ChatGPT Desktop has this chat open (${why})` };
+    throw Object.assign(new Error(`${NOT_SET}: ${why}`), { queued });
   }
   // (the session ends right after, which lets it go too)
   await s.rpc("thread/unsubscribe", { threadId }).catch(() => {});
+  return { applied: true };
 }
+
+// what thread/resume answers for a chat another process (ChatGPT Desktop) has loaded
+const HELD_OPEN = /already has an active writer/i;
 
 // what a send called off before it was queued fails with
 export const NOT_WANTED = "not sent: called off before it was queued";
