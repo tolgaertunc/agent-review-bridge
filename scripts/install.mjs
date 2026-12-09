@@ -21,6 +21,8 @@
 //   bridge's own in its settings folder, with the MCP server, the hooks and the
 //   sidecar that hands messages over (src/sidecar.mjs), turned on in its
 //   config.json. Only when asked for; once there, every install updates it.
+// - The bridge's own settings, config.json: written with the defaults when
+//   there is none; one that is there is left as it is, uninstall included.
 // - Cleans up the blocking Codex Stop hook that older versions registered.
 
 import fs from "node:fs";
@@ -28,6 +30,7 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { IS_WIN, claudeConfigDir, codexHome, findClaudeCli, commandOf, antigravityConfigDir, antigravityPlugin } from "../src/platform.mjs";
 import { PLUGIN, MCP_SERVER, SIDECAR } from "../src/antigravity.mjs";
+import { createConfig, configFile } from "../src/config.mjs";
 
 const uninstall = process.argv.includes("--uninstall");
 const server = path.resolve(import.meta.dirname, "../src/server.mjs");
@@ -267,6 +270,17 @@ console.log(`${uninstall ? "removed" : "set"} the /${CLEANUP} command (Claude Co
     console.log(had ? `updated in the Antigravity App (${plugin}): quit the App and open it again to load the change` : `set up in the Antigravity App (${plugin}); it loads by itself, no restart needed`);
   }
 }
+
+// The bridge's own settings: the user's, so never removed or written over
+if (uninstall) {
+  if (fs.existsSync(configFile())) console.log(`kept your settings in ${configFile()}`);
+} else
+  try {
+    console.log(createConfig() ? `wrote the default settings to ${configFile()}` : `kept your settings in ${configFile()}`);
+  } catch (e) {
+    // the rest is installed; without the file the bridge uses the defaults
+    console.log(`couldn't write ${configFile()} (${e.code ?? e.message}): the bridge uses the default settings until there is one`);
+  }
 
 console.log("Restart both apps for the change to take effect.");
 // ChatGPT skips a new or changed hook until the user trusts it

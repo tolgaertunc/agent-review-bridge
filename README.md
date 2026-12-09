@@ -69,6 +69,7 @@ At user level, so it covers every project:
 - Claude Code: adds the bridge's MCP server (`claude mcp add-json -s user`), adds its hooks to `~/.claude/settings.json`, and allows the bridge's own tools there without a permission prompt (a chat woken by the bridge can't wait for a click).
 - ChatGPT Desktop: adds the MCP server to `~/.codex/config.toml`, its tools approved by default for the same reason, and its hooks to `~/.codex/hooks.json`.
 - The Antigravity App, only with `--antigravity`: adds the bridge's plugin (its MCP server, hooks and a sidecar) under `~/.gemini/config/plugins/agent-review-bridge/` and enables it in the App's `config.json`. The headless Gemini reviewer needs no install.
+- The bridge's own settings: writes `config.json` with the defaults if there is none (see [Settings](#settings)). One that is there is left as it is, and uninstalling keeps it.
 - Before it edits `settings.json`, `config.toml` or `hooks.json`, it saves a copy next to each (`*.bak-<time>`). Your other settings and hooks stay as they are. The hooks point at this folder: re-run the installer if you move it.
 
 </details>
@@ -212,6 +213,18 @@ When you review, don't run the tests.
 ```
 
 The file (up to 8,000 characters) reaches every chat that is linked or has just had a bridge message, with each prompt and with the bridge's tool results. It never travels inside a message from the other agent, so that agent can't forge your rules. What you say in a chat comes first. These are instructions, not enforcement.
+
+## Settings
+
+The bridge's settings are in `config.json`, in the same folder as `rules.md`. The installer writes it with the defaults if there is none. The bridge reads it each time it needs a setting, so a change needs no restart.
+
+| Setting | Values | Default | What it does |
+|---|---|---|---|
+| `openClosedApps` | `"ask"`, `"always"` | `"ask"` | Whether the agent asks you before the bridge opens a closed app or session ([When the other side is closed](#when-the-other-side-is-closed)) |
+| `autoReviews` | `"key-moments"`, `"every-turn"` | `"key-moments"` | Whether auto mode's agent asks for reviews at the moments that matter, or every turn is reviewed on its own |
+| `geminiWebSearch` | `"on"`, `"off"` | `"on"` | Whether a Gemini reviewer can search the web |
+| `codexWake` | `"auto"`, `"never"` | `"auto"` | Whether a message for a Codex chat wakes ChatGPT Desktop (`"never"` for the Codex CLI) |
+| `readChatsInReviewers` | `"allow"` | not set | Lets chats that review for another chat read your chats |
 
 ## Cleaning up the chats the bridge made
 

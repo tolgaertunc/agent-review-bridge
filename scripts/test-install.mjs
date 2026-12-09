@@ -8,6 +8,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { shellArg } from "../src/git.mjs";
+import { DEFAULTS } from "../src/config.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-install-"));
 const claudeDir = path.join(root, "claude");
@@ -33,7 +34,8 @@ const appConfig = { plugins: { other: { enabled: true } }, sidecars: { "other/x"
 fs.mkdirSync(path.join(appDir, "projects"), { recursive: true });
 fs.writeFileSync(path.join(appDir, "config.json"), JSON.stringify(appConfig));
 fs.writeFileSync(path.join(appDir, "projects", "mine.json"), JSON.stringify({ id: "mine", name: "agent-review-bridge/wake", note: { sidecarId: "agent-review-bridge/wake" } })); // looks like ours, isn't
-const env = { ...process.env, CLAUDE_CONFIG_DIR: claudeDir, CODEX_HOME: codexDir, AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR: appDir };
+const configDir = path.join(root, "config", "agent-review-bridge");
+const env = { ...process.env, CLAUDE_CONFIG_DIR: claudeDir, CODEX_HOME: codexDir, AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR: appDir, AGENT_REVIEW_BRIDGE_CONFIG_DIR: configDir };
 const install = (...a) => execFileSync(process.execPath, [path.resolve(import.meta.dirname, "install.mjs"), ...a], { env, encoding: "utf8" });
 const read = (f) => JSON.parse(fs.readFileSync(f, "utf8"));
 const ours = (h) => h.command.includes("hook.mjs");
@@ -74,6 +76,19 @@ const toml = fs.readFileSync(path.join(codexDir, "config.toml"), "utf8");
 assert.equal(toml.match(/>>> agent-review-bridge/g).length, 1);
 assert.match(toml, /default_tools_approval_mode = "approve"/);
 console.log("install ×2: one copy of each hook, other hooks kept, legacy Codex hook replaced, approvals set");
+
+// the bridge's own settings: made with the defaults where there are none,
+// and from then on the user's, even when they can't be read
+const settings = path.join(configDir, "config.json");
+assert.deepEqual(read(settings), DEFAULTS);
+const edited = '{ "autoReviews": "every-turn", "mine": 1 }';
+fs.writeFileSync(settings, edited);
+install();
+assert.equal(fs.readFileSync(settings, "utf8"), edited, "the user's settings aren't touched");
+fs.writeFileSync(settings, "{ not json");
+install();
+assert.equal(fs.readFileSync(settings, "utf8"), "{ not json", "nor a file that isn't valid JSON");
+console.log("config.json: written with the defaults once, then left as the user has it");
 
 // the Antigravity App: only when asked for, then kept up to date by every install
 const plugin = path.join(appDir, "plugins", "agent-review-bridge");
@@ -117,7 +132,21 @@ assert.deepEqual(claude, { permissions: { allow: ["Bash(ls:*)"] }, hooks: { Stop
 assert.deepEqual(codex, { hooks: { PreToolUse: [{ matcher: "Bash", hooks: [otherCodexHook] }] } });
 assert.equal(fs.readFileSync(path.join(codexDir, "config.toml"), "utf8").trim(), 'model = "x"');
 assert.ok(!fs.existsSync(cmdFile) && !fs.existsSync(skillDir), "the cleanup command goes too");
+assert.equal(fs.readFileSync(settings, "utf8"), "{ not json", "the user's settings stay");
 console.log("uninstall: only our entries removed");
+
+// with no folder named for them, the settings go where the bridge reads them:
+// %APPDATA% on Windows, else $XDG_CONFIG_HOME (or ~/.config)
+{
+  const base = path.join(root, "user-config");
+  const { AGENT_REVIEW_BRIDGE_CONFIG_DIR: _, ...plain } = env;
+  const where = { ...plain, ...(process.platform === "win32" ? { APPDATA: base } : { XDG_CONFIG_HOME: base }) };
+  const run = (...a) => execFileSync(process.execPath, [path.resolve(import.meta.dirname, "install.mjs"), ...a], { env: where, encoding: "utf8" });
+  run();
+  assert.deepEqual(read(path.join(base, "agent-review-bridge", "config.json")), DEFAULTS);
+  run("--uninstall");
+  console.log("config.json: in the bridge's own config folder when none is named");
+}
 
 // Windows volume without 8.3 names: the PowerShell call-operator form is
 // written instead, and it runs the hook

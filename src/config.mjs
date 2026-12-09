@@ -19,9 +19,10 @@ const ON_OFF = ["on", "off"];
 // does a message for a Codex thread wake ChatGPT Desktop ("never": for the
 // Codex CLI, whoever has the thread open runs it)
 const WAKE = ["auto", "never"];
-const DEFAULTS = { openClosedApps: "ask", autoReviews: "key-moments", geminiWebSearch: "on", codexWake: "auto" };
+export const DEFAULTS = { openClosedApps: "ask", autoReviews: "key-moments", geminiWebSearch: "on", codexWake: "auto" };
 
 export const configFile = () => path.join(configDir(), "config.json");
+const asText = (settings) => JSON.stringify(settings, null, 2) + "\n";
 
 // What the file holds: { raw, found } (raw {} with no file), or { raw: {},
 // error, kind } when it is there but unusable: kind "unreadable" (no access,
@@ -96,5 +97,21 @@ export function writeConfig(patch) {
   const { raw, error } = readRaw();
   if (error) throw new Error(`${configFile()} ${error}: nothing was changed; fix or remove the file first`);
   fs.mkdirSync(configDir(), { recursive: true });
-  fs.writeFileSync(configFile(), JSON.stringify({ ...raw, ...patch }, null, 2) + "\n");
+  fs.writeFileSync(configFile(), asText({ ...raw, ...patch }));
+}
+
+// The file a new install starts with: the defaults written out, so the user
+// sees what can be set and where. Only when there is none: a file that is
+// there is the user's, even one that can't be read, and stays as it is.
+// true when it was made now.
+export function createConfig() {
+  fs.mkdirSync(configDir(), { recursive: true });
+  try {
+    // (in one step: made only if nothing is there, whatever runs meanwhile)
+    fs.writeFileSync(configFile(), asText(DEFAULTS), { flag: "wx" });
+    return true;
+  } catch (e) {
+    if (e.code === "EEXIST") return false;
+    throw e;
+  }
 }

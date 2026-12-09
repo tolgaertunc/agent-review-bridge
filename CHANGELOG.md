@@ -12,6 +12,7 @@ There are no tagged releases yet; the history below is by pull request on `main`
 - A cleanup command (`/agent-review-bridge-cleanup`, a skill in ChatGPT) deletes the chats the bridge made, after showing them and only on the user's answer: ChatGPT threads, the headless Gemini reviewer's conversations and Gemini chats in the Antigravity App. Chats the user brought in, renamed or forked are never touched, nor any in use.
 - A chat waiting for your approval is told with the warning alone on the first line of the agent's reply, starting with ❗❗❗.
 - Every approval wait is told, not only the first in a review request: a reviewer that asks again in the same request no longer waits unnoticed.
+- The installer writes the bridge's `config.json` with the default settings when there is none, so a first install shows what can be set and where. A file that is there is never changed, and uninstalling keeps it. The README lists every setting.
 
 ## 2026-11-30: several reviewers and busy Claude sessions (#27, #31)
 
