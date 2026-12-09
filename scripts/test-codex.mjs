@@ -2,7 +2,7 @@
 // app-server's model/list (the real app is never used).
 
 import assert from "node:assert/strict";
-import { pickModel, createThreadOn, queueOn, ModelChoiceError } from "../src/codex.mjs";
+import { pickModel, createThreadOn, setPermissionsOn, ModelChoiceError } from "../src/codex.mjs";
 
 const efforts = (...e) => e.map((reasoningEffort) => ({ reasoningEffort }));
 const MODELS = [
@@ -122,38 +122,38 @@ const create = (s, args) => createThreadOn(s, { name: "x", seed: "y", permission
   console.log("codex 11 new thread: started with its sandbox and approvals");
 }
 
-// 12 a message: the thread's settings first (a chat the bridge made), then the
-// queue; settings refused, nothing is queued; none given, none set
+// 12 a chat's settings before a message, in a session of their own: its queue
+// looked at, the chat loaded with them and let go; with something queued it
+// isn't loaded at all (it could run it here); refused, the error says so
 {
-  const update = { sandboxPolicy: { type: "readOnly" }, approvalPolicy: "on-request", approvalsReviewer: "user" };
+  const permissions = { sandbox: "read-only", approvalPolicy: "on-request", approvalsReviewer: "user" };
   const methods = (s) => s.calls.map((c) => c.method);
-  const queueing = (fail) => {
+  const session = ({ queued = [], resumeFails = false } = {}) => {
     const s = server();
     const rpc = s.rpc;
     s.rpc = async (method, params) => {
-      if (method === "thread/settings/update" && fail) {
+      if (method === "thread/queue/list") {
         s.calls.push({ method, params });
-        throw rpcError(-32600, "unknown field `sandboxPolicy`");
+        return { data: queued };
       }
-      if (method === "thread/queue/add") {
+      if (method === "thread/resume" && resumeFails) {
         s.calls.push({ method, params });
-        return { queuedSubmission: { id: "q1" } };
+        throw rpcError(-32600, "unknown field `approvalsReviewer`");
       }
       return rpc(method, params);
     };
     return s;
   };
-  const ok = queueing(false);
-  assert.equal(await queueOn(ok, "T1", "Review.", { clientId: "c1", permissions: update }), "q1");
-  assert.deepEqual(methods(ok), ["thread/settings/update", "thread/queue/add"]);
-  assert.deepEqual(ok.calls[0].params, { threadId: "T1", ...update });
-  const refusedSettings = queueing(true);
-  await assert.rejects(queueOn(refusedSettings, "T1", "Review.", { clientId: "c2", permissions: update }), /^Error: not sent: the chat's sandbox and approvals .*: unknown field `sandboxPolicy`$/);
-  assert.deepEqual(methods(refusedSettings), ["thread/settings/update"], "nothing queued");
-  const mine = queueing(false);
-  await queueOn(mine, "T2", "Review.", { clientId: "c3" });
-  assert.deepEqual(methods(mine), ["thread/queue/add"], "a chat of the user's: its settings aren't touched");
-  console.log("codex 12 message: settings set before queueing; refused, nothing queued; none given, none set");
+  const ok = session();
+  await setPermissionsOn(ok, "T1", permissions);
+  assert.deepEqual(methods(ok), ["thread/queue/list", "thread/resume", "thread/unsubscribe"]);
+  assert.deepEqual(ok.calls[1].params, { threadId: "T1", excludeTurns: true, ...permissions });
+  const busy = session({ queued: [{ id: "q0" }] });
+  await assert.rejects(setPermissionsOn(busy, "T1", permissions), (e) => /^not sent: the chat's sandbox and approvals .*: the chat still has 1 message\(s\) queued/.test(e.message) && e.queued === 1);
+  assert.deepEqual(methods(busy), ["thread/queue/list"], "not loaded with something queued");
+  const refusedSettings = session({ resumeFails: true });
+  await assert.rejects(setPermissionsOn(refusedSettings, "T1", permissions), /^Error: not sent: the chat's sandbox and approvals .*: unknown field `approvalsReviewer`$/);
+  console.log("codex 12 settings before a message: own session, queue looked at, loaded with them and let go; not with something queued; refused, said");
 }
 
 console.log("codex: all passed");

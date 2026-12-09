@@ -182,7 +182,7 @@ export function createThread(args, opts) {
 }
 
 // (on a given app-server session, so tests can stand one in)
-// (`permissions`: its sandbox and approvals, codexPermissions().start)
+// (`permissions`: its sandbox and approvals, codexPermissions())
 export async function createThreadOn(s, { model, effort, cwd, name, seed, permissions, onCreated }) {
   if (model) model = pickModel(await listModels(s), model, effort);
   const r = await s.rpc("thread/start", {
@@ -204,27 +204,47 @@ export async function createThreadOn(s, { model, effort, cwd, name, seed, permis
 // comes back on the turn's user message, so the turn can be found later.
 // `wanted()`, asked once the app-server is up and right before queueing:
 // false sends nothing (the prompt was called off meanwhile). Once queued, it
-// is sent: it can't be called back. `permissions` (codexPermissions().update,
-// for a chat the bridge made) are set first; if they can't be, nothing is
-// sent, rather than the prompt running with whatever the chat had.
-export async function sendToThread(threadId, prompt, { wake = true, clientId = crypto.randomUUID(), wanted, permissions, ...opts } = {}) {
-  const queued = await withServer((s) => queueOn(s, threadId, prompt, { clientId, wanted, permissions }), opts);
+// is sent: it can't be called back.
+export async function sendToThread(threadId, prompt, { wake = true, clientId = crypto.randomUUID(), wanted, ...opts } = {}) {
+  const queued = await withServer(async (s) => {
+    if (wanted && !wanted()) throw new Error(NOT_WANTED);
+    const r = await s.rpc("thread/queue/add", { threadId, input: [{ type: "text", text: prompt }], clientUserMessageId: clientId });
+    return r.queuedSubmission.id;
+  }, opts);
   if (wake) openUrl(`codex://threads/wake/${threadId}`);
   return { queued, clientId };
 }
 
+// A chat's sandbox and approvals (codexPermissions()), set before a message
+// to a chat the bridge made, in a session of its own: the chat is loaded with
+// them (thread/resume) and let go again, and the session that queues the
+// message (sendToThread) never has it loaded (see the top of this file). Not
+// while the chat's queue holds anything: loaded here, the chat could run it
+// itself. Then ChatGPT Desktop is woken to run what's queued, if this
+// delivery may wake it (`wake`, see codexWakes). Throws NOT_SET's error when
+// they can't be set.
+export async function setPermissions(threadId, permissions, { wake = false, ...opts } = {}) {
+  try {
+    await withServer((s) => setPermissionsOn(s, threadId, permissions), opts);
+  } catch (e) {
+    if (!e.queued) throw e;
+    if (wake) openUrl(`codex://threads/wake/${threadId}`);
+    throw new Error(`${e.message}; ${wake ? "ChatGPT Desktop was woken to run them" : "they run once this chat is open in ChatGPT Desktop or the Codex CLI"}`);
+  }
+}
+
 // (on a given app-server session, so tests can stand one in)
-export async function queueOn(s, threadId, prompt, { clientId, wanted, permissions }) {
-  if (permissions)
-    try {
-      await s.rpc("thread/settings/update", { threadId, ...permissions });
-    } catch (e) {
-      throw new Error(`${NOT_SET}: ${e.message || e}`);
-    }
-  // (after the settings: right before queueing)
-  if (wanted && !wanted()) throw new Error(NOT_WANTED);
-  const r = await s.rpc("thread/queue/add", { threadId, input: [{ type: "text", text: prompt }], clientUserMessageId: clientId });
-  return r.queuedSubmission.id;
+export async function setPermissionsOn(s, threadId, permissions) {
+  let queued = 0;
+  try {
+    queued = (await s.rpc("thread/queue/list", { threadId }))?.data?.length ?? 0;
+    if (queued) throw new Error(`the chat still has ${queued} message(s) queued, which loading it here could run`);
+    await s.rpc("thread/resume", { threadId, excludeTurns: true, ...permissions });
+  } catch (e) {
+    throw Object.assign(new Error(`${NOT_SET}: ${e.message || e}`), { queued });
+  }
+  // (the session ends right after, which lets it go too)
+  await s.rpc("thread/unsubscribe", { threadId }).catch(() => {});
 }
 
 // what a send called off before it was queued fails with
