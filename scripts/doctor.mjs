@@ -70,6 +70,17 @@ const config = readConfig();
       : { never: "ChatGPT Desktop is never woken; whoever has a Codex chat open runs its messages (never)", auto: "messages for Codex wake ChatGPT Desktop (auto)" }[config.codexWake];
   if (wake) ok(A, "Codex wake", wake);
   else warn(A, "Codex wake", "unknown until config.json is fixed: messages for ChatGPT chats wait meanwhile", CONFIG_FIX[config.errorKind] ?? SET_WAKE);
+  // the ChatGPT chats the bridge makes: their sandbox and who answers their approval requests
+  const SANDBOX = {
+    "read-only": "read-only (read-only)",
+    "workspace-write": "can write in their folder and temporary folders, no network (workspace-write)",
+    "danger-full-access": "no sandbox: can write anywhere and use the network (danger-full-access)",
+  };
+  const APPROVALS = { user: "you approve their requests (user)", auto: "ChatGPT's own reviewer approves their requests for you (auto)" };
+  const reviewers = `${SANDBOX[config.codexSandbox]}; ${APPROVALS[config.codexApprovals]}`;
+  if (config.error) warn(A, "Codex reviewer chats", "unknown while config.json can't be read", "A running bridge keeps the settings it last read; a new one uses read-only and asks you.");
+  else if (config.codexSandbox === "danger-full-access") warn(A, "Codex reviewer chats", reviewers, 'They are told not to change your project, but nothing stops them; set "codexSandbox" to "read-only" to have the sandbox stop them.');
+  else ok(A, "Codex reviewer chats", reviewers);
 }
 
 // ------------------------------------------------------------------ broker

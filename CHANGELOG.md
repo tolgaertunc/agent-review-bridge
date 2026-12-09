@@ -13,6 +13,7 @@ There are no tagged releases yet; the history below is by pull request on `main`
 - A chat waiting for your approval is told with the warning alone on the first line of the agent's reply, starting with ❗❗❗.
 - Every approval wait is told, not only the first in a review request: a reviewer that asks again in the same request no longer waits unnoticed.
 - The installer writes the bridge's `config.json` with the default settings when there is none, so a first install shows what can be set and where. A file that is there is never changed, and uninstalling keeps it. The README lists every setting.
+- Two settings for the ChatGPT chats the bridge makes: `codexSandbox` (`read-only` by default, `workspace-write` or `danger-full-access`) and `codexApprovals` (`user` by default, or `auto`: ChatGPT's own approval reviewer answers their requests). They are set when a chat is made and again before each message to it, since ChatGPT Desktop could switch such a chat to writing in its folder. If ChatGPT refuses them, the message isn't sent. A chat of the user's keeps its own settings.
 
 ## 2026-11-30: several reviewers and busy Claude sessions (#27, #31)
 

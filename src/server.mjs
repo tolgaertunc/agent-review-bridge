@@ -23,7 +23,7 @@ import { pathInfo, fingerprint } from "./git.mjs";
 import { AUTO_RULES, AUTO_RULES_EVERY, reviewerOf } from "./auto.mjs";
 import { HEADLESS, pickModel, headlessBin, patchDir } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
-import { readConfig, writeConfig, wakeUnknown, wakeHere } from "./config.mjs";
+import { readConfig, writeConfig, wakeUnknown, wakeHere, codexPermissions } from "./config.mjs";
 import { CHAT_ID, transcriptOf } from "./antigravity.mjs";
 import { askForChat, madeIn, isMade } from "./appchats.mjs";
 import { remember, lastPrompt, isRecorded, CLEANUP_COMMAND } from "./made.mjs";
@@ -256,10 +256,13 @@ export const threadName = (name) => (name.startsWith(THREAD_PREFIX) ? name : THR
 const modelKey = (m) => String(m ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
 const sameModel = (a, b) => modelKey(a) === modelKey(b);
 
-// A new ChatGPT thread, read-only: it reviews, it doesn't touch the project.
+// A new ChatGPT thread: it reviews, it doesn't touch the project. Its sandbox
+// and approvals are the user's codexSandbox and codexApprovals (read-only and
+// the user by default), set again before each message (see dispatch).
 // It works in `cwd` (the calling chat's folder, else this server's), which
 // the result gives back as the folder the Codex CLI resumes it in.
 async function newThread({ model, effort, name, seed, cwd = process.cwd(), project }) {
+  const permissions = codexPermissions().start;
   // tests: the chats that would be made are listed in <data dir>/fake-threads.json
   // (=fail: ChatGPT can't be reached)
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
@@ -279,7 +282,7 @@ async function newThread({ model, effort, name, seed, cwd = process.cwd(), proje
       // none yet
     }
     const threadId = `gpt-new-${made.length + 1}`;
-    made.push({ threadId, model: model ?? null, effort: effort ?? null, name: threadName(name) });
+    made.push({ threadId, model: model ?? null, effort: effort ?? null, name: threadName(name), permissions });
     fs.writeFileSync(file, JSON.stringify(made));
     await call("reviewer_chat", { endpoint: { app: "openai", id: threadId } });
     remember("codex", threadId, { name: threadName(name), project });
@@ -287,7 +290,7 @@ async function newThread({ model, effort, name, seed, cwd = process.cwd(), proje
   }
   const { createThread, ModelChoiceError } = await import("./codex.mjs");
   try {
-    const t = { ...(await createThread({ model, effort, name: threadName(name), seed, sandbox: "read-only", cwd, onCreated: (id) => remember("codex", id, { name: threadName(name), project }) })), cwd };
+    const t = { ...(await createThread({ model, effort, name: threadName(name), seed, permissions, cwd, onCreated: (id) => remember("codex", id, { name: threadName(name), project }) })), cwd };
     await call("reviewer_chat", { endpoint: { app: "openai", id: t.threadId } });
     return t;
   } catch (e) {

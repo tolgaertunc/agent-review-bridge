@@ -15,6 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { findCodexCli, openUrl, dataDir, codexHome, commandOf } from "./platform.mjs";
 import { assemble, normalizeName, inFolder } from "./readchat.mjs";
+import { NOT_SET } from "./config.mjs";
 
 // No call waits for ever: an app-server that doesn't answer is given up on
 const RPC_MS = 60_000;
@@ -181,12 +182,13 @@ export function createThread(args, opts) {
 }
 
 // (on a given app-server session, so tests can stand one in)
-export async function createThreadOn(s, { model, effort, cwd, name, seed, sandbox, onCreated }) {
+// (`permissions`: its sandbox and approvals, codexPermissions().start)
+export async function createThreadOn(s, { model, effort, cwd, name, seed, permissions, onCreated }) {
   if (model) model = pickModel(await listModels(s), model, effort);
   const r = await s.rpc("thread/start", {
     model: model ?? null,
     cwd: cwd ?? process.cwd(),
-    sandbox: sandbox ?? null,
+    ...permissions,
     ...(effort && { config: { model_reasoning_effort: effort } }),
   });
   const threadId = r.thread.id;
@@ -202,15 +204,27 @@ export async function createThreadOn(s, { model, effort, cwd, name, seed, sandbo
 // comes back on the turn's user message, so the turn can be found later.
 // `wanted()`, asked once the app-server is up and right before queueing:
 // false sends nothing (the prompt was called off meanwhile). Once queued, it
-// is sent: it can't be called back.
-export async function sendToThread(threadId, prompt, { wake = true, clientId = crypto.randomUUID(), wanted, ...opts } = {}) {
-  const queued = await withServer(async (s) => {
-    if (wanted && !wanted()) throw new Error(NOT_WANTED);
-    const r = await s.rpc("thread/queue/add", { threadId, input: [{ type: "text", text: prompt }], clientUserMessageId: clientId });
-    return r.queuedSubmission.id;
-  }, opts);
+// is sent: it can't be called back. `permissions` (codexPermissions().update,
+// for a chat the bridge made) are set first; if they can't be, nothing is
+// sent, rather than the prompt running with whatever the chat had.
+export async function sendToThread(threadId, prompt, { wake = true, clientId = crypto.randomUUID(), wanted, permissions, ...opts } = {}) {
+  const queued = await withServer((s) => queueOn(s, threadId, prompt, { clientId, wanted, permissions }), opts);
   if (wake) openUrl(`codex://threads/wake/${threadId}`);
   return { queued, clientId };
+}
+
+// (on a given app-server session, so tests can stand one in)
+export async function queueOn(s, threadId, prompt, { clientId, wanted, permissions }) {
+  if (permissions)
+    try {
+      await s.rpc("thread/settings/update", { threadId, ...permissions });
+    } catch (e) {
+      throw new Error(`${NOT_SET}: ${e.message || e}`);
+    }
+  // (after the settings: right before queueing)
+  if (wanted && !wanted()) throw new Error(NOT_WANTED);
+  const r = await s.rpc("thread/queue/add", { threadId, input: [{ type: "text", text: prompt }], clientUserMessageId: clientId });
+  return r.queuedSubmission.id;
 }
 
 // what a send called off before it was queued fails with

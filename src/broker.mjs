@@ -21,13 +21,13 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dataDir, openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf } from "./platform.mjs";
 import { autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
-import { readConfig, wakeUnknown, wakeHere } from "./config.mjs";
+import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET } from "./config.mjs";
 import { MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
 import { minimalTurnRequest } from "./request.mjs";
 import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, headlessBin } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { messageKey } from "./antigravity.mjs";
-import { remember } from "./made.mjs";
+import { remember, isRecorded } from "./made.mjs";
 
 export { MAX_TEXT, REVIEWER_ROLE };
 
@@ -521,8 +521,10 @@ export const codexWakes = (wake = readConfig().codexWake) => wakeHere(wake) === 
 
 // `wanted()`: still to be sent? Asked right before it is queued (a delivery
 // can take seconds to get there): a prompt called off meanwhile isn't sent.
-// `wake` is the attempt's own choice (see codexWakes).
-async function deliverToCodex(threadId, text, { clientId, wake }, wanted) {
+// `wake` is the attempt's own choice (see codexWakes). `permissions`: the
+// sandbox and approvals set first, for a chat the bridge made (none for a
+// chat of the user's: its own stay); if they can't be set, nothing is sent.
+async function deliverToCodex(threadId, text, { clientId, wake }, wanted, permissions) {
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "fail") throw new Error("ChatGPT Desktop not reachable (test)");
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "slow") await new Promise((r) => setTimeout(r, 1500));
@@ -534,6 +536,12 @@ async function deliverToCodex(threadId, text, { clientId, wake }, wanted) {
     }
     // (deliverDelay: the app-server takes that long to come up)
     if (f.deliverDelay) await new Promise((r) => setTimeout(r, f.deliverDelay));
+    // (settingsFail: ChatGPT refuses the chat's settings)
+    if (permissions && f.settingsFail) {
+      logEvent({ op: "fake-codex-settings", threadId, permissions, ok: false });
+      throw new Error(`${NOT_SET}: ${f.settingsFail}`);
+    }
+    if (permissions) logEvent({ op: "fake-codex-settings", threadId, permissions, ok: true });
     if (wanted && !wanted()) throw new Error("not sent: called off before it was queued");
     logEvent({ op: "fake-codex-deliver", threadId, text, clientId, wake });
     if (f.deliverHang) await new Promise(() => {});
@@ -544,7 +552,7 @@ async function deliverToCodex(threadId, text, { clientId, wake }, wanted) {
     return;
   }
   const { sendToThread } = await import("./codex.mjs");
-  await sendToThread(threadId, text, { clientId, wake, deadlineMs: 60_000, wanted });
+  await sendToThread(threadId, text, { clientId, wake, deadlineMs: 60_000, wanted, permissions });
 }
 
 // The prompts whose fate the bridge follows: a review's request (its
@@ -1001,8 +1009,12 @@ class BrokerState {
       // a late one from an earlier attempt can't undo what the thread confirmed
       const { attempt } = m.dispatch;
       const current = () => !this.retired && m.dispatch.attempt === attempt && m.dispatch.state === "sending";
+      // a chat the bridge made gets the user's codexSandbox and codexApprovals
+      // again first, in case ChatGPT Desktop changed them meanwhile; a chat of
+      // the user's keeps its own
+      const permissions = isRecorded("codex", m.toEndpoint.id) ? codexPermissions(cfg).update : null;
       // (called off meanwhile, as when auto mode is turned off: not queued at all)
-      deliverToCodex(m.toEndpoint.id, inlineText(m), m.dispatch, current).then(
+      deliverToCodex(m.toEndpoint.id, inlineText(m), m.dispatch, current, permissions).then(
         () => {
           if (!current()) return;
           m.dispatch = { ...m.dispatch, state: "sent", at: Date.now() };

@@ -10,7 +10,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-config-"));
 process.env.AGENT_REVIEW_BRIDGE_CONFIG_DIR = dir;
-const { readConfig, writeConfig, configFile, wakeHere } = await import("../src/config.mjs");
+const { readConfig, writeConfig, configFile, wakeHere, codexPermissions } = await import("../src/config.mjs");
 const put = (text) => fs.writeFileSync(configFile(), text);
 
 try {
@@ -68,6 +68,28 @@ try {
   assert.equal(c.openClosedApps, "always");
   assert.equal(c.error, undefined);
   console.log("2c a byte order mark is fine; a user's own \"error\" key isn't taken for a read error");
+
+  // 2d the ChatGPT chats the bridge makes: read-only and the user approving by
+  // default and for anything else; each value as ChatGPT's app-server takes it,
+  // with the approval policy always given
+  for (const [file, sandbox, approvals] of [
+    [{}, "read-only", "user"],
+    [{ codexSandbox: "workspace-write", codexApprovals: "auto" }, "workspace-write", "auto"],
+    [{ codexSandbox: "danger-full-access", codexApprovals: "user" }, "danger-full-access", "user"],
+    [{ codexSandbox: "write", codexApprovals: true }, "read-only", "user"],
+  ]) {
+    put(JSON.stringify(file));
+    c = readConfig();
+    assert.deepEqual([c.codexSandbox, c.codexApprovals], [sandbox, approvals], JSON.stringify(file));
+  }
+  const reviewer = { user: "user", auto: "auto_review" };
+  for (const [sandbox, policy] of [["read-only", "readOnly"], ["workspace-write", "workspaceWrite"], ["danger-full-access", "dangerFullAccess"]])
+    for (const approvals of ["user", "auto"])
+      assert.deepEqual(codexPermissions({ codexSandbox: sandbox, codexApprovals: approvals }), {
+        start: { sandbox, approvalPolicy: "on-request", approvalsReviewer: reviewer[approvals] },
+        update: { sandboxPolicy: { type: policy }, approvalPolicy: "on-request", approvalsReviewer: reviewer[approvals] },
+      });
+  console.log("2d codexSandbox and codexApprovals: read-only and the user unless set to a known value; each as the app-server takes it");
 
   // 3 broken after a good read: the settings last read stay, not the defaults
   put(JSON.stringify({ openClosedApps: "always" }));
@@ -241,6 +263,63 @@ try {
       second?.p.kill();
     }
     console.log("6 noWake: auto mode's review decided with \"never\" isn't woken after a change to \"auto\"; a server's noWake op isn't (the next op is); a send taken over keeps it");
+  }
+
+  // 7 before each message to a ChatGPT chat the bridge made, its sandbox and
+  // approvals are set again from config.json (read then); a chat of the
+  // user's gets none; and if they can't be set, the message isn't sent with
+  // whatever the chat had, and whoever waits is told why
+  {
+    const data7 = path.join(dir, "broker7");
+    const cfgDir = path.join(data7, "config");
+    fs.mkdirSync(cfgDir, { recursive: true });
+    const cfg7 = path.join(cfgDir, "config.json");
+    // "gm" is on record as made by the bridge; "gu" is the user's own
+    fs.mkdirSync(path.join(data7, "made", "codex"), { recursive: true });
+    fs.writeFileSync(path.join(data7, "made", "codex", "gm.json"), JSON.stringify({ id: "gm" }));
+    const env7 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: data7, AGENT_REVIEW_BRIDGE_CONFIG_DIR: cfgDir, AGENT_REVIEW_BRIDGE_PORT: "7491", AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1" };
+    const events7 = () => {
+      try {
+        return fs.readFileSync(path.join(data7, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      } catch {
+        return [];
+      }
+    };
+    const st7 = () => JSON.parse(fs.readFileSync(path.join(data7, "state.json"), "utf8"));
+    const until7 = async (fn, what) => {
+      for (let i = 0; i < 300; i++) {
+        const v = fn();
+        if (v) return v;
+        await sleep(100);
+      }
+      throw new Error(`timed out waiting for ${what}`);
+    };
+    const brokerUrl7 = JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href);
+    const review = (to, request) => `await b.call("link_create", { primary: { app: "claude", id: "c-${to}-${request.length}" }, advisor: { app: "openai", id: "${to}" }, request: "${request}" });`;
+    fs.writeFileSync(cfg7, JSON.stringify({ codexWake: "never", codexSandbox: "workspace-write", codexApprovals: "auto" }));
+    const owner7 = spawn(process.execPath, ["--input-type=module", "-e", `const b = await import(${brokerUrl7}); ${review("gm", "Made.")} ${review("gu", "Mine.")} console.log("ready"); process.stdin.on("data", (d) => eval("(async () => {" + String(d) + "})()"));`], { env: env7 });
+    try {
+      await new Promise((r, j) => (owner7.stdout.once("data", r), owner7.once("exit", () => j(new Error("the broker exited")))));
+      const deliveredTo = (id, text) => events7().find((e) => e.op === "fake-codex-deliver" && e.threadId === id && e.text.includes(text));
+      await until7(() => deliveredTo("gm", "Made.") && deliveredTo("gu", "Mine."), "both reviews");
+      const set = events7().filter((e) => e.op === "fake-codex-settings");
+      assert.deepEqual(set.map((e) => [e.threadId, e.ok, e.permissions]), [["gm", true, { sandboxPolicy: { type: "workspaceWrite" }, approvalPolicy: "on-request", approvalsReviewer: "auto_review" }]], "only the chat the bridge made, with config.json's settings");
+      const all = events7();
+      const at = (fn) => all.findIndex(fn);
+      assert.ok(at((e) => e.op === "fake-codex-settings") < at((e) => e.op === "fake-codex-deliver" && e.threadId === "gm"), "set before the message is queued");
+      // back to read-only, and ChatGPT refuses it: nothing is sent
+      fs.writeFileSync(cfg7, JSON.stringify({ codexWake: "never" }));
+      fs.writeFileSync(path.join(data7, "fake-codex.json"), JSON.stringify({ settingsFail: "refused (test)" }));
+      owner7.stdin.write(review("gm", "Narrowed."));
+      const failed = await until7(() => st7().messages.find((m) => m.toEndpoint?.id === "gm" && m.dispatch?.state === "error"), "the refused one to fail");
+      assert.match(failed.dispatch.error, /^not sent: the chat's sandbox and approvals \(codexSandbox, codexApprovals in config\.json\) couldn't be set: refused \(test\)/);
+      assert.ok(!deliveredTo("gm", "Narrowed."), "not queued with the permissions the chat had");
+      assert.deepEqual(events7().filter((e) => e.op === "fake-codex-settings").at(-1).permissions.sandboxPolicy, { type: "readOnly" }, "read-only, read when it was sent");
+      assert.equal(st7().links[failed.linkId].decision, "failed", "the review failed, so whoever waits is told");
+    } finally {
+      owner7.kill();
+    }
+    console.log("7 codexSandbox and codexApprovals: set before each message to a chat the bridge made, none for the user's; refused, the message isn't sent and the review fails with why");
   }
 } finally {
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });

@@ -19,7 +19,14 @@ const ON_OFF = ["on", "off"];
 // does a message for a Codex thread wake ChatGPT Desktop ("never": for the
 // Codex CLI, whoever has the thread open runs it)
 const WAKE = ["auto", "never"];
-export const DEFAULTS = { openClosedApps: "ask", autoReviews: "key-moments", geminiWebSearch: "on", codexWake: "auto" };
+// the sandbox of a ChatGPT chat the bridge makes, by its name in codexSandbox
+// and as ChatGPT's app-server names it in a thread's settings
+const SANDBOX_POLICY = { "read-only": "readOnly", "workspace-write": "workspaceWrite", "danger-full-access": "dangerFullAccess" };
+// who answers that chat's approval requests: the user, or ChatGPT's own
+// approval reviewer ("approve for me")
+const APPROVALS = { user: "user", auto: "auto_review" };
+export const DEFAULTS = { openClosedApps: "ask", autoReviews: "key-moments", geminiWebSearch: "on", codexWake: "auto", codexSandbox: "read-only", codexApprovals: "user" };
+const oneOf = (value, allowed, key) => (allowed.includes(value) ? value : DEFAULTS[key]);
 
 export const configFile = () => path.join(configDir(), "config.json");
 const asText = (settings) => JSON.stringify(settings, null, 2) + "\n";
@@ -80,8 +87,10 @@ export function readConfig() {
   const { error: _, ...settings } = raw;
   return {
     ...settings,
-    openClosedApps: OPEN.includes(raw.openClosedApps) ? raw.openClosedApps : DEFAULTS.openClosedApps,
-    autoReviews: AUTO_REVIEWS.includes(raw.autoReviews) ? raw.autoReviews : DEFAULTS.autoReviews,
+    openClosedApps: oneOf(raw.openClosedApps, OPEN, "openClosedApps"),
+    autoReviews: oneOf(raw.autoReviews, AUTO_REVIEWS, "autoReviews"),
+    codexSandbox: oneOf(raw.codexSandbox, Object.keys(SANDBOX_POLICY), "codexSandbox"),
+    codexApprovals: oneOf(raw.codexApprovals, Object.keys(APPROVALS), "codexApprovals"),
     // (false means off too: taking it for an invalid value would turn it on)
     geminiWebSearch: raw.geminiWebSearch === false ? "off" : ON_OFF.includes(raw.geminiWebSearch) ? raw.geminiWebSearch : DEFAULTS.geminiWebSearch,
     codexWake: lastWake,
@@ -90,6 +99,18 @@ export function readConfig() {
     ...(problem && { error: `${configFile()} ${problem}; ${kept.join(", and ")} until it's fixed`, errorKind: kind ?? "codexWake" }),
   };
 }
+
+// What codexSandbox and codexApprovals ask of a ChatGPT chat the bridge made,
+// as ChatGPT's app-server takes them: when the chat is made (`start`), and
+// before each message to it (`update`), since ChatGPT Desktop may change a
+// chat's sandbox meanwhile. The approval policy is always given, so one the
+// chat would otherwise take from the app (as "never") doesn't hold.
+export function codexPermissions({ codexSandbox, codexApprovals } = readConfig()) {
+  const approvals = { approvalPolicy: "on-request", approvalsReviewer: APPROVALS[codexApprovals] };
+  return { start: { sandbox: codexSandbox, ...approvals }, update: { sandboxPolicy: { type: SANDBOX_POLICY[codexSandbox] }, ...approvals } };
+}
+// what a message fails with when they couldn't be set before it
+export const NOT_SET = "not sent: the chat's sandbox and approvals (codexSandbox, codexApprovals in config.json) couldn't be set";
 
 // Keeps whatever else the user put in the file; refuses to replace a file it
 // can't read

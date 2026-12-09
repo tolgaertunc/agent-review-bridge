@@ -2,7 +2,7 @@
 // app-server's model/list (the real app is never used).
 
 import assert from "node:assert/strict";
-import { pickModel, createThreadOn, ModelChoiceError } from "../src/codex.mjs";
+import { pickModel, createThreadOn, queueOn, ModelChoiceError } from "../src/codex.mjs";
 
 const efforts = (...e) => e.map((reasoningEffort) => ({ reasoningEffort }));
 const MODELS = [
@@ -66,7 +66,7 @@ function server(...pages) {
   };
 }
 const rpcError = (code, message) => Object.assign(new Error(message), { code });
-const create = (s, args) => createThreadOn(s, { name: "x", seed: "y", sandbox: "read-only", ...args });
+const create = (s, args) => createThreadOn(s, { name: "x", seed: "y", permissions: { sandbox: "read-only" }, ...args });
 
 // 7 through the session: a picker name starts the thread with the id; an
 // unknown one starts nothing
@@ -111,6 +111,49 @@ const create = (s, args) => createThreadOn(s, { name: "x", seed: "y", sandbox: "
   await create(s, { effort: "high" });
   assert.ok(!s.calls.some((c) => c.method === "model/list"));
   console.log("codex 10 no model: list not read");
+}
+
+// 11 a new thread starts with the sandbox and approvals given, as given
+{
+  const s = server();
+  const permissions = { sandbox: "workspace-write", approvalPolicy: "on-request", approvalsReviewer: "auto_review" };
+  await create(s, { permissions });
+  assert.deepEqual(s.started()[0].params, { model: null, cwd: process.cwd(), ...permissions });
+  console.log("codex 11 new thread: started with its sandbox and approvals");
+}
+
+// 12 a message: the thread's settings first (a chat the bridge made), then the
+// queue; settings refused, nothing is queued; none given, none set
+{
+  const update = { sandboxPolicy: { type: "readOnly" }, approvalPolicy: "on-request", approvalsReviewer: "user" };
+  const methods = (s) => s.calls.map((c) => c.method);
+  const queueing = (fail) => {
+    const s = server();
+    const rpc = s.rpc;
+    s.rpc = async (method, params) => {
+      if (method === "thread/settings/update" && fail) {
+        s.calls.push({ method, params });
+        throw rpcError(-32600, "unknown field `sandboxPolicy`");
+      }
+      if (method === "thread/queue/add") {
+        s.calls.push({ method, params });
+        return { queuedSubmission: { id: "q1" } };
+      }
+      return rpc(method, params);
+    };
+    return s;
+  };
+  const ok = queueing(false);
+  assert.equal(await queueOn(ok, "T1", "Review.", { clientId: "c1", permissions: update }), "q1");
+  assert.deepEqual(methods(ok), ["thread/settings/update", "thread/queue/add"]);
+  assert.deepEqual(ok.calls[0].params, { threadId: "T1", ...update });
+  const refusedSettings = queueing(true);
+  await assert.rejects(queueOn(refusedSettings, "T1", "Review.", { clientId: "c2", permissions: update }), /^Error: not sent: the chat's sandbox and approvals .*: unknown field `sandboxPolicy`$/);
+  assert.deepEqual(methods(refusedSettings), ["thread/settings/update"], "nothing queued");
+  const mine = queueing(false);
+  await queueOn(mine, "T2", "Review.", { clientId: "c3" });
+  assert.deepEqual(methods(mine), ["thread/queue/add"], "a chat of the user's: its settings aren't touched");
+  console.log("codex 12 message: settings set before queueing; refused, nothing queued; none given, none set");
 }
 
 console.log("codex: all passed");
