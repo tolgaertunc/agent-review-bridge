@@ -12,7 +12,7 @@ import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerFile, C
 import { readRules, MAX_RULES } from "../src/rules.mjs";
 import { readConfig, wakeHere } from "../src/config.mjs";
 import { autoKey } from "../src/auto.mjs";
-import { IS_WIN, rulesFile, claudeConfigDir, codexHome, findClaudeCli, locateCodexCli, onPath, antigravityConfigDir, antigravityPlugin, desktopHostOf } from "../src/platform.mjs";
+import { IS_WIN, POWERSHELL, rulesFile, claudeConfigDir, codexHome, findClaudeCli, locateCodexCli, onPath, antigravityConfigDir, antigravityPlugin, desktopHostOf } from "../src/platform.mjs";
 import { PLUGIN, SIDECAR } from "../src/antigravity.mjs";
 import { HEADLESS, commandOf } from "../src/headless.mjs";
 
@@ -148,7 +148,7 @@ function checkCommand(A, label, cmd) {
 // Runs a hook command line with an empty hook input (no session: exits at once)
 function runs(cmd, shell) {
   const r = IS_WIN && shell === "powershell"
-    ? spawnSync("powershell.exe", ["-NoProfile", "-Command", `'{}' | ${cmd}; exit $LASTEXITCODE`], { encoding: "utf8", timeout: 15_000 })
+    ? spawnSync(POWERSHELL, ["-NoProfile", "-Command", `'{}' | ${cmd}; exit $LASTEXITCODE`], { encoding: "utf8", timeout: 15_000 })
     : spawnSync(cmd, { shell: true, input: "{}", encoding: "utf8", timeout: 15_000 });
   return r.status === 0;
 }
@@ -215,7 +215,10 @@ function runs(cmd, shell) {
 {
   const A = "ChatGPT Desktop";
   const codex = locateCodexCli();
-  const cli = codex?.path ?? null;
+  // (a codex AGENT_REVIEW_BRIDGE_CODEX_BIN names that is gone, likely an app
+  // update's old folder: nothing below can run it)
+  const gone = codex?.source === "override" && !fs.existsSync(codex.path);
+  const cli = gone ? null : (codex?.path ?? null);
   // a codex file the bridge can start itself (not a shell shim). Which codex
   // it runs is all this chooses: ChatGPT Desktop counts as found only by its
   // own codex where the app installs it (see the Codex wake line)
@@ -223,7 +226,8 @@ function runs(cmd, shell) {
   // (one on PATH the bridge can't start: another package manager's shim, or
   // npm's without its package)
   const shim = !codex && onPath("codex");
-  if (shim) fail(A, "bundled codex", `not found, and the codex on PATH (${shim}) is a shim the bridge can't start`, `Only npm's shims are followed to their script: ${CODEX_FILE} (installed with pnpm: under the folder \`pnpm root -g\` prints).`);
+  if (gone) fail(A, "bundled codex", `${codex.path} (set by AGENT_REVIEW_BRIDGE_CODEX_BIN) isn't there; an app update removes its old folder`, "Unset AGENT_REVIEW_BRIDGE_CODEX_BIN (ChatGPT Desktop's own codex is found without it), or point it to a codex that exists.");
+  else if (shim) fail(A, "bundled codex", `not found, and the codex on PATH (${shim}) is a shim the bridge can't start`, `Only npm's shims are followed to their script: ${CODEX_FILE} (installed with pnpm: under the folder \`pnpm root -g\` prints).`);
   else if (!codex) fail(A, "bundled codex", "not found", `Install ChatGPT Desktop or the Codex CLI, or ${CODEX_FILE}.`);
   else if (codex.source === "app") ok(A, "bundled codex", cli);
   else if (codex.source === "override") ok(A, "bundled codex", `${cli} (set by AGENT_REVIEW_BRIDGE_CODEX_BIN)`);
@@ -257,7 +261,9 @@ function runs(cmd, shell) {
   const hooksFile = path.join(codexHome(), "hooks.json");
   const listed = [];
   let api = null;
-  if (cli) {
+  // (not before install: Codex refuses the -c override AppServer passes for a
+  // server config.toml doesn't have; the MCP server line above says so)
+  if (cli && block) {
     const { AppServer } = await import("../src/codex.mjs");
     let s;
     try {
@@ -284,7 +290,8 @@ function runs(cmd, shell) {
     const h = listed.find((x) => x.eventName === event && x.command?.includes("hook.mjs") && x.command.includes(`--event ${kind}`));
     if (!h) {
       const inFile = fs.existsSync(hooksFile) && fs.readFileSync(hooksFile, "utf8").includes(`--event ${kind}`);
-      cli ? fail(A, label, inFile ? "in hooks.json but not loaded by Codex" : "missing", REINSTALL) : warn(A, label, "can't check without codex", "");
+      // (api is set only once Codex listed its hooks)
+      api !== null ? fail(A, label, inFile ? "in hooks.json but not loaded by Codex" : "missing", REINSTALL) : warn(A, label, "can't check without codex's app-server", "");
       continue;
     }
     if (checkCommand(A, label, h.command) !== true) continue;

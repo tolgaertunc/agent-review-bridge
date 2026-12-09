@@ -16,6 +16,9 @@ export const IS_MAC = process.platform === "darwin";
 const home = os.homedir();
 const winAppData = () => process.env.APPDATA || path.join(home, "AppData", "Roaming");
 const winLocalAppData = () => process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+// Windows PowerShell by its full path: by name alone, Windows would first run
+// a powershell.exe in the current folder (a project's)
+export const POWERSHELL = path.join(process.env.SystemRoot || String.raw`C:\Windows`, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
 const macAppSupport = path.join(home, "Library", "Application Support");
 
 // Broker state shared by both apps' servers (one per user, not per checkout)
@@ -140,9 +143,31 @@ export function findAgyCli() {
   return onPath("agy") ?? firstExisting([path.join(home, ".local", "bin", exe("agy")), IS_WIN && path.join(winLocalAppData(), "agy", "bin", "agy.exe")]);
 }
 
-// ChatGPT Desktop's own codex where the app installs it, or null
+// ChatGPT Desktop from the Microsoft Store keeps its codex in its package,
+// whose folder changes with each update. The query takes about half a second:
+// a path found is kept until its file is gone, none found is asked again after
+// a minute (a query that failed, or an update half done).
+let store = { path: undefined, at: 0 };
+function storeCodex() {
+  const stale = store.path ? !fs.existsSync(store.path) : store.path === undefined || Date.now() - store.at > 60_000;
+  if (stale) {
+    let found = null;
+    try {
+      // (tests: AGENT_REVIEW_BRIDGE_FAKE_STORE is the package's folder, "" none)
+      const root = process.env.AGENT_REVIEW_BRIDGE_FAKE_STORE ?? execFileSync(POWERSHELL, ["-NoProfile", "-Command", "(Get-AppxPackage -Name OpenAI.Codex).InstallLocation"], PROC_OPTS).trim();
+      found = root ? firstExisting([path.join(root, "app", "resources", "codex.exe")]) : null;
+    } catch {
+      // no PowerShell or no package query here: none found
+    }
+    store = { path: found, at: Date.now() };
+  }
+  return store.path;
+}
+
+// ChatGPT Desktop's own codex where the app installs it (on Windows the Store
+// package's first: a codex left from an install before it can be older), or null
 const desktopCodex = () =>
-  IS_WIN ? newestIn(path.join(winLocalAppData(), "OpenAI", "Codex", "bin"), 1, "codex.exe") : IS_MAC ? codexInMacApps(["/Applications", path.join(home, "Applications")]) : null;
+  IS_WIN ? storeCodex() ?? newestIn(path.join(winLocalAppData(), "OpenAI", "Codex", "bin"), 1, "codex.exe") : IS_MAC ? codexInMacApps(["/Applications", path.join(home, "Applications")]) : null;
 
 // Codex CLI bundled with ChatGPT Desktop (the app server API we drive), and
 // where it came from: "override" (AGENT_REVIEW_BRIDGE_CODEX_BIN), "app", or "path". A
@@ -235,11 +260,12 @@ export function chatgptRunningAsync() {
 }
 
 // How each OS tells: the command, and what its output means. On Windows a
-// background (window-less) app counts; the bundled CLI doesn't.
+// background (window-less) app counts; the bundled CLI doesn't (in either
+// place desktopCodex looks: one the bridge started runs without the app).
 const RUNNING = IS_WIN
   ? {
-      cmd: "powershell.exe",
-      args: ["-NoProfile", "-Command", "@(Get-Process -Name ChatGPT,Codex -ErrorAction SilentlyContinue | Where-Object { $_.Path -notmatch '\\\\OpenAI\\\\Codex\\\\bin\\\\' }).Count"],
+      cmd: POWERSHELL,
+      args: ["-NoProfile", "-Command", "@(Get-Process -Name ChatGPT,Codex -ErrorAction SilentlyContinue | Where-Object { $_.Path -notmatch '\\\\OpenAI\\\\Codex\\\\bin\\\\|\\\\app\\\\resources\\\\codex\\.exe$' }).Count"],
       running: (out) => Number(out.trim()) > 0,
     }
   : IS_MAC
@@ -255,7 +281,7 @@ if (RUNNING) RUNNING.opts = PROC_OPTS;
 function processInfo(pid) {
   const run = (cmd, args) => new Promise((resolve) => execFile(cmd, args, PROC_OPTS, (err, out) => resolve(err ? null : String(out ?? ""))));
   if (IS_WIN)
-    return run("powershell.exe", [
+    return run(POWERSHELL, [
       "-NoProfile",
       "-Command",
       `Get-CimInstance Win32_Process -Filter 'ProcessId=${Number(pid)}' | ForEach-Object { $_.ParentProcessId; "$($_.ExecutablePath)"; if ($_.CommandLine) { $_.CommandLine } else { $_.ExecutablePath } }`,

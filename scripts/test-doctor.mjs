@@ -79,9 +79,9 @@ assert.match(unreadable.fix, /permissions, and that it isn't a folder/);
 assert.doesNotMatch(unreadable.fix, /JSON/);
 fs.rmSync(cfgFile, { recursive: true });
 // which codex, on a machine without ChatGPT Desktop (a throwaway
-// LOCALAPPDATA; on macOS a real ChatGPT.app would be found, so Windows only)
+// LOCALAPPDATA and no Store package; on macOS a real ChatGPT.app would be found, so Windows only)
 if (process.platform === "win32") {
-  const cliOnly = (dir) => ({ PATH: [path.join(root, dir), path.dirname(process.execPath)].join(path.delimiter), LOCALAPPDATA: path.join(root, "local") });
+  const cliOnly = (dir) => ({ PATH: [path.join(root, dir), path.dirname(process.execPath)].join(path.delimiter), LOCALAPPDATA: path.join(root, "local"), AGENT_REVIEW_BRIDGE_FAKE_STORE: "" });
   const codexRow = (dir) => doctor(cliOnly(dir)).get("ChatGPT Desktop", "bundled codex");
   const touch = (...p) => (fs.mkdirSync(path.join(root, ...p.slice(0, -1)), { recursive: true }), fs.writeFileSync(path.join(root, ...p), ""));
   // pnpm's shim only: named as what can't be started, with the file to name instead

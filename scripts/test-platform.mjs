@@ -60,7 +60,8 @@ try {
     // Windows env names are case-insensitive (Path vs PATH): drop them all first
     const drop = /^(path|home|userprofile|appdata|agent_review_bridge_codex_bin|agent_review_bridge_claude_bin|claude_code_execpath)$/i;
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !drop.test(k)));
-    Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: path.join(home, "AppData", "Roaming"), PATH: "" });
+    // (no Store package either: this machine's own would be found)
+    Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: path.join(home, "AppData", "Roaming"), PATH: "", AGENT_REVIEW_BRIDGE_FAKE_STORE: "" });
     const versionDir = process.platform === "win32" ? path.join(env.APPDATA, "Claude", "claude-code", "2.1.0", "abc") : path.join(home, "Library", "Application Support", "Claude", "claude-code", "2.1.0", "abc");
     const claude = process.platform === "win32" ? path.join(versionDir, "claude.exe") : path.join(versionDir, "claude.app", "Contents", "MacOS", "claude");
     fs.mkdirSync(path.dirname(claude), { recursive: true });
@@ -91,12 +92,16 @@ try {
       assert.equal(probe({ ...desktopless, AGENT_REVIEW_BRIDGE_CODEX_BIN: path.join(root, "gone", "codex.exe") }).desktop, false, "a named codex that's gone: none");
       touch("home", "AppData", "Local", "OpenAI", "Codex", "bin", "1.0", "codex.exe");
       assert.equal(probe({ ...desktopless, AGENT_REVIEW_BRIDGE_CODEX_BIN: js }).desktop, true, "the app's own codex there: installed, whatever is named");
+      // the Store package's codex before one left from an install before it
+      const store = touch("store", "app", "resources", "codex.exe");
+      assert.deepEqual(probe({ ...desktopless, AGENT_REVIEW_BRIDGE_FAKE_STORE: path.join(root, "store") }).codex, { path: store, source: "app" }, "the Store package's codex first");
       fs.rmSync(path.join(home, "AppData", "Local", "OpenAI"), { recursive: true });
+      assert.equal(probe({ ...desktopless, AGENT_REVIEW_BRIDGE_FAKE_STORE: path.join(root, "store") }).desktop, true, "the Store package alone: installed");
       // another package manager's shim earlier on PATH doesn't hide npm's
       touch("pnpm", "codex.cmd");
       assert.deepEqual(probe({ ...desktopless, PATH: [path.join(root, "pnpm"), npm].join(path.delimiter) }).codex, { path: js, source: "path" }, "a shim that can't be started is skipped");
       assert.equal(commandOf(String.raw`C:\x\codex.JS`, ["a"])[0], process.execPath, "a script's extension in capitals is still a script");
-      console.log("platform 4b no ChatGPT Desktop: npm's codex script, not its .cmd shim, nor another manager's shim before it");
+      console.log("platform 4b no ChatGPT Desktop: npm's codex script, not its .cmd shim, nor another manager's shim before it; the Store package's codex first");
     }
     // 4c a codex earlier on PATH that can't be started (a folder; outside
     // Windows, a file without the exec permission) doesn't hide a later one
