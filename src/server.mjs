@@ -16,11 +16,11 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { call, keepOwner, SIDES, HOST_ID, nextStep, chatName, NO_GROUP_EVERY_TURN, CLAUDE_WHERE } from "./broker.mjs";
+import { call, keepOwner, SIDES, HOST_ID, nextStep, chatName, NO_GROUP_EVERY_TURN, CLAUDE_WHERE, claudeCwd } from "./broker.mjs";
 import { reviewRequest, removePatches } from "./request.mjs";
 import { identify, endpointOf } from "./caller.mjs";
-import { pathInfo, fingerprint } from "./git.mjs";
-import { AUTO_RULES, AUTO_RULES_EVERY, reviewerOf } from "./auto.mjs";
+import { pathInfo, fingerprint, worktreeRoot } from "./git.mjs";
+import { AUTO_RULES, AUTO_RULES_EVERY, claudeTurnPaths, reviewerOf } from "./auto.mjs";
 import { HEADLESS, pickModel, headlessBin, patchDir } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { readConfig, writeConfig, wakeUnknown, wakeHere } from "./config.mjs";
@@ -413,12 +413,11 @@ server.registerTool(
 
 // ---------------------------------------------------------------- links
 
-// The chat's own folder: the session's project on the Claude side
-// (CLAUDE_PROJECT_DIR; a Claude server belongs to one session); on the
-// ChatGPT side only a folder the call itself names, never the server's cwd
-// (the server is shared by all threads)
-function projectDir(extra) {
-  return SIDE === "claude" ? process.env.CLAUDE_PROJECT_DIR : codexTurnCwd(extra);
+// Claude's hooks report the session directory. CLAUDE_PROJECT_DIR is the
+// starting directory and is still the fallback before a hook has reported.
+function projectDir(extra, endpoint) {
+  if (SIDE !== "claude") return codexTurnCwd(extra);
+  return (endpoint && claudeCwd(endpoint)) ?? process.env.CLAUDE_PROJECT_DIR;
 }
 
 // this chat's auto mode, if on
@@ -661,9 +660,11 @@ server.registerTool(
     // reads the same ones even from a server started in another folder; a
     // code review that names none is kept with the folder it read, so a
     // later round doesn't move to the chat's folder of that moment
+    const cwd = projectDir(extra, primary);
+    const scoped = SIDE === "claude" && auto?.everyTurn;
+    const folder = scoped ? worktreeRoot(cwd) : cwd;
     if (round && !paths?.length && round.paths?.length) paths = round.paths;
-    else if (paths?.length) paths = paths.map((p) => path.resolve(p));
-    const folder = projectDir(extra);
+    else if (paths?.length) paths = paths.map((p) => path.resolve(SIDE === "claude" && cwd ? cwd : "", p));
     const askedPaths = paths?.length ? paths : !plan && folder ? [path.resolve(folder)] : undefined;
     // 2. The request, built and size-checked before anything is opened or made
     // (a next round of several reviewers: one text each, with its own earlier
@@ -684,7 +685,7 @@ server.registerTool(
       return r;
     };
     try {
-      const req = reviewRequest({ side: SIDE, request, plan, paths, folder, includeDiff: include_diff, auto, previous: round?.previous, each: round?.group?.map((g) => g.previous), patchDir: patch && patchDir(patch) });
+      const req = reviewRequest({ side: SIDE, request, plan, paths, folder, includeDiff: include_diff, auto, scope: scoped ? claudeTurnPaths(folder, auto) : undefined, previous: round?.previous, each: round?.group?.map((g) => g.previous), patchDir: patch && patchDir(patch) });
       if (req.error) return text(req.error);
       const reqs = Object.fromEntries((round?.group ?? []).map((g, i) => [g.roundOf, req.texts[i]]));
       // what an approval covers, and the patch files that go with the request
@@ -853,7 +854,7 @@ server.registerTool(
         .boolean()
         .optional()
         .describe("Send every turn to the reviewer on its own, instead of asking at the moments that matter (default: the user's setting, autoReviews in config.json). Can be switched while on"),
-      paths: z.array(z.string()).optional().describe("Other folders or files this work will change, besides this chat's folder"),
+      paths: z.array(z.string()).optional().describe("Other folders or files this work will change. In Claude every-turn mode, replaces the extra paths when supplied ([] clears them)"),
       also: z
         .array(EXTRA)
         .max(3)
@@ -863,7 +864,7 @@ server.registerTool(
     },
     annotations: LOCAL,
   },
-  async ({ on, model, effort, thread_id, reviewer, new_reviewer, every_turn, paths = [], also, open, remember }, extra) => {
+  async ({ on, model, effort, thread_id, reviewer, new_reviewer, every_turn, paths, also, open, remember }, extra) => {
     const endpoint = await self(extra);
     if (!endpoint) return text("Can't tell which chat this is.");
     if (reviewer === "join" && thread_id) return text("Nothing changed: reviewer='join' takes the chat that joins with a code, thread_id names one; pass only one of them.");
@@ -871,14 +872,22 @@ server.registerTool(
     if (endpoint.app === "openai" && thread_id === endpoint.id) return text("Nothing changed: thread_id names this chat itself, and a chat can't review its own work.");
     if (new Set(named).size < named.length) return text("Nothing changed: the same chat is named for two of auto mode's reviewer places.");
     if (REVIEWS_ONLY && on && every_turn) return text("Nothing changed: in the Antigravity App auto mode doesn't review every turn on its own (yet); turn it on without every_turn, and ask for reviews at the moments that matter.");
-    if (REVIEWS_ONLY && on && !paths.length && !(await autoOf(endpoint))) return text(`Nothing changed: ${NO_FOLDER}`);
+    if (REVIEWS_ONLY && on && !paths?.length && !(await autoOf(endpoint))) return text(`Nothing changed: ${NO_FOLDER}`);
     if (!on) {
       await call("auto_set", { endpoint, on: false });
       return text("Auto mode is off. Reviews happen only when asked for.");
     }
-    // what the folders hold now is the starting point; the reviewer judges what changes from here
-    const folder = projectDir(extra);
-    const start = [...new Set([folder, ...paths].filter(Boolean))].map((p) => {
+    const status = await call("status", { endpoint });
+    const before = status.auto?.on ? status.auto : null;
+    // every turn reviewed on its own, or the agent asks at the moments that matter
+    const everyTurn = !REVIEWS_ONLY && (every_turn ?? (before ? !!before.everyTurn : readConfig().autoReviews === "every-turn"));
+    const cwd = projectDir(extra, endpoint);
+    const scoped = SIDE === "claude" && everyTurn;
+    const folder = scoped ? worktreeRoot(cwd) : cwd;
+    const namedPaths = paths?.map((p) => path.resolve(SIDE === "claude" && cwd ? cwd : "", p));
+    // Keep approval history across changes in active scope.
+    const startingFolder = scoped && before?.everyTurn ? null : folder;
+    const start = [...new Set([startingFolder, ...(namedPaths ?? [])].filter(Boolean))].map((p) => {
       let info = null;
       try {
         info = pathInfo(p);
@@ -887,11 +896,6 @@ server.registerTool(
       }
       return { path: info?.path ?? p, fp: fingerprint(p, { fresh: true }).hash ?? null, head: info?.git ? info.head : null };
     });
-    const status = await call("status", { endpoint });
-    const before = status.auto?.on ? status.auto : null;
-    // every turn reviewed on its own, or the agent asks at the moments that
-    // matter: as this call says, else as it is while on, else the user's setting
-    const everyTurn = !REVIEWS_ONLY && (every_turn ?? (before ? !!before.everyTurn : readConfig().autoReviews === "every-turn"));
     if (everyTurn && (also ?? before?.extra ?? []).length)
       return text("Nothing changed: extra reviewers work with the reviews you ask for at the moments that matter, not with every turn reviewed on its own. Turn every_turn off, or leave the extra reviewers out (also: []).");
     if (also?.some((x) => x.thread_id && endpoint.app === "openai" && x.thread_id === endpoint.id)) return text("Nothing changed: `also` names this chat itself, and a chat can't review its own work.");
@@ -962,6 +966,7 @@ server.registerTool(
       model: made?.model ?? model,
       effort,
       paths: start,
+      ...(SIDE === "claude" && namedPaths && { extraPaths: namedPaths }),
       everyTurn,
       joinReviewer,
       ...(also && { extra: also.map(extraOf) }),
@@ -980,8 +985,9 @@ server.registerTool(
       );
       joinCode = waiting?.joinCode ?? (await call("link_create", { primary: endpoint, request: BIND_REQUEST, autoReviewer: true, everyTurn: true })).joinCode;
     }
+    const tracked = scoped ? claudeTurnPaths(worktreeRoot(projectDir(extra, endpoint)), entry) : Object.keys(entry.paths);
     return withRules(
-      `Auto mode is on${kept ? `, with ${chatName(kept)} as the reviewer` : ""}.${everyTurn ? " Every turn is reviewed on its own." : ""} Tracked: ${Object.keys(entry.paths).join(", ") || "(no folder yet)"}.` +
+      `Auto mode is on${kept ? `, with ${chatName(kept)} as the reviewer` : ""}.${everyTurn ? " Every turn is reviewed on its own." : ""} Tracked: ${tracked.join(", ") || "(no folder yet)"}.` +
         (kept ? await codexNote(kept, { made: !!made && kept.id === made.threadId, folder: made?.cwd }) : "") +
         (entry.extra?.length
           ? ` Extra reviewers: ${entry.extra.map((x) => (x.endpoint ? `the ${chatName(x.endpoint)}` : x.joinReviewer ? "a chat by code (at the first review)" : "a ChatGPT chat made at the first review")).join("; ")}. ` +
@@ -1175,7 +1181,7 @@ server.registerTool(
       if (!a.name) return text("[AGENT-REVIEW-BRIDGE] Say which chat: its name or its id.");
       let folder = a.folder;
       if (folder && !path.isAbsolute(folder)) {
-        const base = projectDir(extra);
+        const base = projectDir(extra, me);
         if (!base) return text("[AGENT-REVIEW-BRIDGE] This chat's folder isn't known here: give the folder as a full path.");
         folder = path.resolve(base, folder);
       }

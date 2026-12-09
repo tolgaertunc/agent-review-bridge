@@ -14,6 +14,8 @@
 // start   SessionStart: what a compaction or a resumed session may have lost:
 //         auto mode's full rules, and for a chat reviewing for another, the
 //         reviews still waiting for its answer with its role.
+// cwd     Claude only, CwdChanged or PostToolUse for EnterWorktree/ExitWorktree:
+//         remember the session's new directory and snapshot its worktree.
 // stopfail Claude only, StopFailure: an API error (a usage limit, an outage)
 //         ended the turn; whoever waits on a message it was woken for is told.
 // listen  Claude only, registered with asyncRewake on Stop and SessionStart:
@@ -27,10 +29,10 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
-import { baseline, fingerprint, withinBudget } from "./git.mjs";
+import { readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
+import { baseline, fingerprint, withinBudget, worktreeRoot } from "./git.mjs";
 import { stampPrompt } from "./made.mjs";
-import { autoFor, AUTO_RULES, AUTO_RULES_SHORT, AUTO_RULES_EVERY, AUTO_RULES_EVERY_SHORT, AUTO_REMINDER, REMIND_AFTER, autoGuard, autoJoinWait, standingReviewer, GUARD_HEAD } from "./auto.mjs";
+import { autoFor, claudeTurnPaths, AUTO_RULES, AUTO_RULES_SHORT, AUTO_RULES_EVERY, AUTO_RULES_EVERY_SHORT, AUTO_REMINDER, REMIND_AFTER, autoGuard, autoJoinWait, standingReviewer, GUARD_HEAD } from "./auto.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { bridgeMessages, messageKey, MCP_NAME } from "./antigravity.mjs";
 import { seedEnded } from "./appchats.mjs";
@@ -146,6 +148,49 @@ const stopBudget = () => {
   return set !== undefined && Number.isFinite(Number(set)) ? Number(set) : 6000;
 };
 
+// The Claude MCP server inherits the starting directory. Pass it the last
+// directory reported by the main session, without waiting for the broker.
+const reportedCwd = event === "cwd" ? input.new_cwd ?? input.cwd : input.cwd;
+if (app === "claude" && !input.agent_id && ["start", "prompt", "cwd", "stop"].includes(event) && typeof reportedCwd === "string" && path.isAbsolute(reportedCwd)) {
+  const file = claudeCwdFile(endpoint);
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, reportedCwd);
+    fs.renameSync(tmp, file);
+  } catch {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+function readBaseline() {
+  try {
+    return JSON.parse(fs.readFileSync(turnFile(endpoint), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+if (event === "cwd") {
+  if (app === "claude" && !input.agent_id && reportedCwd && (autoFor(readState(), endpoint)?.everyTurn || stateBehind())) {
+    const by = t0 + stopBudget();
+    const cwd = withinBudget(by, () => worktreeRoot(reportedCwd));
+    const prev = readBaseline();
+    const turnId = input.turn_id ?? input.prompt_id ?? prev?.turnId ?? null;
+    const sameTurn = !prev?.turnId || prev.turnId === turnId;
+    if (cwd && (!sameTurn || prev?.cwd !== cwd)) {
+      // Keep the first snapshot of each checkout for a return during this turn.
+      const baselines = sameTurn ? prev?.baselines ?? {} : {};
+      if (sameTurn && prev?.ref && !Object.hasOwn(baselines, prev.cwd)) {
+        const { baselines: saved, ...base } = prev;
+        baselines[prev.cwd] = base;
+      }
+      if (!Object.hasOwn(baselines, cwd)) baselines[cwd] = withinBudget(by, () => baseline(cwd));
+      fs.writeFileSync(turnFile(endpoint), JSON.stringify({ cwd, turnId, baselines, at: t0 }));
+    }
+  }
+  process.exit(0);
+}
+
 // what the end-of-turn check last told this chat about, so the same changes
 // stop a turn only once, across the user's prompts too
 const guardFile = (endpoint) => turnFile(endpoint).replace(/\.json$/, ".auto-guard.json");
@@ -226,23 +271,23 @@ function autoCheck(state, endpoint, auto, chained) {
 }
 
 if (event === "stop") {
+  const behind = stateBehind();
   const state = readState();
   const auto = autoFor(state, endpoint);
   // (while state.json may be behind, its mode may be too: the turn is
   // written down all the same, and the broker, which knows the mode, takes
   // it or leaves it)
-  const everyTurn = !!auto?.everyTurn || stateBehind();
+  const everyTurn = !!auto?.everyTurn || behind;
   if (everyTurn) {
     // the snapshot taken when the turn started
-    let base = null;
-    try {
-      base = JSON.parse(fs.readFileSync(turnFile(endpoint), "utf8"));
-    } catch {
-      // no baseline (turn not started by a prompt)
-    }
+    const base = readBaseline();
     fs.rmSync(turnFile(endpoint), { force: true });
-    const cwd = base?.cwd ?? input.cwd;
-    const start = base?.cwd === cwd ? base : null;
+    const by = t0 + stopBudget();
+    const cwd = app === "claude" && input.cwd
+      ? withinBudget(by, () => worktreeRoot(input.cwd))
+      : base?.cwd ?? input.cwd;
+    const start = base?.baselines?.[cwd] ?? (base?.cwd === cwd && base?.ref ? base : null);
+    const active = app === "claude" ? claudeTurnPaths(cwd, auto) : Object.keys(auto?.paths ?? {});
     // what its review is put together from later, by the broker and away
     // from this hook's time limit. First what is quick, so the turn's review
     // exists whatever happens next.
@@ -251,7 +296,8 @@ if (event === "stop") {
       turnId: input.turn_id ?? input.prompt_id ?? null,
       lastMessage: input.last_assistant_message ?? "",
       cwd: cwd ?? null,
-      base: start && { ref: start.ref, untracked: start.untracked, ...(start.staged && { staged: start.staged }) },
+      ...(app === "claude" && !behind && { scope: active }),
+      base: start && { head: start.head, ref: start.ref, untracked: start.untracked, ...(start.staged && { staged: start.staged }) },
       at: t0,
       more: true,
     });
@@ -261,10 +307,9 @@ if (event === "stop") {
       // same however late the review is put together), and what each tracked
       // path held then (the agent's own review of exactly that is recognised).
       // What isn't read in time is unknown; this is written all the same.
-      const by = t0 + stopBudget();
       const end = cwd ? withinBudget(by, () => baseline(cwd)) : null;
       const ends = {};
-      for (const p of Object.keys(auto?.paths ?? {})) {
+      for (const p of active) {
         if (Date.now() >= by) break;
         ends[p] = withinBudget(by, () => fingerprint(p)).hash ?? null;
       }
@@ -371,15 +416,12 @@ if (event === "prompt") {
     // the running turn's id: the turn's changes still count from its start.
     // Any other prompt starts a new baseline, and a leftover one from a turn
     // that never reached Stop is dropped.
-    let prev = null;
-    try {
-      prev = JSON.parse(fs.readFileSync(turnFile(endpoint), "utf8"));
-    } catch {
-      // no turn running
-    }
+    const prev = readBaseline();
     if (!turnId || prev?.turnId !== turnId) {
       // within the same budget as the Stop hook's facts (none in time: unknown)
-      const base = input.cwd ? withinBudget(Date.now() + stopBudget(), () => baseline(input.cwd)) : null;
+      const base = input.cwd
+        ? withinBudget(Date.now() + stopBudget(), () => baseline(app === "claude" ? worktreeRoot(input.cwd) : input.cwd))
+        : null;
       if (base) fs.writeFileSync(turnFile(endpoint), JSON.stringify({ ...base, turnId, at: Date.now() }));
       else fs.rmSync(turnFile(endpoint), { force: true });
     }

@@ -434,12 +434,17 @@ const shown = (d, base, end) => runPosix(snapshotCommand(d, base, end));
   } finally {
     fs.rmSync(`${index}.lock`, { force: true });
   }
-  const wtParent = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-wt-"));
-  const wt = path.join(wtParent, "side");
+  const approved = fingerprint(r.d).hash;
+  const wt = path.join(r.d, ".claude", "worktrees", "side[1]");
   r.git("worktree", "add", "-q", "-b", "side", wt);
   const wtIndex = execFileSync("git", ["-C", wt, "rev-parse", "--git-path", "index"], { encoding: "utf8" }).trim();
   const wtBefore = fs.readFileSync(path.resolve(wt, wtIndex));
   fs.writeFileSync(path.join(wt, "a.js"), "side\n");
+  assert.equal(fingerprint(r.d, { fresh: true }).hash, approved, "the nested worktree does not change the parent fingerprint");
+  assert.equal(turnSummary(r.d, dirty), "", "the parent snapshot ignores the nested worktree");
+  assert.doesNotMatch(reviewSummary(pathInfo(r.d), pathInfo(r.d).head).status, /worktrees/, "the parent review omits the nested worktree");
+  r.write(".claude/worktrees/local.txt", "ordinary untracked file\n");
+  assert.notEqual(fingerprint(r.d, { fresh: true }).hash, approved, "ordinary files beside the nested worktree still count");
   const side = baseline(wt);
   assert.ok(side?.ref && side.ref !== dirty.ref, "a linked worktree's own changes");
   assert.match(runPosix(snapshotCommand(wt, { ref: pathInfo(wt).head }, side)), /^\+side$/m);
@@ -461,7 +466,6 @@ const shown = (d, base, end) => runPosix(snapshotCommand(d, base, end));
   for (const f of fs.readdirSync(tmp)) fs.rmSync(path.join(tmp, f));
   r.git("worktree", "remove", "--force", wt);
   fs.rmSync(r.d, { recursive: true, force: true });
-  fs.rmSync(wtParent, { recursive: true, force: true });
   console.log("git 10 stash create on a copy of the index: the real one (a linked worktree's too) never written, another git's lock no obstacle, nothing left behind; old copies swept by when they were made, one in use kept");
 }
 

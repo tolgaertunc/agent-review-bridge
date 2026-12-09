@@ -20,7 +20,7 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dataDir, openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf } from "./platform.mjs";
-import { autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
+import { claudeTurnPaths, autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { readConfig, wakeUnknown, wakeHere } from "./config.mjs";
 import { MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
 import { minimalTurnRequest } from "./request.mjs";
@@ -57,7 +57,7 @@ const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 35);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 36);
 
 export const SIDES = ["claude", "openai"];
 // Chats a listener hands their messages to, and whose hooks report the end of
@@ -319,6 +319,15 @@ export const advisorNote = (state, n) => n.kind === "bridge" && state?.links?.[n
 
 export const listenerFile = (endpoint) => path.join(LISTENERS_DIR, endpoint.app === "antigravity" ? "antigravity.json" : `${safeName(endpoint)}.json`);
 export const turnFile = (endpoint) => path.join(TURNS_DIR, `${safeName(endpoint)}.json`);
+export const claudeCwdFile = (endpoint) => path.join(TURNS_DIR, `${safeName(endpoint)}.cwd`);
+
+export function claudeCwd(endpoint) {
+  try {
+    return fs.readFileSync(claudeCwdFile(endpoint), "utf8") || null;
+  } catch {
+    return null;
+  }
+}
 
 const OUTBOX_OPS = new Set(["turn_start", "turn_end", "turn_facts", "notes_ack", "wake_ack", "wake_failed", "auto_prompt", "turn_ok", "turn_failed", "permission_wait"]);
 
@@ -1607,7 +1616,7 @@ class BrokerState {
   // path enters when auto mode is turned on (the chat's folder, as it is then)
   // or when a review names it.
 
-  op_auto_set({ endpoint, on, reviewer, model, effort, paths, everyTurn, joinReviewer, extra, expect }) {
+  op_auto_set({ endpoint, on, reviewer, model, effort, paths, extraPaths, everyTurn, joinReviewer, extra, expect }) {
     if (!endpoint?.app || !endpoint?.id) throw new Error("this chat is unknown");
     if (on) this.notBeingDeleted(reviewer, ...(extra ?? []).map((x) => x.endpoint));
     const key = autoKey(endpoint);
@@ -1677,6 +1686,9 @@ class BrokerState {
       // each place gets its own id: a code or a chat made for a place that
       // was replaced since can't take the new one
       entry.extra = extra.map((x) => ({ slot: `x${++this.s.seq}`, endpoint: x.endpoint ?? null, joinReviewer: !!x.joinReviewer, model: x.model ?? null, effort: x.effort ?? null }));
+    if (endpoint.app === "claude" && extraPaths !== undefined) {
+      entry.extraPaths = entry.everyTurn ? extraPaths : [...new Set([...(entry.extraPaths ?? []), ...extraPaths])];
+    }
     // paths named when turning it on start from their state at that moment
     for (const p of paths ?? []) entry.paths[p.path] ??= { approved: p.fp, base: p.head ?? null };
     this.s.auto = { ...(this.s.auto ?? {}), [key]: entry };
@@ -1715,10 +1727,10 @@ class BrokerState {
 
   // A path first named in a review enters at the commit it is on: work
   // committed there before is the requester's to name
-  registerPaths(endpoint, reqPaths) {
+  registerPaths(endpoint, reqPaths, tracked) {
     const entry = this.s.auto?.[autoKey(endpoint)];
     if (!entry?.on) return;
-    for (const p of reqPaths ?? []) entry.paths[p.path] ??= { approved: null, base: p.head ?? null };
+    for (const p of reqPaths ?? []) entry.paths[p.path] ??= { approved: null, base: tracked?.[p.path]?.base ?? p.head ?? null };
   }
 
   approvePaths(link) {
@@ -1795,7 +1807,7 @@ class BrokerState {
   // A turn of an every-turn chat ended: its review is put together and sent
   // in the background, in order, and the job stays in state until then (see
   // runJobs). Not while the fix loop is stopped at its cap.
-  queueTurn(entry, endpoint, { turnId, lastMessage, cwd, base, snap, ends, at, more }) {
+  queueTurn(entry, endpoint, { turnId, lastMessage, cwd, scope, base, snap, ends, at, more }) {
     const t = entry.turn && (!entry.turn.turnId || !turnId || entry.turn.turnId === turnId) ? entry.turn : null;
     entry.turn = null;
     const since = t?.at ?? entry.lastEnd ?? entry.since ?? 0;
@@ -1827,7 +1839,9 @@ class BrokerState {
       snap: snap ?? null,
       ends: ends ?? null,
       // the paths tracked at the turn's end: coverage needs each one's end
-      tracked: Object.keys(entry.paths ?? {}),
+      ...(endpoint.app === "claude"
+        ? { scope: scope ?? claudeTurnPaths(cwd, entry) }
+        : { tracked: Object.keys(entry.paths ?? {}) }),
       endAt: at ?? null,
       // the Stop hook sends the facts that take time (the end snapshot, what
       // each path holds) right after: a short wait for them, then the review
@@ -2069,6 +2083,16 @@ class BrokerState {
     const answered = !failed && this.fixes(entry, job.endAt ?? job.at, job.generation) ? this.s.links[entry.chain.linkId] : null;
     const prev = answered && !answered.continuedBy ? answered : null;
     const round = failed ? (failed.round ?? 1) : prev ? (prev.round ?? 1) + 1 : 1;
+    // Keep the scope from Stop, even on a retry after the session moved.
+    // Older queued Claude jobs only recorded the turn's own folder.
+    const scope = to.app === "claude" ? job.scope ?? claudeTurnPaths(job.cwd) : null;
+    let tracked = entry.paths ?? {};
+    if (scope) {
+      tracked = Object.fromEntries(scope.map((p) => [p, tracked[p] ?? null]));
+      if (job.base?.head && Object.hasOwn(tracked, job.cwd)) {
+        tracked[job.cwd] ??= { approved: null, base: job.base.head };
+      }
+    }
     const turn = {
       chat: chatName(to),
       turnId: job.turnId,
@@ -2084,7 +2108,8 @@ class BrokerState {
       cwd: job.cwd,
       base: job.base,
       snap: job.snap,
-      tracked: entry.paths ?? {},
+      tracked,
+      omitApproved: scope !== null,
     };
     let built = await buildTurn(turn);
     if (stoppedHere()) return true;
@@ -2109,7 +2134,7 @@ class BrokerState {
       logEvent({ op: "turn_build_failed", job: job.id, error: built.error, minimal: true });
       built = minimal;
     }
-    if (!failed && this.coveredByOwn(job)) {
+    if (!failed && this.coveredByOwn(job, scope ? tracked : null)) {
       logEvent({ op: "turn_covered", job: job.id });
       return true;
     }
@@ -2138,7 +2163,7 @@ class BrokerState {
     if (prev) prev.continuedBy = id;
     if (failed) failed.continuedBy = id;
     this.s.links[id] = link;
-    this.registerPaths(to, built.reqPaths);
+    this.registerPaths(to, built.reqPaths, scope ? tracked : undefined);
     logEvent({ op: "turn_review", id, job: job.id, round });
     delete entry.told; // a review went out: a later wait is told afresh
     this.sendReviewRequest(link);
@@ -2155,10 +2180,13 @@ class BrokerState {
   // the turn ended with (as the Stop hook found it, whatever happened since),
   // needs no second review: one still waiting for its answer, or answered.
   // Not one that failed or was closed unanswered, and never a plan review.
-  coveredByOwn(job) {
-    // every path tracked at the turn's end, with what it held then: one the
-    // hook couldn't check in time is unknown, and then the turn is reviewed
-    const paths = job.tracked ?? Object.keys(job.ends ?? {});
+  coveredByOwn(job, active) {
+    // An unknown fingerprint still needs review. An unchanged, approved
+    // extra path does not stop an exact manual review from covering the turn.
+    const paths = active
+      ? Object.keys(active).filter((p) => !job.ends?.[p] || job.ends[p] !== active[p]?.approved)
+      : job.tracked ?? Object.keys(job.ends ?? {});
+    if (active && !paths.length && Object.hasOwn(active, job.cwd)) paths.push(job.cwd);
     if (!job.startedAt || !paths.length || !paths.every((p) => job.ends?.[p])) return false;
     const ends = paths.map((p) => [p, job.ends[p]]);
     const own = Object.values(this.s.links).filter(
@@ -2801,10 +2829,10 @@ class BrokerState {
 
   // From the Stop hook of a chat in auto mode reviewing every turn: the turn
   // waits for its review (see queueTurn)
-  op_turn_end({ endpoint, turnId, lastMessage, cwd, base, snap, ends, at, more }) {
+  op_turn_end({ endpoint, turnId, lastMessage, cwd, scope, base, snap, ends, at, more }) {
     const entry = this.everyTurn(endpoint);
     if (!entry) return { skipped: "off" };
-    const job = this.queueTurn(entry, endpoint, { turnId, lastMessage, cwd, base, snap, ends, at, more });
+    const job = this.queueTurn(entry, endpoint, { turnId, lastMessage, cwd, scope, base, snap, ends, at, more });
     return job ? { job: job.id } : { skipped: "not reviewed" };
   }
 
