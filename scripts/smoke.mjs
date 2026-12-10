@@ -1292,9 +1292,15 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   const thread = "gpt-worktree-smoke";
   const worktree = path.join(repo, ".claude", "worktrees", "issue41-smoke");
   const extra = path.join(dir, "extra.txt");
+  const external = path.join(dir, "other-repo");
+  const sub = path.join(repo, "src");
+  fs.mkdirSync(external);
+  fs.mkdirSync(sub);
   const oneOff = path.join(dir, "one-off.txt");
   const gitIn = (folder, ...args) =>
     execFileSync("git", ["-C", folder, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "ignore" });
+  gitIn(external, "init", "-q");
+  gitIn(external, "commit", "--allow-empty", "-qm", "Unrelated repository");
   fs.writeFileSync(extra, "initial\n");
   fs.writeFileSync(oneOff, "separate review\n");
 
@@ -1327,7 +1333,8 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     const a = await turnReview("issue41-a");
     assert.deepEqual(a.paths, [repo]);
 
-    await hookAt("prompt", repo, "issue41-b", "Move to B and commit there.");
+    await hookAt("prompt", repo, "issue41-b", "Edit A, move to B and commit there.");
+    fs.appendFileSync(file, "// change before leaving A\n");
     git("worktree", "add", "-qb", "issue-41-smoke", worktree);
     await hookAt("cwd", worktree, "issue41-b");
     fs.appendFileSync(path.join(worktree, "parser.js"), "// committed edit in B\n");
@@ -1342,7 +1349,8 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     assert.ok(reconfigured.includes(`Tracked: ${worktree}.`));
     await approve(a.link.id);
     const b = await turnReview("issue41-b");
-    assert.deepEqual(b.paths, [worktree, extra]);
+    assert.deepEqual(b.paths, [worktree, extra, repo]);
+    assert.match(b.body, /parser\.js/);
     assert.match(b.body, /This turn's own changes, from its start to its end/);
     assert.match(b.body, /the starting commit for this work/);
     assert.notEqual(read().auto[`claude:${session}`].paths[worktree].base, b.link.reqPaths[0].head, "sending a review does not advance the baseline");
@@ -1350,6 +1358,14 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
 
     // Without a new cwd hook, Stop itself still switches scope. A's approved
     // dirty diff and the old one-off path do not appear again.
+    await hookAt("prompt", worktree, "issue41-leave-b", "Edit B and return to A.");
+    fs.appendFileSync(path.join(worktree, "parser.js"), "// change before leaving B\n");
+    await hookAt("stop", repo, "issue41-leave-b", "Left B after editing.");
+    const leftB = await turnReview("issue41-leave-b");
+    assert.deepEqual(leftB.paths, [worktree]);
+    assert.match(leftB.body, /This turn's own changes, from its start to its end/);
+    await approve(leftB.link.id);
+
     await hookAt("prompt", worktree, "issue41-back", "Return to A.");
     await hookAt("stop", repo, "issue41-back", "Back in the main checkout.");
     const back = await turnReview("issue41-back");
@@ -1378,6 +1394,15 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     assert.match(full, /later edit in A/);
     await approve(again.link.id);
 
+    await hookAt("prompt", repo, "issue41-external", "Edit A, then cd to another repository.");
+    fs.appendFileSync(file, "// change before outside cd\n");
+    await hookAt("cwd", external, "issue41-external");
+    await hookAt("stop", external, "issue41-external", "Stopped outside the project.");
+    const outside = await turnReview("issue41-external");
+    assert.deepEqual(outside.paths, [repo]);
+    assert.match(outside.body, /This turn's own changes, from its start to its end/);
+    await approve(outside.link.id);
+
     // The same MCP server still has A in its environment. It must use the
     // directory reported by the worktree hook when paths are omitted.
     await hookAt("cwd", worktree, "issue41-manual");
@@ -1385,6 +1410,34 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     assert.deepEqual(read().links[manual.structuredContent.id].reqPaths.map((p) => p.path), [worktree]);
     await approve(manual.structuredContent.id);
     await call(ce, "bridge_auto", { on: false });
+    await hookAt("cwd", sub, "issue41-key");
+    const key = textOf(await call(ce, "bridge_auto", { on: true, every_turn: false, thread_id: thread }));
+    assert.ok(key.includes(`Tracked: ${repo}.`));
+    const keyReview = await call(ce, "bridge_review", { request: "Review after cd src." });
+    assert.deepEqual(read().links[keyReview.structuredContent.id].reqPaths.map((p) => p.path), [repo]);
+    await approve(keyReview.structuredContent.id);
+    await call(ce, "bridge_auto", { on: false });
+
+    const scopedSession = "claude-worktree-subfolder";
+    const subChat = await connect("claude", { CLAUDE_CODE_SESSION_ID: scopedSession, CLAUDE_PROJECT_DIR: sub });
+    try {
+      const nested = path.join(sub, "nested");
+      fs.mkdirSync(nested);
+      await runHook("claude", "start", { session_id: scopedSession, cwd: sub });
+      const start = textOf(await call(subChat, "bridge_auto", { on: true, every_turn: true, thread_id: thread }));
+      assert.ok(start.includes(`Tracked: ${sub}.`));
+      await runHook("claude", "prompt", { session_id: scopedSession, cwd: sub, prompt_id: "issue41-subfolder", prompt: "Edit the subproject only." });
+      fs.writeFileSync(path.join(sub, "local.txt"), "subproject edit\n");
+      fs.appendFileSync(file, "// outside the subproject\n");
+      await runHook("claude", "stop", { session_id: scopedSession, cwd: nested, prompt_id: "issue41-subfolder", last_assistant_message: "Subproject changed." });
+      const subReview = await turnReview("issue41-subfolder");
+      assert.deepEqual(subReview.paths, [sub]);
+      assert.doesNotMatch(subReview.body, /parser\.js/);
+      await approve(subReview.link.id);
+      await call(subChat, "bridge_auto", { on: false });
+    } finally {
+      await subChat.close();
+    }
     console.log("5l Claude worktrees: captured scope survives a queue, old paths and unchanged approvals stay out, return reviews the full diff after a new edit, MCP follows the worktree");
   } finally {
     fs.writeFileSync(file, original);

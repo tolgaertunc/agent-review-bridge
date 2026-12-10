@@ -100,7 +100,8 @@ for (const P of [C, G]) {
   await call("advise", { endpoint: R, requestId: id, decision: "changes_requested", blocking: [{ title: "GEMINI-BLOCKER" }] });
   stop(R);
   assert.match((await answerTo(a.id)).text, /GEMINI-BLOCKER/);
-  const b = await call("link_continue", { primary: P, roundOf: a.id, request: "Fixed.", threadId: R.id });
+  await assert.rejects(call("link_continue", { primary: P, roundOf: a.id, request: "Wrong chat.", threadId: crypto.randomUUID() }), /reviewed in another chat/);
+  const b = await call("link_continue", { primary: P, roundOf: a.id, request: "Fixed.", threadId: R.id.toUpperCase() });
   await hasIt(R, request(b.id).id);
   await call("advise", { endpoint: R, requestId: request(b.id).id, decision: "approved" });
   assert.equal((await answerTo(b.id)).decision, "approved");
@@ -376,13 +377,14 @@ console.log("6 only the bridge's own tools are approved by its hook");
   const other = chat();
   await tool("bridge_auto", { on: true, reviewer: "antigravity", thread_id: other.id });
   assert.deepEqual(auto().reviewer, other, "another chat by its id takes its place");
-  await tool("bridge_auto", { on: true, thread_id: "gpt-main", also: [{ reviewer: "antigravity", thread_id: R.id }] });
+  // A thread id identifies a reviewer within its app.
+  await tool("bridge_auto", { on: true, thread_id: R.id, also: [{ reviewer: "antigravity", thread_id: R.id }] });
   const two = await tool("bridge_review", { request: "Both.", paths: [repo] });
   assert.deepEqual(two.is.group.map((g) => g.advisor.app), ["openai", "antigravity"]);
   await hasIt(R, request(two.is.group[1].id).id);
   await inChat(R, "bridge_advise", { request_id: request(two.is.group[1].id).id, decision: "approved" });
   assert.equal(about(two.is.id), undefined, "its approval alone isn't enough");
-  await call("advise", { endpoint: { app: "openai", id: "gpt-main" }, requestId: request(two.is.id).id, decision: "approved" });
+  await call("advise", { endpoint: { app: "openai", id: R.id }, requestId: request(two.is.id).id, decision: "approved" });
   assert.equal((await answerTo(two.is.id)).decision, "approved");
   await tool("bridge_auto", { on: false });
   // the App closed: the user is asked first
@@ -494,6 +496,13 @@ console.log("6 only the bridge's own tools are approved by its hook");
   // beside a ChatGPT chat as well, and not used if auto mode changed meanwhile
   const on = { on: true, every_turn: false, paths: [repo], reviewer: "antigravity", model: "neon", effort: "high" };
   const n = made().length;
+  // a code and a chat's id together name two reviewers for one place, in any
+  // place: refused before anything is made
+  const clash = { reviewer: "join", thread_id: "gpt-main" };
+  const before = links();
+  for (const [name, args] of [["bridge_auto", { ...on, ...clash }], ["bridge_auto", { ...on, also: [clash] }], ["bridge_review", { ...ask, ...clash }], ["bridge_review", { ...ask, also: [clash] }]])
+    assert.match((await tool(name, args)).text, /^Nothing (changed|was sent): reviewer='join' takes the chat that joins with a code/);
+  assert.deepEqual([made().length, links(), auto()], [n, before, undefined]);
   assert.match((await tool("bridge_auto", on)).text, /with Gemini chat [0-9a-f-]{36} \(gemini-4-neon-high\) in Antigravity as the reviewer/);
   const first = auto().reviewer;
   assert.equal(auto().model ?? null, null, "its model isn't taken for a ChatGPT chat's");
@@ -579,11 +588,39 @@ console.log("6 only the bridge's own tools are approved by its hook");
     const r = await app.callTool({ name, arguments: args, _meta: { "antigravity.google/conversation_id": W.id } });
     return { text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent };
   };
+  const { REVIEWERS } = await import("../src/reviewers.mjs");
+  const { tools } = await app.listTools();
+  for (const name of ["bridge_review", "bridge_auto"]) {
+    const fields = tools.find((tool) => tool.name === name).inputSchema.properties;
+    assert.deepEqual([...fields.reviewer.enum].sort(), [...REVIEWERS].sort());
+    assert.deepEqual([...fields.also.items.properties.reviewer.enum].sort(), [...REVIEWERS].sort());
+  }
   const auto = () => state().auto[`antigravity:${W.id}`];
+  const own = { reviewer: "antigravity", thread_id: W.id.toUpperCase() };
+  const madeFile = path.join(dir, "fake-threads.json");
+  const madeChats = () => fs.existsSync(madeFile) ? fs.readFileSync(madeFile, "utf8") : null;
+  const madeBefore = madeChats();
+  for (const selection of [{ ...own, also: [{ reviewer: "openai" }] }, { reviewer: "openai", also: [own] }]) {
+    assert.match((await tool("bridge_review", { request: "Look.", paths: [repo], ...selection })).text, /can't review its own work/);
+    assert.match((await tool("bridge_auto", { on: true, paths: [repo], ...selection })).text, /can't review its own work/);
+  }
+  await assert.rejects(call("auto_set", { endpoint: W, on: true, reviewer: W }), /can't review itself/);
+  await assert.rejects(call("auto_set", { endpoint: W, on: true, extra: [{ endpoint: W }] }), /can't review itself/);
+  assert.ok(!auto()?.on);
+  await call("auto_set", { endpoint: W, on: true, extra: [{}] });
+  const pending = auto();
+  await assert.rejects(call("auto_reviewer", { endpoint: W, reviewer: W }), /can't review itself/);
+  await assert.rejects(call("auto_extra", { endpoint: W, slot: pending.extra[0].slot, reviewer: W }), /can't review itself/);
+  assert.deepEqual(auto(), pending, "both reviewer places are still vacant");
+  await call("auto_set", { endpoint: W, on: false });
+  assert.equal(madeChats(), madeBefore, "no other reviewer chat was opened");
+  assert.ok(!Object.values(state().links).some((link) => link.primary.id === W.id));
   // its folder isn't known: named; every turn isn't there yet
   assert.match((await tool("bridge_review", { reviewer: "openai", request: "Look." })).text, /name the folders or files in `paths`/);
   assert.match((await tool("bridge_auto", { on: true })).text, /name the folders or files in `paths`/);
   assert.match((await tool("bridge_auto", { on: true, every_turn: true, paths: [repo] })).text, /doesn't review every turn on its own/);
+  await assert.rejects(call("auto_set", { endpoint: W, on: true, everyTurn: true }), /doesn't review every turn on its own/);
+  assert.ok(!auto()?.on, "a rejected mode must not start a session");
   // once, from a new ChatGPT chat: the answer is handed to the chat in the App
   const once = await tool("bridge_review", { reviewer: "openai", request: "Look at a.js.", paths: [repo] });
   assert.match(once.text, /sent to a new ChatGPT thread \(gpt-new-\d+/);

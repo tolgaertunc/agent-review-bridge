@@ -17,7 +17,7 @@ flowchart LR
     R -- "[APPROVED]" --> W
 ```
 
-Either app can write or review: swap the two and it works the same way. Gemini joins as a reviewer for either, and a Gemini chat in the Antigravity App can write and ask Codex or Claude for reviews too; see [Gemini](#gemini-as-a-reviewer).
+Claude Desktop and ChatGPT Desktop can each request and answer reviews. The bridge can create a visible reviewer chat in ChatGPT Desktop or, with the optional bridge plugin, in the Antigravity App. For a visible Claude reviewer, join an existing Claude Code chat with a code once. For a review without opening a chat, the bridge can run Claude, Codex or Gemini through its CLI. See [Compatibility](#compatibility) for interactive terminal sessions.
 
 > **Status: beta.** One-off reviews and auto mode were tested with the real apps on macOS and Windows, in both directions (October-November 2026). Gemini, both through its CLI and in the Antigravity App, was tested on macOS in December 2026. The Codex side works through parts of ChatGPT Desktop that an app update can change; see [Compatibility](#compatibility).
 
@@ -39,7 +39,7 @@ From Codex, say the same with Claude: *"work with Claude on this"*. Gemini can r
 - **The loop runs itself:** the verdict comes back into the working chat on its own; the agent fixes, pushes back with reasons where it disagrees, and asks again.
 - **Your subscriptions, your machine:** no API keys and no extra service; the bridge runs locally.
 
-**Why not another tool?** Headless CLI wrappers run the reviewer in a background process and hand you its output. Here the reviewer is usually a chat you can see and steer, it keeps its context across rounds, and in auto mode the agent asks for reviews itself at the moments that matter. (Gemini can also run that way, through its CLI, when you don't need its chat.)
+**Why not another tool?** Headless CLI wrappers run the reviewer in a background process and hand you its output. Here the reviewer is usually a chat you can see and steer, it keeps its context across rounds, and in auto mode the agent asks for reviews itself at the moments that matter. (Claude, Codex and Gemini can also review through their CLIs.)
 
 ## Quick start
 

@@ -157,11 +157,19 @@ function hashes(cwd, files) {
 }
 
 // Resolve subdirectories to their own worktree root, never to the common Git directory.
-export function worktreeRoot(cwd) {
-  if (!cwd) return null;
+function worktreeRoot(cwd) {
   const absolute = path.resolve(cwd);
   try {
-    const root = fs.realpathSync.native(git(absolute, ["rev-parse", "--show-toplevel"]).trim());
+    let top;
+    try {
+      top = git(absolute, ["rev-parse", "--show-toplevel"]).trimEnd();
+    } catch {
+      // Retain the checkout boundary when Git reaches the hook's time budget.
+      const gitEntry = foundAbove(absolute, [".git"]);
+      if (!gitEntry) return absolute;
+      top = path.dirname(gitEntry);
+    }
+    const root = fs.realpathSync.native(top);
     // Keep the path spelling the session used (e.g. macOS /var), so an
     // approval already recorded under that spelling still applies.
     const relative = path.relative(root, fs.realpathSync.native(absolute));
@@ -170,6 +178,24 @@ export function worktreeRoot(cwd) {
   } catch {
     return absolute;
   }
+}
+
+// Keep the starting folder within its checkout, even after a shell cd.
+export function checkoutFolders(origin, cwd, previous = origin) {
+  if (origin === cwd) return { folder: origin, visited: origin };
+  const root = worktreeRoot(cwd);
+  const start = worktreeRoot(origin);
+  if (root === start) return { folder: origin, visited: origin };
+  try {
+    const common = (folder) => fs.realpathSync.native(path.resolve(folder, git(folder, ["rev-parse", "--git-common-dir"]).trimEnd()));
+    if (common(root) === common(start)) {
+      const folder = path.resolve(root, path.relative(start, origin));
+      return { folder, visited: folder };
+    }
+  } catch {
+    // Without a known relationship, keep the project folder.
+  }
+  return { folder: previous, visited: root, outside: true };
 }
 
 // Snapshot of the work tree (a turn's start or end), or null when cwd isn't
@@ -222,10 +248,14 @@ export function snapshotSummary(cwd, base, snap) {
     const changes = (key) => {
       const before = base[key] ?? {};
       const after = snap[key] ?? {};
-      return [Object.keys(after).filter((f) => !(f in before)), Object.keys(after).filter((f) => f in before && after[f] !== before[f])];
+      return [
+        Object.keys(after).filter((f) => !(f in before)),
+        Object.keys(after).filter((f) => f in before && after[f] !== before[f]),
+        Object.keys(before).filter((f) => !(f in after)),
+      ];
     };
-    const [added, edited] = changes("untracked");
-    const [newStaged, editedStaged] = changes("staged");
+    const [added, edited, removed] = changes("untracked");
+    const [newStaged, editedStaged, removedStaged] = changes("staged");
     const statLines = git(cwd, ["diff", "--stat", base.ref, snap.ref, "--", ...snapshotPathspec(cwd)]).trimEnd().split("\n").filter(Boolean);
     const stat = statLines.length > MAX_LIST + 1 ? [...statLines.slice(0, MAX_LIST), `… ${statLines.length - MAX_LIST - 1} more files`, statLines.at(-1)] : statLines;
     // the repository's first commit came in this turn: its diff is that whole
@@ -239,6 +269,8 @@ export function snapshotSummary(cwd, base, snap) {
       capList("Edited untracked files (content not tracked by git)", edited),
       capList("New staged files (no commit yet)", newStaged),
       capList("Edited staged files (no commit yet)", editedStaged),
+      capList("Files no longer untracked", removed),
+      !first && capList("Files no longer staged (no commit yet)", removedStaged),
     ]
       .filter(Boolean)
       .join("\n\n");

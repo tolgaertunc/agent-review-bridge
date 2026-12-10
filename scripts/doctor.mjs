@@ -187,6 +187,8 @@ function runs(cmd, shell) {
     ["SessionStart", "listen", true],
     ["SessionStart", "start", false],
     ["UserPromptSubmit", "prompt", false],
+    ["CwdChanged", "cwd", false],
+    ["PostToolUse", "cwd", false, "EnterWorktree|ExitWorktree"],
     ["Notification", "permission", false, "permission_prompt"],
   ];
   for (const [event, kind, rewake, matcher] of want) {

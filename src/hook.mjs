@@ -27,10 +27,11 @@
 // No network: the broker may be unreachable from a sandbox, so hooks read
 // state.json and write outbox files.
 
+import { sameEndpoint } from "./common.mjs";
 import fs from "node:fs";
 import path from "node:path";
-import { readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
-import { baseline, fingerprint, withinBudget, worktreeRoot } from "./git.mjs";
+import { readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
+import { baseline, fingerprint, withinBudget, checkoutFolders } from "./git.mjs";
 import { stampPrompt } from "./made.mjs";
 import { autoFor, claudeTurnPaths, AUTO_RULES, AUTO_RULES_SHORT, AUTO_RULES_EVERY, AUTO_RULES_EVERY_SHORT, AUTO_REMINDER, REMIND_AFTER, autoGuard, autoJoinWait, standingReviewer, GUARD_HEAD } from "./auto.mjs";
 import { rulesBlock } from "./rules.mjs";
@@ -45,8 +46,6 @@ const opt = (name) => {
 const app = opt("--app");
 const event = opt("--event");
 const LISTEN_MAX_MS = Number(process.env.AGENT_REVIEW_BRIDGE_LISTEN_MAX_S || 12 * 3600) * 1000;
-
-const sameEndpoint = (a, b) => !!a && !!b && a.app === b.app && a.id === b.id;
 
 function hookLog(entry) {
   try {
@@ -151,11 +150,19 @@ const stopBudget = () => {
 // The Claude MCP server inherits the starting directory. Pass it the last
 // directory reported by the main session, without waiting for the broker.
 const reportedCwd = event === "cwd" ? input.new_cwd ?? input.cwd : input.cwd;
+let directories;
 if (app === "claude" && !input.agent_id && ["start", "prompt", "cwd", "stop"].includes(event) && typeof reportedCwd === "string" && path.isAbsolute(reportedCwd)) {
+  const previous = claudeDirectories(endpoint);
+  const startup = event === "start" && [undefined, "startup", "clear"].includes(input.source);
+  const origin = previous?.origin ?? (startup ? reportedCwd : process.env.CLAUDE_PROJECT_DIR || reportedCwd);
+  const cwd = path.resolve(reportedCwd);
+  directories = previous?.cwd === cwd
+    ? previous
+    : { origin, cwd, ...withinBudget(t0 + stopBudget(), () => checkoutFolders(origin, cwd, previous?.folder)) };
   const file = claudeCwdFile(endpoint);
   const tmp = `${file}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(tmp, reportedCwd);
+    fs.writeFileSync(tmp, JSON.stringify(directories));
     fs.renameSync(tmp, file);
   } catch {
     fs.rmSync(tmp, { force: true });
@@ -171,9 +178,9 @@ function readBaseline() {
 }
 
 if (event === "cwd") {
-  if (app === "claude" && !input.agent_id && reportedCwd && (autoFor(readState(), endpoint)?.everyTurn || stateBehind())) {
+  if (directories && (autoFor(readState(), endpoint)?.everyTurn || stateBehind())) {
     const by = t0 + stopBudget();
-    const cwd = withinBudget(by, () => worktreeRoot(reportedCwd));
+    const cwd = directories.visited;
     const prev = readBaseline();
     const turnId = input.turn_id ?? input.prompt_id ?? prev?.turnId ?? null;
     const sameTurn = !prev?.turnId || prev.turnId === turnId;
@@ -184,7 +191,9 @@ if (event === "cwd") {
         const { baselines: saved, ...base } = prev;
         baselines[prev.cwd] = base;
       }
-      if (!Object.hasOwn(baselines, cwd)) baselines[cwd] = withinBudget(by, () => baseline(cwd));
+      if (!Object.hasOwn(baselines, cwd)) {
+        baselines[cwd] = { ...withinBudget(by, () => baseline(cwd)), outside: !!directories.outside };
+      }
       fs.writeFileSync(turnFile(endpoint), JSON.stringify({ cwd, turnId, baselines, at: t0 }));
     }
   }
@@ -283,10 +292,10 @@ if (event === "stop") {
     const base = readBaseline();
     fs.rmSync(turnFile(endpoint), { force: true });
     const by = t0 + stopBudget();
-    const cwd = app === "claude" && input.cwd
-      ? withinBudget(by, () => worktreeRoot(input.cwd))
-      : base?.cwd ?? input.cwd;
-    const start = base?.baselines?.[cwd] ?? (base?.cwd === cwd && base?.ref ? base : null);
+    const cwd = directories?.folder ?? (app === "claude" ? claudeDirectories(endpoint)?.folder : null) ?? base?.cwd ?? input.cwd;
+    const baselines = base?.baselines ?? (base?.cwd && base.ref ? { [base.cwd]: base } : {});
+    const start = baselines[cwd];
+    const visited = Object.fromEntries(Object.entries(baselines).filter(([folder]) => folder !== cwd));
     const active = app === "claude" ? claudeTurnPaths(cwd, auto) : Object.keys(auto?.paths ?? {});
     // what its review is put together from later, by the broker and away
     // from this hook's time limit. First what is quick, so the turn's review
@@ -296,8 +305,8 @@ if (event === "stop") {
       turnId: input.turn_id ?? input.prompt_id ?? null,
       lastMessage: input.last_assistant_message ?? "",
       cwd: cwd ?? null,
-      ...(app === "claude" && !behind && { scope: active }),
-      base: start && { head: start.head, ref: start.ref, untracked: start.untracked, ...(start.staged && { staged: start.staged }) },
+      ...(app === "claude" && { visited, ...(!behind && { scope: active }) }),
+      base: start?.ref ? { head: start.head, ref: start.ref, untracked: start.untracked, ...(start.staged && { staged: start.staged }) } : null,
       at: t0,
       more: true,
     });
@@ -308,12 +317,18 @@ if (event === "stop") {
       // path held then (the agent's own review of exactly that is recognised).
       // What isn't read in time is unknown; this is written all the same.
       const end = cwd ? withinBudget(by, () => baseline(cwd)) : null;
+      const snapshots = {};
+      for (const [folder, first] of Object.entries(visited)) {
+        if (Date.now() >= by) break;
+        snapshots[folder] = first?.ref ? withinBudget(by, () => baseline(folder)) : null;
+      }
       const ends = {};
-      for (const p of active) {
+      const visitedProjectPaths = Object.keys(visited).filter((p) => !visited[p]?.outside || snapshots[p]);
+      for (const p of new Set([...active, ...visitedProjectPaths])) {
         if (Date.now() >= by) break;
         ends[p] = withinBudget(by, () => fingerprint(p)).hash ?? null;
       }
-      writeOutbox("turn_facts", { endpoint, at: t0, snap: end && { ref: end.ref, untracked: end.untracked, ...(end.staged && { staged: end.staged }) }, ends });
+      writeOutbox("turn_facts", { endpoint, at: t0, snap: end && { ref: end.ref, untracked: end.untracked, ...(end.staged && { staged: end.staged }) }, ends, snapshots });
       // the next turn starts where this one ended, even if no prompt hook runs
       // before it (the prompt hook replaces it when one does)
       if (end) fs.writeFileSync(turnFile(endpoint), JSON.stringify({ ...end, turnId: null, at: Date.now() }));
@@ -420,7 +435,7 @@ if (event === "prompt") {
     if (!turnId || prev?.turnId !== turnId) {
       // within the same budget as the Stop hook's facts (none in time: unknown)
       const base = input.cwd
-        ? withinBudget(Date.now() + stopBudget(), () => baseline(app === "claude" ? worktreeRoot(input.cwd) : input.cwd))
+        ? withinBudget(Date.now() + stopBudget(), () => baseline(directories?.folder ?? input.cwd))
         : null;
       if (base) fs.writeFileSync(turnFile(endpoint), JSON.stringify({ ...base, turnId, at: Date.now() }));
       else fs.rmSync(turnFile(endpoint), { force: true });
