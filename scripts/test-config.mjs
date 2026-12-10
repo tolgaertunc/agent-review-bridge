@@ -88,6 +88,17 @@ try {
       assert.deepEqual(codexPermissions({ codexSandbox: sandbox, codexApprovals: approvals }), { sandbox, approvalPolicy: "on-request", approvalsReviewer: reviewer[approvals] });
   console.log("2d codexSandbox and codexApprovals: read-only and the user unless set to a known value; each as the app-server takes it");
 
+  // 2e values the settings don't take are named, next to the default used
+  // instead (codexWake's is in the error); valid ones, and a file's own
+  // "invalid" or "errorKind" key, aren't
+  put(JSON.stringify({ openClosedApps: "sometimes", geminiWebSearch: false, codexWake: "auto", codexSandbox: null, readChatsInReviewers: true, autoReviews: "every-turn", another: 1 }));
+  c = readConfig();
+  assert.deepEqual(c.invalid, { openClosedApps: "sometimes", codexSandbox: null, readChatsInReviewers: true });
+  assert.deepEqual([c.openClosedApps, c.geminiWebSearch, c.codexSandbox, c.readChatsInReviewers, c.autoReviews, c.another], ["ask", "off", "read-only", undefined, "every-turn", 1]);
+  put(JSON.stringify({ openClosedApps: "always", invalid: { codexSandbox: 1 }, errorKind: "json" }));
+  assert.deepEqual([readConfig().invalid, readConfig().errorKind], [undefined, undefined]);
+  console.log("2e values the settings don't take are named");
+
   // 3 broken after a good read: the settings last read stay, not the defaults
   put(JSON.stringify({ openClosedApps: "always" }));
   assert.equal(readConfig().openClosedApps, "always");

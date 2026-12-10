@@ -69,7 +69,7 @@ At user level, so it covers every project:
 - Claude Code: adds the bridge's MCP server (`claude mcp add-json -s user`), adds its hooks to `~/.claude/settings.json`, and allows the bridge's own tools there without a permission prompt (a chat woken by the bridge can't wait for a click).
 - ChatGPT Desktop: adds the MCP server to `~/.codex/config.toml`, its tools approved by default for the same reason, and its hooks to `~/.codex/hooks.json`.
 - The Antigravity App, only with `--antigravity`: adds the bridge's plugin (its MCP server, hooks and a sidecar) under `~/.gemini/config/plugins/agent-review-bridge/` and enables it in the App's `config.json`. The headless Gemini reviewer needs no install.
-- The bridge's own settings: writes `config.json` with the defaults if there is none (see [Settings](#settings)). One that is there is left as it is, and uninstalling keeps it.
+- The bridge's own settings: writes `config.json` with the defaults if there is none (see [Configuration](docs/configuration.md)). One that is there is left as it is, and uninstalling keeps it.
 - Before it edits `settings.json`, `config.toml` or `hooks.json`, it saves a copy next to each (`*.bak-<time>`). Your other settings and hooks stay as they are. The hooks point at this folder: re-run the installer if you move it.
 
 </details>
@@ -216,21 +216,7 @@ The file (up to 8,000 characters) reaches every chat that is linked or has just 
 
 ## Settings
 
-The bridge's settings are in `config.json`, in the same folder as `rules.md`. The installer writes it with the defaults if there is none. The bridge reads it each time it needs a setting, so a change needs no restart.
-
-| Setting | Values | Default | What it does |
-|---|---|---|---|
-| `openClosedApps` | `"ask"`, `"always"` | `"ask"` | Whether the agent asks you before the bridge opens a closed app or session ([When the other side is closed](#when-the-other-side-is-closed)) |
-| `autoReviews` | `"key-moments"`, `"every-turn"` | `"key-moments"` | Whether auto mode's agent asks for reviews at the moments that matter, or every turn is reviewed on its own |
-| `geminiWebSearch` | `"on"`, `"off"` | `"on"` | Whether a Gemini reviewer can search the web |
-| `codexWake` | `"auto"`, `"never"` | `"auto"` | Whether a message for a Codex chat wakes ChatGPT Desktop (`"never"` for the Codex CLI) |
-| `readChatsInReviewers` | `"allow"` | not set | Lets chats that review for another chat read your chats |
-| `codexSandbox` | `"read-only"`, `"workspace-write"`, `"danger-full-access"` | `"read-only"` | The sandbox of the ChatGPT chats the bridge makes: read-only; writing in their folder and temporary folders, without network (to run tests, say); or none |
-| `codexApprovals` | `"user"`, `"auto"` | `"user"` | Who answers those chats' requests to go beyond their sandbox: you, in ChatGPT Desktop, or ChatGPT's own approval reviewer for you (`"auto"`) |
-
-`codexSandbox` and `codexApprovals` apply only to the ChatGPT chats the bridge makes; a chat of yours you bring in keeps its own. The bridge sets them when it makes a chat and again before each message to it, since a chat's sandbox was seen to change later (why isn't known yet). While another process, usually ChatGPT Desktop, has the chat open, they can't be set again: no other process can load that chat. The message then goes all the same, and whoever waits is told once that the chat may run with other permissions than these, wider or narrower, and which ones isn't known (`bridge_status` lists such chats under `permissionsNotApplied`). If they can't be set otherwise (ChatGPT refuses them, or the chat still has messages queued, in which case ChatGPT Desktop is woken to run them where `codexWake` allows), the message isn't sent with whatever the chat had: it waits and is tried again every few minutes, and whoever waits for it is told why. Messages to one such chat go one at a time. `bridge_status` shows both settings (`codexChats`) and `doctor` checks them. With any of them, the chats are still told not to change your project; only `"read-only"` has the sandbox stop them, and even then a request to go beyond it can be approved: with `"codexApprovals": "auto"`, without you being asked.
-
-Measured on Windows only (ChatGPT Desktop 26.1123, December 2026), in a project folder Codex is set to trust: new chats ran with the settings given; a chat no other process had open took new ones, in both directions; and with `"auto"`, ChatGPT's reviewer approved a read-only chat's request to write a file. In a temporary folder not on Codex's trusted list, chats ran read-only whatever was asked for, though ChatGPT had taken the setting; whether trust is the reason hasn't been checked.
+Every setting and its values: [docs/configuration.md](docs/configuration.md).
 
 ## Cleaning up the chats the bridge made
 
@@ -258,7 +244,7 @@ Messages the bridge sends on its own don't ask. A message for a closed Claude se
 - **What is sent:** the agent's review request (or, when every turn is reviewed, your message for that turn and the agent's final answer), and whatever the reviewer reads from your folders. It goes to the reviewer's vendor. `include_diff` also pastes the changes into the request, for a reviewer that can't read the paths. A Gemini reviewer's request and what it reads go to Google, under your Antigravity account's data settings. The request and the answer of a run lie in a folder only you can read (`runs` in the bridge's state folder) until the answer is taken in.
 - **Secret paths are filtered by name:** file lists, diffs and commands exclude paths matching patterns such as `.env*`, key and certificate extensions, `*secret*`, `*credential*`, `.netrc`, `.npmrc`, and folders such as `secrets/`, `.ssh/`, `.aws/`; the reviewer is told not to open them. In git folders these patterns are case-sensitive, so names such as `.ENV` or `ID_RSA` can still be included. Outside git the matching ignores case. This is no content scan: a secret inside another file, in the agent's request, in your messages or in an agent's answer is sent as it is.
 - **The other agent can't give orders:** its messages are marked as agent messages, not user instructions, and can't authorize anything.
-- **Reviewer chats the bridge creates run read-only:** in Codex through its sandbox (unless you choose another with `codexSandbox`, see [Settings](#settings)); in the Antigravity App through permission rules, as far as the App allows (see [A Gemini chat in the Antigravity App](#a-gemini-chat-in-the-antigravity-app)). Gemini run through its CLI gets read-only settings of its own. A chat that joins with a code keeps its own permissions; it is told not to act on the project.
+- **Reviewer chats the bridge creates run read-only:** in Codex through its sandbox (unless you choose another with `codexSandbox`, see [Configuration](docs/configuration.md#the-chatgpt-chats-permissions)); in the Antigravity App through permission rules, as far as the App allows (see [A Gemini chat in the Antigravity App](#a-gemini-chat-in-the-antigravity-app)). Gemini run through its CLI gets read-only settings of its own. A chat that joins with a code keeps its own permissions; it is told not to act on the project.
 - **Reading a chat sends it to the reader's vendor.** Agents are told to read only a chat you asked for, and chats that review for another chat can't read chats (`"readChatsInReviewers": "allow"` in `config.json` changes that).
 - **Local only:** the bridge's broker listens on `127.0.0.1` and requires a token. Its state lives in your user folder; old messages are pruned after a day (read) or a week.
 
@@ -294,10 +280,6 @@ Run `npm run doctor` first; it prints a fix for each problem it finds.
 - **A Gemini chat in the App never answers:** run `node scripts/install.mjs --antigravity` and restart the App; `doctor` checks its plugin and sidecar.
 - **The installer can't find the Claude Code CLI:** it prints the `claude mcp add-json` command to run yourself, or set `AGENT_REVIEW_BRIDGE_CLAUDE_BIN` and run it again.
 - **The bundled `codex` isn't found:** set `AGENT_REVIEW_BRIDGE_CODEX_BIN` to the `codex` the bridge should run; `doctor` shows which one is used. That only chooses the CLI: it doesn't tell the bridge that ChatGPT Desktop is installed. The bridge wakes ChatGPT Desktop only where it finds the `codex` the app installs in its standard place (`%LOCALAPPDATA%\OpenAI\Codex\bin` on Windows, `ChatGPT.app` in `/Applications` or `~/Applications` on macOS); otherwise `"codexWake": "auto"` acts as `"never"`.
-
-A `config.json` that is there but can't be read, or isn't valid JSON, is never taken for no settings. The settings last read from it stay in force, or the defaults until one was read. Each of the bridge's processes keeps what it read itself, so one started while the file is broken (a new chat's server, say) uses the defaults. `bridge_status` (`configError`) and `doctor` say what's wrong, and the bridge doesn't write over it. No `config.json` at all means the defaults.
-
-Other settings: `AGENT_REVIEW_BRIDGE_AGY_BIN` (Antigravity CLI), `AGENT_REVIEW_BRIDGE_CONFIG_DIR` (where `rules.md` and `config.json` live), `AGENT_REVIEW_BRIDGE_DIR` (state), `AGENT_REVIEW_BRIDGE_PORT` (broker port, default 7457), `AGENT_REVIEW_BRIDGE_MAX_ROUNDS` (default 6).
 
 ## Known limits
 

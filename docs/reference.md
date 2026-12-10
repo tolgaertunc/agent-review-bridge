@@ -128,7 +128,7 @@ npm test
 | `scripts/test-link.mjs` | Links, reviews and rounds, several reviewers and combined results, busy Claude sessions, hooks, rules, auto mode's approvals and end-of-turn check, auto mode reviewing every turn and its fix loop, advisor links from an earlier version, pruning, broker handover. |
 | `scripts/test-failure.mjs` | When no answer is coming: failed ChatGPT turns and the 6-hour watch, Claude's `StopFailure`, usage limits, time-limited app-server calls, auto mode's fresh start. |
 | `scripts/test-install.mjs` | Install, reinstall and uninstall against throwaway config folders. |
-| `scripts/test-doctor.mjs` | `doctor` on a missing install, untrusted Codex hooks, the rules file. |
+| `scripts/test-doctor.mjs` | `doctor` on a missing install, untrusted Codex hooks, the rules file, the settings. |
 | `scripts/test-headless.mjs` | Reviewers the bridge runs itself (Gemini), with a stand-in for the CLI: rounds in one conversation, no answer taken for an approval, with other reviewers, one run at a time, the broker's owner gone at any point, the MCP tools of both sides. |
 | `scripts/test-antigravity.mjs` | Gemini chats in the Antigravity App, with a stand-in for its `agentapi`: handing over once whatever is stopped when, which turn handled which request, deleted chats, the MCP tools. |
 
