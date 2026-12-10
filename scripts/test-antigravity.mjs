@@ -496,6 +496,13 @@ console.log("6 only the bridge's own tools are approved by its hook");
   // beside a ChatGPT chat as well, and not used if auto mode changed meanwhile
   const on = { on: true, every_turn: false, paths: [repo], reviewer: "antigravity", model: "neon", effort: "high" };
   const n = made().length;
+  // a code and a chat's id together name two reviewers for one place, in any
+  // place: refused before anything is made
+  const clash = { reviewer: "join", thread_id: "gpt-main" };
+  const before = links();
+  for (const [name, args] of [["bridge_auto", { ...on, ...clash }], ["bridge_auto", { ...on, also: [clash] }], ["bridge_review", { ...ask, ...clash }], ["bridge_review", { ...ask, also: [clash] }]])
+    assert.match((await tool(name, args)).text, /^Nothing (changed|was sent): reviewer='join' takes the chat that joins with a code/);
+  assert.deepEqual([made().length, links(), auto()], [n, before, undefined]);
   assert.match((await tool("bridge_auto", on)).text, /with Gemini chat [0-9a-f-]{36} \(gemini-4-neon-high\) in Antigravity as the reviewer/);
   const first = auto().reviewer;
   assert.equal(auto().model ?? null, null, "its model isn't taken for a ChatGPT chat's");

@@ -106,6 +106,7 @@ export const REVIEWERS = [...chatReviewers, ...Object.keys(HEADLESS)];
 const THREAD_AND_RUN = "thread_id names a chat in an app; leave it out for a reviewer the bridge runs itself (for a Gemini chat in the Antigravity App, use reviewer='antigravity')";
 export async function makeNamed(named) {
   for (const x of named) {
+    if (x.reviewer === "join" && x.thread_id) return { refused: "reviewer='join' takes the chat that joins with a code, thread_id names one; pass only one of them." };
     if (x.reviewer === "antigravity") {
       if (!antigravityPlugin()) return { refused: NO_PLUGIN };
       if (!x.thread_id) {

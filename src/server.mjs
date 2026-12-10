@@ -749,7 +749,6 @@ server.registerTool(
   async ({ on, model, effort, thread_id, reviewer, new_reviewer, every_turn, paths = [], also, open, remember }, extra) => {
     const endpoint = await self(extra);
     if (!endpoint) return text("Can't tell which chat this is.");
-    if (reviewer === "join" && thread_id) return text("Nothing changed: reviewer='join' takes the chat that joins with a code, thread_id names one; pass only one of them.");
     const ownChat = namedEndpoint(endpoint.app, endpoint.id);
     const mainChat = namedEndpoint(reviewer, thread_id);
     const extraChats = (also ?? []).map((x) => namedEndpoint(x.reviewer, x.thread_id)).filter(Boolean);
