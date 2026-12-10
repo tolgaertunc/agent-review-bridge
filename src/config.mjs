@@ -108,6 +108,8 @@ export function readConfig() {
 export function codexPermissions({ codexSandbox, codexApprovals } = readConfig()) {
   return { sandbox: codexSandbox, approvalPolicy: "on-request", approvalsReviewer: APPROVALS[codexApprovals] };
 }
+// why they couldn't be set, for a chat another process has loaded
+export const openElsewhere = (error) => `another process, usually ChatGPT Desktop, has this chat open (${error})`;
 // what a message fails with when they couldn't be set before it
 export const NOT_SET = "not sent: the chat's sandbox and approvals (codexSandbox, codexApprovals in config.json) couldn't be set";
 

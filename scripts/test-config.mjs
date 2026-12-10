@@ -337,11 +337,11 @@ try {
       await until7(() => narrowed()?.dispatch?.state === "sent", "it to count as sent");
       assert.ok(st7().links[held.linkId].active, "and its review is still open for the answer");
 
-      // ChatGPT Desktop has the chat open, so its settings can't be set: two
+      // another process has the chat open, so its settings can't be set: two
       // messages in a row both go all the same; whoever waits is told once
       // that what the chat runs with isn't known, and it's in bridge_status
       fs.writeFileSync(path.join(data7, "fake-codex.json"), JSON.stringify({ settingsOpen: "thread gm already has an active writer" }));
-      const notApplied = () => st7().notes.filter((n) => /couldn't be set first: ChatGPT Desktop has this chat open \(thread gm already has an active writer\)/.test(n.text));
+      const notApplied = () => st7().notes.filter((n) => /couldn't be set first: another process, usually ChatGPT Desktop, has this chat open \(thread gm already has an active writer\)/.test(n.text));
       owner7.stdin.write(review("gm", "Open one."));
       await until7(() => deliveredTo("gm", "Open one."), "the first while Desktop has the chat open");
       owner7.stdin.write(review("gm", "Open two!"));
@@ -351,6 +351,21 @@ try {
       assert.equal(notApplied().length, 1, "told once");
       assert.match(notApplied()[0].text, /config\.json asks for sandbox "read-only" with the user answering its requests; what that chat actually runs with isn't known/);
       assert.ok(st7().permsUnapplied?.gm, "kept, for bridge_status");
+      // bridge_status says it to the chats it concerns (the reviewer itself,
+      // one it reviewed for), not to another chat; asked for no chat, to all
+      fs.rmSync(path.join(data7, "seen.json"), { force: true });
+      owner7.stdin.write(
+        `const seen = {}; for (const [k, endpoint] of Object.entries({ requester: { app: "claude", id: "c-gm-5" }, itself: { app: "openai", id: "gm" }, other: { app: "claude", id: "c-gu-5" }, stranger: { app: "claude", id: "nobody" }, all: null })) seen[k] = !!(await b.call("status", endpoint ? { endpoint } : {})).permissionsNotApplied?.gm; ` +
+          `(await import("node:fs")).writeFileSync(${JSON.stringify(path.join(data7, "seen.json"))}, JSON.stringify(seen));`,
+      );
+      const seen = await until7(() => {
+        try {
+          return JSON.parse(fs.readFileSync(path.join(data7, "seen.json"), "utf8"));
+        } catch {
+          return null;
+        }
+      }, "the statuses");
+      assert.deepEqual(seen, { requester: true, itself: true, other: false, stranger: false, all: true }, "only where it concerns the chat");
       // set again later: the mark goes, and a later refusal is told again
       fs.writeFileSync(path.join(data7, "fake-codex.json"), JSON.stringify({}));
       owner7.stdin.write(review("gm", "Closed again."));

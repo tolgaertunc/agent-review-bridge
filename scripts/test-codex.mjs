@@ -152,11 +152,11 @@ const create = (s, args) => createThreadOn(s, { name: "x", seed: "y", permission
   await assert.rejects(setPermissionsOn(busy, "T1", permissions), (e) => /^not sent: the chat's sandbox and approvals .*: the chat still has 1 message\(s\) queued/.test(e.message) && e.queued === 1);
   assert.deepEqual(methods(busy), ["thread/queue/list"], "not loaded with something queued");
   assert.deepEqual(await setPermissionsOn(session(), "T1", permissions), { applied: true });
-  // a chat ChatGPT Desktop has open: not loadable here, so not set, and said (the message goes all the same)
+  // a chat another process has open: not loadable here, so not set, and said (the message goes all the same)
   const open = session();
   const rpc = open.rpc;
   open.rpc = async (method, params) => (method === "thread/resume" ? Promise.reject(rpcError(-32600, "thread T1 already has an active writer")) : rpc(method, params));
-  assert.deepEqual(await setPermissionsOn(open, "T1", permissions), { applied: false, why: "ChatGPT Desktop has this chat open (thread T1 already has an active writer)" });
+  assert.deepEqual(await setPermissionsOn(open, "T1", permissions), { applied: false, why: "another process, usually ChatGPT Desktop, has this chat open (thread T1 already has an active writer)" });
   const refusedSettings = session({ resumeFails: true });
   await assert.rejects(setPermissionsOn(refusedSettings, "T1", permissions), /^Error: not sent: the chat's sandbox and approvals .*: unknown field `approvalsReviewer`$/);
   console.log("codex 12 settings before a message: own session, queue looked at, loaded with them and let go; not with something queued; refused, said");

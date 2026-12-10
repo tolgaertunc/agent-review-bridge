@@ -15,7 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { findCodexCli, openUrl, dataDir, codexHome, commandOf } from "./platform.mjs";
 import { assemble, normalizeName, inFolder } from "./readchat.mjs";
-import { NOT_SET } from "./config.mjs";
+import { NOT_SET, openElsewhere } from "./config.mjs";
 
 // No call waits for ever: an app-server that doesn't answer is given up on
 const RPC_MS = 60_000;
@@ -222,11 +222,12 @@ export async function sendToThread(threadId, prompt, { wake = true, clientId = c
 // while the chat's queue holds anything: loaded here, the chat could run it
 // itself. Then ChatGPT Desktop is woken to run what's queued, if this
 // delivery may wake it (`wake`, see codexWakes). Throws NOT_SET's error when
-// they can't be set. A chat ChatGPT Desktop has open can't be loaded
-// anywhere else (measured: "already has an active writer"), so there they
-// can't be set at all: { applied: false, why }, and the message goes all the
-// same (the user's choice), with the chat's permissions unknown. Otherwise
-// { applied: true }.
+// they can't be set. A chat another process has open (measured with ChatGPT
+// Desktop: "already has an active writer") can't be loaded here, so there
+// they can't be set at all: { applied: false, why }, and the message goes all
+// the same (the user's choice), with the chat's permissions unknown.
+// Otherwise { applied: true }: ChatGPT took them (not proof of what it runs
+// the turn with: in a folder Codex isn't told to trust, it ran read-only).
 export async function setPermissions(threadId, permissions, { wake = false, ...opts } = {}) {
   try {
     return await withServer((s) => setPermissionsOn(s, threadId, permissions), opts);
@@ -246,7 +247,7 @@ export async function setPermissionsOn(s, threadId, permissions) {
     await s.rpc("thread/resume", { threadId, excludeTurns: true, ...permissions });
   } catch (e) {
     const why = String(e.message || e);
-    if (!queued && HELD_OPEN.test(why)) return { applied: false, why: `ChatGPT Desktop has this chat open (${why})` };
+    if (!queued && HELD_OPEN.test(why)) return { applied: false, why: openElsewhere(why) };
     throw Object.assign(new Error(`${NOT_SET}: ${why}`), { queued });
   }
   // (the session ends right after, which lets it go too)
@@ -254,7 +255,7 @@ export async function setPermissionsOn(s, threadId, permissions) {
   return { applied: true };
 }
 
-// what thread/resume answers for a chat another process (ChatGPT Desktop) has loaded
+// what thread/resume answers for a chat another process has loaded
 const HELD_OPEN = /already has an active writer/i;
 
 // what a send called off before it was queued fails with

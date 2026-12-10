@@ -21,7 +21,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dataDir, openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf } from "./platform.mjs";
 import { autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
-import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET } from "./config.mjs";
+import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET, openElsewhere } from "./config.mjs";
 import { MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
 import { minimalTurnRequest } from "./request.mjs";
 import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, headlessBin } from "./headless.mjs";
@@ -539,7 +539,7 @@ function deliverToCodex(threadId, text, dispatch, wanted, permissions) {
 }
 
 // (resolves with `{ applied }` when `permissions` were asked for: false with
-// `why` when ChatGPT Desktop has the chat open and they couldn't be set, the
+// `why` when another process has the chat open and they couldn't be set, the
 // message sent all the same; nothing when none were)
 async function deliverOnce(threadId, text, { clientId, wake }, wanted, permissions) {
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
@@ -553,13 +553,13 @@ async function deliverOnce(threadId, text, { clientId, wake }, wanted, permissio
     }
     // (deliverDelay: the app-server takes that long to come up)
     if (f.deliverDelay) await new Promise((r) => setTimeout(r, f.deliverDelay));
-    // (settingsFail: ChatGPT refuses the chat's settings; settingsOpen: ChatGPT
-    // Desktop has the chat open, so they can't be set; settingsDelay: setting them takes that long)
+    // (settingsFail: ChatGPT refuses the chat's settings; settingsOpen: another
+    // process has the chat open, so they can't be set; settingsDelay: setting them takes that long)
     let set;
     if (permissions) {
       logEvent({ op: "fake-codex-settings-start", threadId });
       if (f.settingsDelay) await new Promise((r) => setTimeout(r, f.settingsDelay));
-      set = f.settingsOpen ? { applied: false, why: `ChatGPT Desktop has this chat open (${f.settingsOpen})` } : { applied: !f.settingsFail };
+      set = f.settingsOpen ? { applied: false, why: openElsewhere(f.settingsOpen) } : { applied: !f.settingsFail };
       logEvent({ op: "fake-codex-settings", threadId, permissions, ok: set.applied });
       if (f.settingsFail) throw new Error(`${NOT_SET}: ${f.settingsFail}`);
     }
@@ -572,11 +572,11 @@ async function deliverOnce(threadId, text, { clientId, wake }, wanted, permissio
     }
     return set;
   }
-  const { sendToThread, setPermissions } = await import("./codex.mjs");
+  const { sendToThread, setPermissions, NOT_WANTED } = await import("./codex.mjs");
   let set;
   if (permissions) {
     // (called off already: not even its settings)
-    if (wanted && !wanted()) throw new Error("not sent: called off before it was queued");
+    if (wanted && !wanted()) throw new Error(NOT_WANTED);
     // (however that fails, as when ChatGPT doesn't answer, nothing was queued)
     set = await setPermissions(threadId, permissions, { wake, deadlineMs: 60_000 }).catch((e) => {
       const why = String(e.message || e);
@@ -1301,7 +1301,7 @@ class BrokerState {
   }
 
   // A message went to a chat the bridge made whose sandbox and approvals
-  // couldn't be set first, because ChatGPT Desktop had it open (`set`, see
+  // couldn't be set first, because another process had it open (`set`, see
   // setPermissions): sent all the same, as the user chose, but the chat may
   // run with other permissions than codexSandbox and codexApprovals ask for,
   // wider or narrower, and which ones isn't known. Whoever waits is told once
@@ -1647,6 +1647,10 @@ class BrokerState {
     // was just answered); older ones are only counted
     const all = Object.values(s.links).filter(mine);
     const open = all.filter((l) => l.active);
+    // the ChatGPT chats this chat has to do with: itself, the other side of
+    // its links, and its auto mode's pairing (asked for no chat: all of them)
+    const concerns = (chat) => !endpoint || sameEndpoint(chat, endpoint) || pairedIn(s, endpoint, chat) || all.some((l) => sameEndpoint(l.primary, chat) || sameEndpoint(l.advisor, chat));
+    const unapplied = Object.entries(s.permsUnapplied ?? {}).filter(([id]) => concerns({ app: "openai", id }));
     const recent = all
       .filter((l) => !l.active && Date.now() - (l.closedAt ?? l.createdAt) < STATUS_RECENT.ms)
       .sort((a, b) => (b.closedAt ?? 0) - (a.closedAt ?? 0))
@@ -1676,8 +1680,8 @@ class BrokerState {
           .map((e) => [autoKey(e), s.endpoints[autoKey(e)].lastFailure]),
       ),
       // ChatGPT chats the bridge made whose permissions couldn't be set before
-      // the last message (ChatGPT Desktop had them open), with since when
-      ...(Object.keys(s.permsUnapplied ?? {}).length && { permissionsNotApplied: s.permsUnapplied }),
+      // the last message (another process had them open), with since when
+      ...(unapplied.length && { permissionsNotApplied: Object.fromEntries(unapplied) }),
       // auto mode, without the turns' own texts
       ...(endpoint &&
         s.auto?.[autoKey(endpoint)] && {
