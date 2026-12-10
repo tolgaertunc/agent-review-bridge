@@ -21,13 +21,13 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dataDir, openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf } from "./platform.mjs";
 import { autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
-import { readConfig, wakeUnknown, wakeHere } from "./config.mjs";
+import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET, openElsewhere } from "./config.mjs";
 import { MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
 import { minimalTurnRequest } from "./request.mjs";
 import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, headlessBin } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { messageKey } from "./antigravity.mjs";
-import { remember } from "./made.mjs";
+import { remember, isRecorded } from "./made.mjs";
 
 export { MAX_TEXT, REVIEWER_ROLE };
 
@@ -57,7 +57,7 @@ const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 35);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 36);
 
 export const SIDES = ["claude", "openai"];
 // Chats a listener hands their messages to, and whose hooks report the end of
@@ -110,7 +110,8 @@ const WATCH = Object.fromEntries(
   // (limits: how long ChatGPT's usage limits, once read, are taken as they were)
   // (closed, closedMax: while ChatGPT is closed, how long a turn's review
   // waits before it looks again, at first and at most)
-  Object.entries({ first: 15_000, second: 60_000, every: 60_000, deadline: 6 * 3600_000, read: 15_000, stuck: 60_000, approval: 60_000, unheard: 10 * 60_000, limits: 30_000, closed: 15_000, closedMax: 2 * 60_000 }).map(([k, v]) => [
+  // (held: how long a message whose chat's settings couldn't be set waits before it's tried again)
+  Object.entries({ first: 15_000, second: 60_000, every: 60_000, deadline: 6 * 3600_000, read: 15_000, stuck: 60_000, approval: 60_000, unheard: 10 * 60_000, limits: 30_000, closed: 15_000, closedMax: 2 * 60_000, held: 2 * 60_000 }).map(([k, v]) => [
     k,
     Math.max(20, v * WATCH_SCALE),
   ]),
@@ -521,8 +522,26 @@ export const codexWakes = (wake = readConfig().codexWake) => wakeHere(wake) === 
 
 // `wanted()`: still to be sent? Asked right before it is queued (a delivery
 // can take seconds to get there): a prompt called off meanwhile isn't sent.
-// `wake` is the attempt's own choice (see codexWakes).
-async function deliverToCodex(threadId, text, { clientId, wake }, wanted) {
+// `wake` is the attempt's own choice (see codexWakes). `permissions`: the
+// sandbox and approvals set first, for a chat the bridge made (none for a
+// chat of the user's: its own stay); if they can't be set, nothing is sent.
+// Such a chat gets one delivery at a time: another one's message must never
+// be queued while the session that sets the settings has the chat loaded,
+// which could run it itself (see setPermissions).
+const deliveringTo = new Map();
+function deliverToCodex(threadId, text, dispatch, wanted, permissions) {
+  if (!permissions) return deliverOnce(threadId, text, dispatch, wanted, null);
+  const run = (deliveringTo.get(threadId) ?? Promise.resolve()).catch(() => {}).then(() => deliverOnce(threadId, text, dispatch, wanted, permissions));
+  deliveringTo.set(threadId, run);
+  const done = () => deliveringTo.get(threadId) === run && deliveringTo.delete(threadId);
+  run.then(done, done);
+  return run;
+}
+
+// (resolves with `{ applied }` when `permissions` were asked for: false with
+// `why` when another process has the chat open and they couldn't be set, the
+// message sent all the same; nothing when none were)
+async function deliverOnce(threadId, text, { clientId, wake }, wanted, permissions) {
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "fail") throw new Error("ChatGPT Desktop not reachable (test)");
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "slow") await new Promise((r) => setTimeout(r, 1500));
@@ -534,6 +553,16 @@ async function deliverToCodex(threadId, text, { clientId, wake }, wanted) {
     }
     // (deliverDelay: the app-server takes that long to come up)
     if (f.deliverDelay) await new Promise((r) => setTimeout(r, f.deliverDelay));
+    // (settingsFail: ChatGPT refuses the chat's settings; settingsOpen: another
+    // process has the chat open, so they can't be set; settingsDelay: setting them takes that long)
+    let set;
+    if (permissions) {
+      logEvent({ op: "fake-codex-settings-start", threadId });
+      if (f.settingsDelay) await new Promise((r) => setTimeout(r, f.settingsDelay));
+      set = f.settingsOpen ? { applied: false, why: openElsewhere(f.settingsOpen) } : { applied: !f.settingsFail };
+      logEvent({ op: "fake-codex-settings", threadId, permissions, ok: set.applied });
+      if (f.settingsFail) throw new Error(`${NOT_SET}: ${f.settingsFail}`);
+    }
     if (wanted && !wanted()) throw new Error("not sent: called off before it was queued");
     logEvent({ op: "fake-codex-deliver", threadId, text, clientId, wake });
     if (f.deliverHang) await new Promise(() => {});
@@ -541,10 +570,21 @@ async function deliverToCodex(threadId, text, { clientId, wake }, wanted) {
       await new Promise((r) => setTimeout(r, f.deliverRejectAfter));
       throw new Error("no answer from ChatGPT Desktop within 60 s (test)");
     }
-    return;
+    return set;
   }
-  const { sendToThread } = await import("./codex.mjs");
+  const { sendToThread, setPermissions, NOT_WANTED } = await import("./codex.mjs");
+  let set;
+  if (permissions) {
+    // (called off already: not even its settings)
+    if (wanted && !wanted()) throw new Error(NOT_WANTED);
+    // (however that fails, as when ChatGPT doesn't answer, nothing was queued)
+    set = await setPermissions(threadId, permissions, { wake, deadlineMs: 60_000 }).catch((e) => {
+      const why = String(e.message || e);
+      throw why.startsWith(NOT_SET) ? e : new Error(`${NOT_SET}: ${why}`);
+    });
+  }
   await sendToThread(threadId, text, { clientId, wake, deadlineMs: 60_000, wanted });
+  return set;
 }
 
 // The prompts whose fate the bridge follows: a review's request (its
@@ -944,7 +984,9 @@ class BrokerState {
       // a "sending" left behind by an owner that died mid-send is retried,
       // unless its turn already ran (the thread had it after all)
       const stuck = ["sending", "checking"].includes(m.dispatch?.state) && Date.now() - m.dispatch.at > WATCH.stuck;
-      if (m.toEndpoint?.app !== "openai" || (m.dispatch && !stuck && m.dispatch.state !== "resend")) continue;
+      // held because its chat's sandbox and approvals couldn't be set (see hold): tried again in a while
+      const retry = m.dispatch?.state === "held" && Date.now() >= m.dispatch.retryAt && !this.settled(m);
+      if (m.toEndpoint?.app !== "openai" || (m.dispatch && !stuck && !retry && m.dispatch.state !== "resend")) continue;
       if (stuck && m.promptMatched) {
         m.dispatch = { ...m.dispatch, state: "sent", at: Date.now() };
         m.readAt ??= Date.now();
@@ -1001,22 +1043,29 @@ class BrokerState {
       // a late one from an earlier attempt can't undo what the thread confirmed
       const { attempt } = m.dispatch;
       const current = () => !this.retired && m.dispatch.attempt === attempt && m.dispatch.state === "sending";
+      // a chat the bridge made gets the user's codexSandbox and codexApprovals
+      // again first, in case ChatGPT Desktop changed them meanwhile; a chat of
+      // the user's keeps its own
+      const permissions = isRecorded("codex", m.toEndpoint.id) ? codexPermissions(cfg) : null;
       // (called off meanwhile, as when auto mode is turned off: not queued at all)
-      deliverToCodex(m.toEndpoint.id, inlineText(m), m.dispatch, current).then(
-        () => {
+      deliverToCodex(m.toEndpoint.id, inlineText(m), m.dispatch, current, permissions).then(
+        (set) => {
           if (!current()) return;
-          m.dispatch = { ...m.dispatch, state: "sent", at: Date.now() };
+          m.dispatch = { ...m.dispatch, state: "sent", at: Date.now(), ...(set && { permissions: set.applied ? "applied" : "not applied" }) };
           // the text is in the thread itself now (its queue, then its
           // history), so bridge_receive has nothing left to hand over
           m.readAt ??= Date.now();
           this.health(m, true);
-          logEvent({ op: "dispatch", id: m.id, to: m.toEndpoint, ok: true });
+          if (set) this.permissionsSet(m, permissions, set);
+          logEvent({ op: "dispatch", id: m.id, to: m.toEndpoint, ok: true, ...(set && { permissionsApplied: set.applied }) });
           this.save();
         },
         (e) => {
           if (!current()) return;
           const error = String(e.message || e);
           logEvent({ op: "dispatch", id: m.id, to: m.toEndpoint, ok: false, error });
+          // its chat's settings couldn't be set: nothing was queued
+          if (error.startsWith(NOT_SET)) return this.hold(m, error);
           // a watched one may have been queued anyway (a timeout): ask the
           // thread before telling whoever waits
           if (m.watch) return this.reconcile(m, error);
@@ -1230,6 +1279,54 @@ class BrokerState {
     this.fail(m, `it couldn't be handed to ChatGPT Desktop (${error})`, { unavailable: true });
   }
 
+  // The sandbox and approvals of the chat a message is for (codexSandbox,
+  // codexApprovals) couldn't be set, so nothing was queued: it isn't sent with
+  // whatever the chat had. It waits and is tried again every so often (the
+  // setting fixed, ChatGPT updated, the chat's queue run meanwhile), until it
+  // goes or its watch's deadline passes; whoever waits on it is told once.
+  hold(m, error) {
+    m.dispatch = { ...m.dispatch, state: "held", at: Date.now(), error, retryAt: Date.now() + WATCH.held };
+    this.health(m, false, error, { note: false });
+    const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
+    if (to)
+      this.tellWaitOnce(
+        m,
+        to,
+        "codex-permissions",
+        `${m.kind === "review-request" ? "Review request" : "Message"} ${m.id} for the ChatGPT chat ${m.toEndpoint.id} waits: ${error}. The bridge tries again every few minutes; if it doesn't go, tell the user (bridge_status shows why).`,
+        `held:${m.id}:codex-permissions`,
+      );
+    logEvent({ op: "held", id: m.id, error });
+    this.save();
+  }
+
+  // A message went to a chat the bridge made whose sandbox and approvals
+  // couldn't be set first, because another process had it open (`set`, see
+  // setPermissions): sent all the same, as the user chose, but the chat may
+  // run with other permissions than codexSandbox and codexApprovals ask for,
+  // wider or narrower, and which ones isn't known. Whoever waits is told once
+  // per chat, and again only after they could be set in between.
+  permissionsSet(m, asked, set) {
+    const chat = m.toEndpoint.id;
+    this.s.permsUnapplied ??= {};
+    if (set.applied) {
+      delete this.s.permsUnapplied[chat];
+      return;
+    }
+    if (this.s.permsUnapplied[chat]) return;
+    this.s.permsUnapplied[chat] = Date.now();
+    const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
+    if (!to) return;
+    this.note(
+      to,
+      `perms:${chat}:${this.s.permsUnapplied[chat]}`,
+      `${m.kind === "review-request" ? "Review request" : "Message"} ${m.id} went to the ChatGPT chat ${chat}, but its permissions couldn't be set first: ${set.why}. ` +
+        `config.json asks for sandbox "${asked.sandbox}" with ${asked.approvalsReviewer === "user" ? "the user" : "ChatGPT's own reviewer"} answering its requests; ` +
+        "what that chat actually runs with isn't known (it may be wider or narrower). Tell the user. The bridge tries again before each message, and says nothing more about this chat until they could be set.",
+    );
+    logEvent({ op: "permissions_not_applied", id: m.id, chat, why: set.why });
+  }
+
   // ----------------------------------------------------- no answer coming
   // A watched prompt's turn in its ChatGPT thread: checked early, then less
   // often, until it is settled or the deadline passes. The record lives in
@@ -1242,6 +1339,8 @@ class BrokerState {
     if (this.unsaved && this.save() === true) this.dispatch();
     else if (this.pendingLeft && !this.unsaved) this.dropPending();
     const now = Date.now();
+    // a message held for its chat's settings (see hold), due to be tried again
+    if (this.s.messages.some((m) => m.dispatch?.state === "held" && now >= m.dispatch.retryAt && !this.settled(m))) this.dispatch();
     let changed = false;
     this.collectRuns(); // (and clears what an earlier owner left)
     // turn reviews held back (no reviewer yet, a usage limit) go once they can
@@ -1548,6 +1647,10 @@ class BrokerState {
     // was just answered); older ones are only counted
     const all = Object.values(s.links).filter(mine);
     const open = all.filter((l) => l.active);
+    // the ChatGPT chats this chat has to do with: itself, the other side of
+    // its links, and its auto mode's pairing (asked for no chat: all of them)
+    const concerns = (chat) => !endpoint || sameEndpoint(chat, endpoint) || pairedIn(s, endpoint, chat) || all.some((l) => sameEndpoint(l.primary, chat) || sameEndpoint(l.advisor, chat));
+    const unapplied = Object.entries(s.permsUnapplied ?? {}).filter(([id]) => concerns({ app: "openai", id }));
     const recent = all
       .filter((l) => !l.active && Date.now() - (l.closedAt ?? l.createdAt) < STATUS_RECENT.ms)
       .sort((a, b) => (b.closedAt ?? 0) - (a.closedAt ?? 0))
@@ -1576,6 +1679,9 @@ class BrokerState {
           .filter((e) => e && !sameEndpoint(e, endpoint) && s.endpoints?.[autoKey(e)]?.lastFailure)
           .map((e) => [autoKey(e), s.endpoints[autoKey(e)].lastFailure]),
       ),
+      // ChatGPT chats the bridge made whose permissions couldn't be set before
+      // the last message (another process had them open), with since when
+      ...(unapplied.length && { permissionsNotApplied: Object.fromEntries(unapplied) }),
       // auto mode, without the turns' own texts
       ...(endpoint &&
         s.auto?.[autoKey(endpoint)] && {

@@ -15,6 +15,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { findCodexCli, openUrl, dataDir, codexHome, commandOf } from "./platform.mjs";
 import { assemble, normalizeName, inFolder } from "./readchat.mjs";
+import { NOT_SET, openElsewhere } from "./config.mjs";
 
 // No call waits for ever: an app-server that doesn't answer is given up on
 const RPC_MS = 60_000;
@@ -181,12 +182,13 @@ export function createThread(args, opts) {
 }
 
 // (on a given app-server session, so tests can stand one in)
-export async function createThreadOn(s, { model, effort, cwd, name, seed, sandbox, onCreated }) {
+// (`permissions`: its sandbox and approvals, codexPermissions())
+export async function createThreadOn(s, { model, effort, cwd, name, seed, permissions, onCreated }) {
   if (model) model = pickModel(await listModels(s), model, effort);
   const r = await s.rpc("thread/start", {
     model: model ?? null,
     cwd: cwd ?? process.cwd(),
-    sandbox: sandbox ?? null,
+    ...permissions,
     ...(effort && { config: { model_reasoning_effort: effort } }),
   });
   const threadId = r.thread.id;
@@ -212,6 +214,49 @@ export async function sendToThread(threadId, prompt, { wake = true, clientId = c
   if (wake) openUrl(`codex://threads/wake/${threadId}`);
   return { queued, clientId };
 }
+
+// A chat's sandbox and approvals (codexPermissions()), set before a message
+// to a chat the bridge made, in a session of its own: the chat is loaded with
+// them (thread/resume) and let go again, and the session that queues the
+// message (sendToThread) never has it loaded (see the top of this file). Not
+// while the chat's queue holds anything: loaded here, the chat could run it
+// itself. Then ChatGPT Desktop is woken to run what's queued, if this
+// delivery may wake it (`wake`, see codexWakes). Throws NOT_SET's error when
+// they can't be set. A chat another process has open (measured with ChatGPT
+// Desktop: "already has an active writer") can't be loaded here, so there
+// they can't be set at all: { applied: false, why }, and the message goes all
+// the same (the user's choice), with the chat's permissions unknown.
+// Otherwise { applied: true }: ChatGPT took them (not proof of what it runs
+// the turn with: in a folder Codex isn't told to trust, it ran read-only).
+export async function setPermissions(threadId, permissions, { wake = false, ...opts } = {}) {
+  try {
+    return await withServer((s) => setPermissionsOn(s, threadId, permissions), opts);
+  } catch (e) {
+    if (!e.queued) throw e;
+    if (wake) openUrl(`codex://threads/wake/${threadId}`);
+    throw new Error(`${e.message}; ${wake ? "ChatGPT Desktop was woken to run them" : "they run once this chat is open in ChatGPT Desktop or the Codex CLI"}`);
+  }
+}
+
+// (on a given app-server session, so tests can stand one in)
+export async function setPermissionsOn(s, threadId, permissions) {
+  let queued = 0;
+  try {
+    queued = (await s.rpc("thread/queue/list", { threadId }))?.data?.length ?? 0;
+    if (queued) throw new Error(`the chat still has ${queued} message(s) queued, which loading it here could run`);
+    await s.rpc("thread/resume", { threadId, excludeTurns: true, ...permissions });
+  } catch (e) {
+    const why = String(e.message || e);
+    if (!queued && HELD_OPEN.test(why)) return { applied: false, why: openElsewhere(why) };
+    throw Object.assign(new Error(`${NOT_SET}: ${why}`), { queued });
+  }
+  // (the session ends right after, which lets it go too)
+  await s.rpc("thread/unsubscribe", { threadId }).catch(() => {});
+  return { applied: true };
+}
+
+// what thread/resume answers for a chat another process has loaded
+const HELD_OPEN = /already has an active writer/i;
 
 // what a send called off before it was queued fails with
 export const NOT_WANTED = "not sent: called off before it was queued";
