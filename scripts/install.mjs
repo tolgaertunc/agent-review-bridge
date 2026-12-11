@@ -186,6 +186,16 @@ console.log(`${uninstall ? "removed" : "set"} the /${CLEANUP} command (Claude Co
   backup(file);
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   text = text.replace(new RegExp(`\\n*${esc(begin)}[\\s\\S]*?${esc(end)}\\n?`, "g"), "\n");
+  // Older installs could leave the server outside the managed block. Remove
+  // that table before writing ours, or Codex rejects the duplicate TOML key.
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!/^\s*\[mcp_servers\.agent_review_bridge\]\s*(?:#.*)?$/.test(lines[i])) continue;
+    let end = i + 1;
+    while (end < lines.length && !/^\s*\[/.test(lines[end])) end++;
+    lines.splice(i, end - i);
+  }
+  text = lines.join("\n");
   if (!uninstall) {
     text =
       text.trimEnd() +

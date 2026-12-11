@@ -122,6 +122,16 @@ assert.equal(fs.readFileSync(path.join(codexDir, "config.toml"), "utf8").trim(),
 assert.ok(!fs.existsSync(cmdFile) && !fs.existsSync(skillDir), "the cleanup command goes too");
 console.log("uninstall: only our entries removed");
 
+// An old unmarked registration must not make the next install invalid TOML.
+fs.writeFileSync(path.join(codexDir, "config.toml"), 'model = "x"\n\n[mcp_servers.agent_review_bridge]\ncommand = "old-node"\n\n[mcp_servers.other]\ncommand = "keep"\n');
+install();
+const migrated = fs.readFileSync(path.join(codexDir, "config.toml"), "utf8");
+assert.equal((migrated.match(/^\[mcp_servers\.agent_review_bridge\]$/gm) ?? []).length, 1);
+assert.match(migrated, /\[mcp_servers\.other\]\ncommand = "keep"/);
+install("--uninstall");
+assert.doesNotMatch(fs.readFileSync(path.join(codexDir, "config.toml"), "utf8"), /\[mcp_servers\.agent_review_bridge\]/);
+console.log("old unmarked Codex registration replaced without a duplicate table");
+
 // Windows volume without 8.3 names: the PowerShell call-operator form is
 // written instead, and it runs the hook
 if (process.platform === "win32") {
