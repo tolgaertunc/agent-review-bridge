@@ -7,6 +7,10 @@ import { sameEndpoint } from "./common.mjs";
 // After this many turns without consulting, a gentle reminder
 export const REMIND_AFTER = 5;
 
+// Claude's current worktree follows the session. Only paths explicitly added
+// to auto mode stay active alongside it. The approval history is independent.
+export const claudeTurnPaths = (cwd, auto) => [...new Set([cwd, ...(auto?.extraPaths ?? [])].filter(Boolean))];
+
 export const autoKey = (endpoint) => `${endpoint.app}:${endpoint.id}`;
 export const autoFor = (state, endpoint) => (endpoint && state?.auto?.[autoKey(endpoint)]?.on ? state.auto[autoKey(endpoint)] : null);
 

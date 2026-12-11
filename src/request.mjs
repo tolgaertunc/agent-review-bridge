@@ -37,8 +37,8 @@ export const PLAN_GUIDE =
 // (`patchDir`: a reviewer with no shell is among them: each git path's
 // complete changes are written there too, as a file the request names, never
 // cut; if they can't be, the request is refused)
-export function reviewRequest({ side, request, plan, paths, folder, includeDiff, auto, previous, each, patchDir }) {
-  const { list, focus } = reviewPaths({ paths, plan, folder, auto });
+export function reviewRequest({ side, request, plan, paths, folder, includeDiff, auto, previous, each, patchDir, scope }) {
+  const { list, focus } = reviewPaths({ paths, plan, folder, auto, scope });
   return buildRequest({
     patchDir,
     title: plan ? `Plan review requested by ${side}:` : `Review requested by ${side}:`,
@@ -60,14 +60,21 @@ export function reviewRequest({ side, request, plan, paths, folder, includeDiff,
 // message), and the turn's own changes come as a summary and the command
 // that shows them, between the snapshots of its start and its end. With no
 // tracked path, the turn's own folder is used (and recorded).
-export function turnRequest({ chat, turnId, prompt, fixTurn, heading, previous, lastMessage, summary, command, gone, tracked = {}, folder }) {
+export function turnRequest({ chat, turnId, prompt, fixTurn, heading, previous, lastMessage, summary, command, gone, tracked = {}, folder, omitApproved = false, otherChanges = [], scopeUncertain }) {
+  const changes = otherChanges.length
+    ? [{ folder, summary, command, gone }, ...otherChanges]
+        .filter((change) => change.summary !== "")
+        .map((change) => `${change.folder}:\n${turnChanges(change)}`)
+        .join("\n\n")
+    : turnChanges({ summary: scopeUncertain && !summary ? null : summary, command, gone });
   return buildRequest({
     ...turnIntro({ chat, turnId, prompt, fixTurn, heading, lastMessage }),
     previous,
     auto: { paths: tracked },
     roles: [EVERY_TURN_ROLE],
-    turn: turnChanges({ summary, command, gone }),
+    turn: scopeUncertain ? `${changes}\n\nThe current directory's relationship to the project could not be checked. This review may be missing changes there.` : changes,
     list: turnPaths(tracked, folder),
+    omitApproved,
     intro: "If you can't read a path, say so in your answer.",
     tooBig: (n) => `the review of this turn doesn't fit one message (${n} tracked paths)`,
   });
@@ -134,7 +141,7 @@ export function removePatches(dir) {
   }
 }
 
-function buildRequest({ title, request, previous, each, plan, auto, roles = [], turn, list, focus = [], includeDiff, intro, tooBig, patchDir }) {
+function buildRequest({ title, request, previous, each, plan, auto, roles = [], turn, list, focus = [], includeDiff, intro, tooBig, patchDir, omitApproved }) {
   // pasted diffs share the room a message has
   const diffRoom = Math.floor(MAX_DIFF / Math.max(1, list.length));
   // (a request refused takes its patch files with it)
@@ -144,12 +151,12 @@ function buildRequest({ title, request, previous, each, plan, auto, roles = [], 
   };
   let described;
   try {
-    described = list.map((p, i) => describePath(p, { auto, includeDiff, diffRoom, patch: patchDir && path.join(patchDir, `${i + 1}-${path.basename(p) || "changes"}.patch`) }));
+    described = list.map((p, i) => describePath(p, { auto, includeDiff, diffRoom, omitApproved, patch: patchDir && path.join(patchDir, `${i + 1}-${path.basename(p) || "changes"}.patch`) }));
   } catch (e) {
     if (!patchDir) throw e;
     return refused(`Nothing was sent: the complete changes couldn't be written for the reviewer that has no shell (${String(e.message || e).trim().slice(0, 300)}). A part of them isn't sent in their place.`);
   }
-  const sections = described.map((d) => d.section);
+  const sections = described.map((d) => d.section).filter(Boolean);
   const reqPaths = described.map((d) => d.reqPath).filter(Boolean);
   const compose = (previous, { diffs, lists }) =>
     [title, request, REVIEWER_ROLE, ...roles, earlier(previous), plan && PLAN_GUIDE, auto && AUTO_REVIEWER, turn, whereText(sections, { focus, lists, diffs, intro })]
@@ -168,7 +175,7 @@ function buildRequest({ title, request, previous, each, plan, auto, roles = [], 
 // command that shows it (command(shell)). Untracked files are kept by name only.
 function turnChanges({ summary, command, gone }) {
   if (summary == null)
-    return `This turn's own changes: not available (${gone ? "its snapshots couldn't be read (git may have pruned them, or git failed)" : "no snapshot of its start or its end"}). The paths below show everything since the last approval.`;
+    return `This turn's own changes: not available (${gone ? "its snapshots couldn't be read (git may have pruned them, or git failed)" : "no snapshot of its start or its end"}). Any paths shown below cover changes since their last approval.`;
   if (!summary) return "This turn's own changes: none.";
   return (
     "This turn's own changes, from its start to its end (review these first; an approval covers everything under \"Where the changes are\"):\n" +
@@ -200,14 +207,16 @@ function whereText(sections, { focus = [], lists, diffs, intro }) {
 // for a plan). In auto mode a path inside a tracked folder is reviewed as that
 // folder, so an approval never leaves the folder's other changes unaccounted
 // for: the reviewer sees all of them, and the named path stays the focus.
-export function reviewPaths({ paths, plan, folder, auto }) {
+export function reviewPaths({ paths, plan, folder, auto, scope }) {
   let list = paths?.length ? paths : plan || !folder ? [] : [folder];
   const focus = [];
   if (auto) {
-    const tracked = Object.keys(auto.paths ?? {});
+    const tracked = scope ?? Object.keys(auto.paths ?? {});
     list = list.map((p) => {
       const abs = path.resolve(p);
-      const root = tracked.find((t) => abs !== t && abs.startsWith(t + path.sep));
+      if (scope?.includes(abs)) return abs;
+      const parents = tracked.filter((t) => abs !== t && abs.startsWith(t + path.sep));
+      const root = scope ? parents.find((t) => sameWorktree(t, abs)) : parents[0];
       if (root) focus.push(abs);
       return root ?? abs;
     });
@@ -216,12 +225,20 @@ export function reviewPaths({ paths, plan, folder, auto }) {
   return { list, focus };
 }
 
+function sameWorktree(a, b) {
+  try {
+    return pathInfo(a).top === pathInfo(b).top;
+  } catch {
+    return false;
+  }
+}
+
 // One path's part of the request, and in auto mode what its approval would
 // cover: its content now and its commit
 // (`afterRead`: tests only, runs between reading the path and its last fingerprint)
 // (`patch`: the file this path's complete changes are written to; throws if
 // they can't be)
-export function describePath(p, { auto, includeDiff, diffRoom, afterRead, patch }) {
+export function describePath(p, { auto, includeDiff, diffRoom, afterRead, patch, omitApproved }) {
   let info;
   try {
     // (for a reviewer with no shell, a path that can't be told is no path to send)
@@ -233,6 +250,8 @@ export function describePath(p, { auto, includeDiff, diffRoom, afterRead, patch 
   // its content before and after what the reviewer is shown is read: a save
   // in between leaves it unverified, so an approval of it approves nothing
   const fp0 = auto ? (fingerprint(info.path, { fresh: true }).hash ?? null) : null;
+  const known = auto?.paths?.[info.path];
+  if (omitApproved && info.exists && fp0 && fp0 === known?.approved) return {};
   const covers = (head) => {
     if (!auto) return false;
     afterRead?.();
@@ -248,14 +267,14 @@ export function describePath(p, { auto, includeDiff, diffRoom, afterRead, patch 
       },
       reqPath: covers(null),
     };
-  const known = auto?.paths?.[info.path];
   let base = info.head;
   let scope = "uncommitted changes against HEAD";
   if (known?.base && known.base !== info.head) {
+    const from = omitApproved && !known.approved ? "the starting commit for this work" : "the commit approved last time";
     if (usableBase(info, known.base)) {
       base = known.base;
-      scope = `everything since ${known.base.slice(0, 12)}, the commit approved last time (later commits included)`;
-    } else scope += `; the commit approved last time (${known.base.slice(0, 12)}) isn't on this branch's history any more, so earlier commits aren't covered`;
+      scope = `everything since ${known.base.slice(0, 12)}, ${from} (later commits included)`;
+    } else scope += `; ${from} (${known.base.slice(0, 12)}) isn't on this branch's history any more, so earlier commits aren't covered`;
   }
   if (auto && !known) scope += "; this path is new to this work: commits made here before now are covered only if the request names them";
   let summary;
@@ -268,16 +287,16 @@ export function describePath(p, { auto, includeDiff, diffRoom, afterRead, patch 
   }
   if (patch) {
     fs.mkdirSync(path.dirname(patch), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(patch, fullChanges(info, base), { mode: 0o600 });
+    fs.writeFileSync(patch, fullChanges(info, base, summary.spec), { mode: 0o600 });
   }
   return {
     section: {
       head: `${info.path} (git: ${scope})`,
       list: "```text\n" + (summary.status || "(no uncommitted changes)") + (summary.stat ? `\n\n${summary.stat}` : "") + "\n```",
       how: "Show the changes (new files, marked ?? in the status, aren't in it: read them directly; run git status --short with the same paths to list them):",
-      command: commandBlocks((sh) => pathCommand(info, base, sh)),
+      command: commandBlocks((sh) => pathCommand(info, base, sh, summary.spec)),
       patch: patch && `A reviewer that can't run git reads the same changes, whole, in this file (every changed or new file at its top, then the patch): ${patch}`,
-      diff: includeDiff && "The changes as text:\n```diff\n" + pathDiff(info, base, diffRoom) + "\n```",
+      diff: includeDiff && "The changes as text:\n```diff\n" + pathDiff(info, base, diffRoom, summary.spec) + "\n```",
     },
     reqPath: covers(info.head),
   };

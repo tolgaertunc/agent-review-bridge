@@ -96,6 +96,8 @@ const CLAUDE_HOOKS = {
   // the auto mode rules again after a compaction or a resumed session
   SessionStart: [claudeListener, quick("claude", "start")],
   UserPromptSubmit: [quick("claude", "prompt")],
+  CwdChanged: [quick("claude", "cwd")],
+  PostToolUse: { matcher: "EnterWorktree|ExitWorktree", hooks: [quick("claude", "cwd")] },
   // a chat working for another waits on the user to approve a tool: whoever
   // waits on it is told (only when the prompt is really shown and unanswered)
   Notification: { matcher: "permission_prompt", hooks: [quick("claude", "permission")] },

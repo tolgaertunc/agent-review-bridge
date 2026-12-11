@@ -14,6 +14,8 @@
 // start   SessionStart: what a compaction or a resumed session may have lost:
 //         auto mode's full rules, and for a chat reviewing for another, the
 //         reviews still waiting for its answer with its role.
+// cwd     Claude only, CwdChanged or PostToolUse for EnterWorktree/ExitWorktree:
+//         remember the session's new directory and snapshot its worktree.
 // stopfail Claude only, StopFailure: an API error (a usage limit, an outage)
 //         ended the turn; whoever waits on a message it was woken for is told.
 // listen  Claude only, registered with asyncRewake on Stop and SessionStart:
@@ -28,10 +30,10 @@
 import { sameEndpoint } from "./common.mjs";
 import fs from "node:fs";
 import path from "node:path";
-import { readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
-import { baseline, fingerprint, withinBudget } from "./git.mjs";
+import { readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
+import { baseline, fingerprint, withinBudget, checkoutFolders } from "./git.mjs";
 import { stampPrompt } from "./made.mjs";
-import { autoFor, AUTO_RULES, AUTO_RULES_SHORT, AUTO_RULES_EVERY, AUTO_RULES_EVERY_SHORT, AUTO_REMINDER, REMIND_AFTER, autoGuard, autoJoinWait, standingReviewer, GUARD_HEAD } from "./auto.mjs";
+import { autoFor, claudeTurnPaths, AUTO_RULES, AUTO_RULES_SHORT, AUTO_RULES_EVERY, AUTO_RULES_EVERY_SHORT, AUTO_REMINDER, REMIND_AFTER, autoGuard, autoJoinWait, standingReviewer, GUARD_HEAD } from "./auto.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { bridgeMessages, messageKey, MCP_NAME } from "./antigravity.mjs";
 import { seedEnded } from "./appchats.mjs";
@@ -129,6 +131,10 @@ if (fs.existsSync(path.join(DATA_DIR, "debug-hooks")))
 const endpoint = input.session_id ? { app, id: input.session_id } : null;
 if (app !== "antigravity" && (!endpoint || !["claude", "openai"].includes(app))) process.exit(0);
 const t0 = Date.now();
+// The turn this hook runs in, as the app names it (none: unknown)
+const runningTurn = input.turn_id ?? input.prompt_id ?? null;
+// a turn record that belongs to that turn (one without an id never does)
+const ofRunningTurn = (record) => !!runningTurn && record?.turnId === runningTurn;
 // The bridge keeps its state beside state.json while state.json can't be
 // replaced (Windows: another process has it open), so state.json may be
 // behind: hooks then act on nothing they'd read from it (no wake, no Stop
@@ -144,6 +150,67 @@ const stopBudget = () => {
   const set = process.env.AGENT_REVIEW_BRIDGE_TEST_STOP_BUDGET;
   return set !== undefined && Number.isFinite(Number(set)) ? Number(set) : 6000;
 };
+
+// The Claude MCP server inherits the starting directory. Pass it the last
+// directory reported by the main session, without waiting for the broker.
+const toolResponse = input.tool_response;
+const toolCwd = input.tool_name === "EnterWorktree" ? toolResponse?.worktreePath
+  : input.tool_name === "ExitWorktree" ? toolResponse?.restoredCwd ?? (toolResponse?.originalCwdMissing ? null : toolResponse?.originalCwd) : null;
+const reportedCwd = event === "cwd" ? input.new_cwd ?? toolCwd ?? input.cwd : input.cwd;
+let directories;
+if (app === "claude" && !input.agent_id && ["start", "prompt", "cwd", "stop"].includes(event) && typeof reportedCwd === "string" && path.isAbsolute(reportedCwd)) {
+  const previous = claudeDirectories(endpoint);
+  const startup = event === "start" && [undefined, "startup", "clear"].includes(input.source);
+  const projectDir = process.env.CLAUDE_PROJECT_DIR || previous?.projectDir;
+  const moved = claudeProjectChanged(previous, projectDir);
+  const origin = moved ? projectDir : previous?.origin ?? (startup ? reportedCwd : projectDir || reportedCwd);
+  const cwd = path.resolve(reportedCwd);
+  directories = !moved && !previous?.unresolved && previous?.cwd === cwd
+    ? { ...previous, projectDir }
+    : { origin, cwd, projectDir, ...withinBudget(t0 + stopBudget(), () => checkoutFolders(origin, cwd, moved ? origin : previous?.folder)) };
+  // the project changed: records of another turn don't go to the new one,
+  // but this turn's own do, so its work before the change is still reviewed
+  if (moved && !ofRunningTurn(readBaseline())) fs.rmSync(turnFile(endpoint), { force: true });
+  const file = claudeCwdFile(endpoint);
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(directories));
+    fs.renameSync(tmp, file);
+  } catch {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+function readBaseline() {
+  try {
+    return JSON.parse(fs.readFileSync(turnFile(endpoint), "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function turnBaselines(record) {
+  return record?.baselines ?? (record?.cwd && record.ref ? { [record.cwd]: record } : {});
+}
+
+if (event === "cwd") {
+  if (directories && (autoFor(readState(), endpoint)?.everyTurn || stateBehind())) {
+    const by = t0 + stopBudget();
+    const cwd = directories.visited;
+    const prev = readBaseline();
+    const turnId = runningTurn ?? prev?.turnId ?? null;
+    const sameTurn = !prev?.turnId || prev.turnId === turnId;
+    if (cwd && (!sameTurn || prev?.cwd !== cwd)) {
+      // Keep the first snapshot of each checkout for a return during this turn.
+      const baselines = sameTurn ? turnBaselines(prev) : {};
+      if (!Object.hasOwn(baselines, cwd)) {
+        baselines[cwd] = { ...withinBudget(by, () => baseline(cwd)), outside: !!directories.outside };
+      }
+      fs.writeFileSync(turnFile(endpoint), JSON.stringify({ cwd, turnId, baselines, at: t0 }));
+    }
+  }
+  process.exit(0);
+}
 
 // what the end-of-turn check last told this chat about, so the same changes
 // stop a turn only once, across the user's prompts too
@@ -225,32 +292,38 @@ function autoCheck(state, endpoint, auto, chained) {
 }
 
 if (event === "stop") {
+  const behind = stateBehind();
   const state = readState();
   const auto = autoFor(state, endpoint);
   // (while state.json may be behind, its mode may be too: the turn is
   // written down all the same, and the broker, which knows the mode, takes
   // it or leaves it)
-  const everyTurn = !!auto?.everyTurn || stateBehind();
+  const everyTurn = !!auto?.everyTurn || behind;
   if (everyTurn) {
     // the snapshot taken when the turn started
-    let base = null;
-    try {
-      base = JSON.parse(fs.readFileSync(turnFile(endpoint), "utf8"));
-    } catch {
-      // no baseline (turn not started by a prompt)
-    }
+    const saved = app === "claude" && !directories ? claudeDirectories(endpoint) : null;
+    const projectDir = process.env.CLAUDE_PROJECT_DIR;
+    const projectChanged = claudeProjectChanged(saved, projectDir);
+    const current = directories ?? (projectChanged ? { folder: projectDir } : saved);
+    const record = readBaseline();
+    const base = projectChanged && !ofRunningTurn(record) ? null : record;
     fs.rmSync(turnFile(endpoint), { force: true });
-    const cwd = base?.cwd ?? input.cwd;
-    const start = base?.cwd === cwd ? base : null;
+    const by = t0 + stopBudget();
+    const cwd = current?.folder ?? base?.cwd ?? input.cwd;
+    const baselines = turnBaselines(base);
+    const start = baselines[cwd];
+    const visited = Object.fromEntries(Object.entries(baselines).filter(([folder]) => folder !== cwd));
+    const active = app === "claude" ? claudeTurnPaths(cwd, auto) : Object.keys(auto?.paths ?? {});
     // what its review is put together from later, by the broker and away
     // from this hook's time limit. First what is quick, so the turn's review
     // exists whatever happens next.
     writeOutbox("turn_end", {
       endpoint,
-      turnId: input.turn_id ?? input.prompt_id ?? null,
+      turnId: runningTurn,
       lastMessage: input.last_assistant_message ?? "",
       cwd: cwd ?? null,
-      base: start && { ref: start.ref, untracked: start.untracked, ...(start.staged && { staged: start.staged }) },
+      ...(app === "claude" && { visited, scopeUncertain: !!current?.unresolved, ...(!behind && { scope: active }) }),
+      base: start?.ref ? { head: start.head, ref: start.ref, untracked: start.untracked, ...(start.staged && { staged: start.staged }) } : null,
       at: t0,
       more: true,
     });
@@ -260,17 +333,30 @@ if (event === "stop") {
       // same however late the review is put together), and what each tracked
       // path held then (the agent's own review of exactly that is recognised).
       // What isn't read in time is unknown; this is written all the same.
-      const by = t0 + stopBudget();
       const end = cwd ? withinBudget(by, () => baseline(cwd)) : null;
+      const snapshots = {};
+      for (const [folder, first] of Object.entries(visited)) {
+        if (Date.now() >= by) break;
+        snapshots[folder] = first?.ref ? withinBudget(by, () => baseline(folder)) : null;
+      }
+      const outside = current?.outside && current.visited;
+      if (outside && !snapshots[outside] && Date.now() < by) {
+        snapshots[outside] = withinBudget(by, () => baseline(outside));
+      }
       const ends = {};
-      for (const p of Object.keys(auto?.paths ?? {})) {
+      const visitedProjectPaths = Object.keys(visited).filter((p) => !visited[p]?.outside || snapshots[p]);
+      for (const p of new Set([...active, ...visitedProjectPaths])) {
         if (Date.now() >= by) break;
         ends[p] = withinBudget(by, () => fingerprint(p)).hash ?? null;
       }
-      writeOutbox("turn_facts", { endpoint, at: t0, snap: end && { ref: end.ref, untracked: end.untracked, ...(end.staged && { staged: end.staged }) }, ends });
+      writeOutbox("turn_facts", { endpoint, at: t0, snap: end && { ref: end.ref, untracked: end.untracked, ...(end.staged && { staged: end.staged }) }, ends, snapshots });
       // the next turn starts where this one ended, even if no prompt hook runs
       // before it (the prompt hook replaces it when one does)
-      if (end) fs.writeFileSync(turnFile(endpoint), JSON.stringify({ ...end, turnId: null, at: Date.now() }));
+      const outsideEnd = outside && snapshots[outside];
+      if (outsideEnd) {
+        const baselines = { ...(end && { [cwd]: end }), [outside]: { ...outsideEnd, outside: true } };
+        fs.writeFileSync(turnFile(endpoint), JSON.stringify({ cwd: outside, baselines, turnId: null, at: Date.now() }));
+      } else if (end) fs.writeFileSync(turnFile(endpoint), JSON.stringify({ ...end, turnId: null, at: Date.now() }));
     }
     hookLog({ queued: "turn_end", ms: Date.now() - t0 });
   }
@@ -352,7 +438,7 @@ if (event === "prompt") {
   // asked is written down all the same, and the broker takes it or leaves it)
   const behind = stateBehind();
   if ((auto || behind) && user) {
-    writeOutbox("auto_prompt", { endpoint, turnId: input.turn_id ?? input.prompt_id ?? null, prompt: input.prompt });
+    writeOutbox("auto_prompt", { endpoint, turnId: runningTurn, prompt: input.prompt });
     fs.rmSync(chainFile(endpoint), { force: true });
   }
   const everyTurn = !!auto?.everyTurn;
@@ -361,7 +447,7 @@ if (event === "prompt") {
   // the answer. (While state.json may be behind, so may its mode: the turn is
   // written down all the same, and the broker takes it or leaves it.)
   if (everyTurn || behind) {
-    const turnId = input.turn_id ?? input.prompt_id ?? null;
+    const turnId = runningTurn;
     // the broker tells the app's notices and its own deliveries apart, each
     // delivery once, so the same text pasted again later is the user's; only
     // the Stop check's own words are known here alone
@@ -370,16 +456,18 @@ if (event === "prompt") {
     // the running turn's id: the turn's changes still count from its start.
     // Any other prompt starts a new baseline, and a leftover one from a turn
     // that never reached Stop is dropped.
-    let prev = null;
-    try {
-      prev = JSON.parse(fs.readFileSync(turnFile(endpoint), "utf8"));
-    } catch {
-      // no turn running
-    }
+    const prev = readBaseline();
     if (!turnId || prev?.turnId !== turnId) {
       // within the same budget as the Stop hook's facts (none in time: unknown)
-      const base = input.cwd ? withinBudget(Date.now() + stopBudget(), () => baseline(input.cwd)) : null;
-      if (base) fs.writeFileSync(turnFile(endpoint), JSON.stringify({ ...base, turnId, at: Date.now() }));
+      const by = t0 + stopBudget();
+      const cwd = directories?.folder ?? input.cwd;
+      const base = cwd ? withinBudget(by, () => baseline(cwd)) : null;
+      const outside = directories?.outside && directories.visited;
+      const outsideBase = outside && withinBudget(by, () => baseline(outside));
+      if (outsideBase) {
+        const baselines = { ...(base && { [cwd]: base }), [outside]: { ...outsideBase, outside: true } };
+        fs.writeFileSync(turnFile(endpoint), JSON.stringify({ cwd: outside, baselines, turnId, at: t0 }));
+      } else if (base) fs.writeFileSync(turnFile(endpoint), JSON.stringify({ ...base, turnId, at: t0 }));
       else fs.rmSync(turnFile(endpoint), { force: true });
     }
   }

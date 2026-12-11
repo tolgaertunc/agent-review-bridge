@@ -49,6 +49,9 @@ assert.ok(claude.Stop.some((h) => h.command === "echo other"));
 assert.ok(claude.Stop.find((h) => h.command.includes("--event listen")).asyncRewake);
 assert.equal(claude.SessionStart.filter(ours).length, 2, "the listener and the auto mode rules");
 assert.ok(claude.SessionStart.some((h) => h.command.includes("--event start") && !h.asyncRewake));
+assert.ok(claude.CwdChanged.some((h) => h.command.includes("--event cwd")));
+assert.ok(read(path.join(claudeDir, "settings.json")).hooks.PostToolUse.some((g) =>
+  g.matcher === "EnterWorktree|ExitWorktree" && g.hooks.some((h) => h.command.includes("--event cwd"))));
 assert.ok(claude.StopFailure.filter(ours).length === 1 && claude.StopFailure[0].command.includes("--event stopfail"));
 assert.equal(claude.UserPromptSubmit.filter(ours).length, 1);
 // the approval notice: Notification, only for permission prompts
