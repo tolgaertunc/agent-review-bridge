@@ -39,6 +39,10 @@ try {
   }
   const tracked = job.scope ? Object.fromEntries([...paths].map((p) => [p, job.tracked[p]])) : job.tracked;
   result = turnRequest({ ...job, ...primary, tracked, otherChanges });
+  if (job.scope && !result.error) {
+    result.coveragePaths = [...paths];
+    result.changedPaths = [primary, ...otherChanges].filter((change) => change.summary).map((change) => change.folder);
+  }
 } catch (e) {
   result = { error: String(e.message || e) };
 }

@@ -60,18 +60,19 @@ export function reviewRequest({ side, request, plan, paths, folder, includeDiff,
 // message), and the turn's own changes come as a summary and the command
 // that shows them, between the snapshots of its start and its end. With no
 // tracked path, the turn's own folder is used (and recorded).
-export function turnRequest({ chat, turnId, prompt, fixTurn, heading, previous, lastMessage, summary, command, gone, tracked = {}, folder, omitApproved = false, otherChanges = [] }) {
+export function turnRequest({ chat, turnId, prompt, fixTurn, heading, previous, lastMessage, summary, command, gone, tracked = {}, folder, omitApproved = false, otherChanges = [], scopeUncertain }) {
+  const changes = otherChanges.length
+    ? [{ folder, summary, command, gone }, ...otherChanges]
+        .filter((change) => change.summary !== "")
+        .map((change) => `${change.folder}:\n${turnChanges(change)}`)
+        .join("\n\n")
+    : turnChanges({ summary: scopeUncertain && !summary ? null : summary, command, gone });
   return buildRequest({
     ...turnIntro({ chat, turnId, prompt, fixTurn, heading, lastMessage }),
     previous,
     auto: { paths: tracked },
     roles: [EVERY_TURN_ROLE],
-    turn: otherChanges.length
-      ? [{ folder, summary, command, gone }, ...otherChanges]
-          .filter((change) => change.summary !== "")
-          .map((change) => `${change.folder}:\n${turnChanges(change)}`)
-          .join("\n\n")
-      : turnChanges({ summary, command, gone }),
+    turn: scopeUncertain ? `${changes}\n\nThe current directory's relationship to the project could not be checked. This review may be missing changes there.` : changes,
     list: turnPaths(tracked, folder),
     omitApproved,
     intro: "If you can't read a path, say so in your answer.",

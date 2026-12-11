@@ -61,7 +61,7 @@ const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 37);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 38);
 
 export const SIDES = ["claude", "openai"];
 export { CLAUDE_WHERE };
@@ -217,9 +217,26 @@ export const listenerFile = (endpoint) => path.join(LISTENERS_DIR, endpoint.app 
 export const turnFile = (endpoint) => path.join(TURNS_DIR, `${safeName(endpoint)}.json`);
 export const claudeCwdFile = (endpoint) => path.join(TURNS_DIR, `${safeName(endpoint)}.cwd`);
 
-export function claudeDirectories(endpoint) {
+export function claudeProjectChanged(saved, projectDir) {
+  if (!saved?.origin || !projectDir) return false;
+  if (saved.projectDir) return !!path.relative(saved.projectDir, projectDir);
+  // Older directory records stored the starting folder but not the host's
+  // project directory, which may be a parent of that starting folder.
+  const real = (folder) => {
+    try {
+      return fs.realpathSync.native(folder);
+    } catch {
+      return folder;
+    }
+  };
+  const relative = path.relative(real(projectDir), real(saved.origin));
+  return path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`);
+}
+
+export function claudeDirectories(endpoint, projectDir) {
   try {
-    return JSON.parse(fs.readFileSync(claudeCwdFile(endpoint), "utf8"));
+    const saved = JSON.parse(fs.readFileSync(claudeCwdFile(endpoint), "utf8"));
+    return claudeProjectChanged(saved, projectDir) ? null : saved;
   } catch {
     return null;
   }
@@ -1577,7 +1594,7 @@ class BrokerState {
   // A turn of an every-turn chat ended: its review is put together and sent
   // in the background, in order, and the job stays in state until then (see
   // runJobs). Not while the fix loop is stopped at its cap.
-  queueTurn(entry, endpoint, { turnId, lastMessage, cwd, scope, visited, base, snap, ends, at, more }) {
+  queueTurn(entry, endpoint, { turnId, lastMessage, cwd, scope, visited, scopeUncertain, base, snap, ends, at, more }) {
     const t = entry.turn && (!entry.turn.turnId || !turnId || entry.turn.turnId === turnId) ? entry.turn : null;
     entry.turn = null;
     const since = t?.at ?? entry.lastEnd ?? entry.since ?? 0;
@@ -1608,6 +1625,7 @@ class BrokerState {
       base: base ?? null,
       snap: snap ?? null,
       visited: visited ?? null,
+      ...(scopeUncertain && { scopeUncertain: true }),
       ends: ends ?? null,
       // the paths tracked at the turn's end: coverage needs each one's end
       ...(endpoint.app === "claude"
@@ -1882,6 +1900,7 @@ class BrokerState {
       snap: job.snap,
       scope,
       visited: job.visited,
+      scopeUncertain: job.scopeUncertain,
       snapshots: job.snapshots,
       tracked,
       omitApproved: scope !== null,
@@ -1912,7 +1931,7 @@ class BrokerState {
       logEvent({ op: "turn_build_failed", job: job.id, error: built.error, minimal: true });
       built = minimal;
     }
-    if (!failed && this.coveredByOwn(job, scope ? tracked : null)) {
+    if (!failed && !job.scopeUncertain && this.coveredByOwn(job, scope ? tracked : null, built.coveragePaths, built.changedPaths)) {
       logEvent({ op: "turn_covered", job: job.id });
       return true;
     }
@@ -1958,13 +1977,16 @@ class BrokerState {
   // the turn ended with (as the Stop hook found it, whatever happened since),
   // needs no second review: one still waiting for its answer, or answered.
   // Not one that failed or was closed unanswered, and never a plan review.
-  coveredByOwn(job, active) {
+  coveredByOwn(job, active, coveragePaths, changedPaths) {
     // An unknown fingerprint still needs review. An unchanged, approved
     // extra path does not stop an exact manual review from covering the turn.
     const paths = active
-      ? Object.keys(active).filter((p) => !job.ends?.[p] || job.ends[p] !== active[p]?.approved)
+      ? (coveragePaths ?? Object.keys(active)).filter((p) => !job.ends?.[p] || job.ends[p] !== active[p]?.approved)
       : job.tracked ?? Object.keys(job.ends ?? {});
-    if (active && !paths.length && Object.hasOwn(active, job.cwd)) paths.push(job.cwd);
+    if (active && !paths.length) {
+      if (changedPaths?.length) paths.push(...changedPaths);
+      else if (Object.hasOwn(active, job.cwd)) paths.push(job.cwd);
+    }
     if (!job.startedAt || !paths.length || !paths.every((p) => job.ends?.[p])) return false;
     const ends = paths.map((p) => [p, job.ends[p]]);
     const own = Object.values(this.s.links).filter(
@@ -2583,10 +2605,10 @@ class BrokerState {
 
   // From the Stop hook of a chat in auto mode reviewing every turn: the turn
   // waits for its review (see queueTurn)
-  op_turn_end({ endpoint, turnId, lastMessage, cwd, scope, visited, base, snap, ends, at, more }) {
+  op_turn_end({ endpoint, turnId, lastMessage, cwd, scope, visited, scopeUncertain, base, snap, ends, at, more }) {
     const entry = this.everyTurn(endpoint);
     if (!entry) return { skipped: "off" };
-    const job = this.queueTurn(entry, endpoint, { turnId, lastMessage, cwd, scope, visited, base, snap, ends, at, more });
+    const job = this.queueTurn(entry, endpoint, { turnId, lastMessage, cwd, scope, visited, scopeUncertain, base, snap, ends, at, more });
     return job ? { job: job.id } : { skipped: "not reviewed" };
   }
 

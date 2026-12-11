@@ -55,9 +55,9 @@ const call = async (c, name, args = {}, meta) => {
 const textOf = (r) => r.content.map((c) => c.text).join("\n");
 const asGpt = (threadId) => ({ threadId, sessionId: threadId });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-function runHook(app, event, input) {
+function runHook(app, event, input, extraEnv = {}) {
   return new Promise((resolve) => {
-    const p = spawn(process.execPath, [hook, "--app", app, "--event", event], { env });
+    const p = spawn(process.execPath, [hook, "--app", app, "--event", event], { env: { ...env, ...extraEnv } });
     let out = "";
     p.stdout.on("data", (d) => (out += d));
     p.on("close", (code) => resolve({ code, out }));
@@ -1306,8 +1306,8 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
 
   const ce = await connect("claude", { CLAUDE_CODE_SESSION_ID: session, CLAUDE_PROJECT_DIR: repo });
   const read = () => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
-  const hookAt = async (event, cwd, turn, message) => {
-    const result = await runHook("claude", event, { session_id: session, cwd, prompt_id: turn, prompt: message, last_assistant_message: message });
+  const hookAt = async (event, cwd, turn, message, extraEnv = {}) => {
+    const result = await runHook("claude", event, { session_id: session, cwd, prompt_id: turn, prompt: message, last_assistant_message: message }, { CLAUDE_PROJECT_DIR: repo, ...extraEnv });
     assert.equal(result.code, 0);
   };
   const approve = async (link) => {
@@ -1403,13 +1403,61 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     assert.match(outside.body, /This turn's own changes, from its start to its end/);
     await approve(outside.link.id);
 
+    // New prompts and automatic follow-ups still capture the outside Git checkout.
+    const externalFile = path.join(external, "external.txt");
+    await hookAt("prompt", external, "issue41-stay", "Edit the external repository in a new turn.");
+    fs.writeFileSync(externalFile, "first outside edit\n");
+    await hookAt("stop", external, "issue41-stay", "External edit.");
+    const stayed = await turnReview("issue41-stay");
+    assert.deepEqual(stayed.paths, [external]);
+    assert.match(stayed.body, /New untracked files:/);
+    await approve(stayed.link.id);
+    fs.appendFileSync(externalFile, "continued outside edit\n");
+    await hookAt("stop", external, "issue41-stay-follow-up", "Outside edit without a prompt hook.");
+    const followUp = await turnReview("issue41-stay-follow-up");
+    assert.deepEqual(followUp.paths, [external]);
+    assert.match(followUp.body, /Edited untracked files/);
+    await approve(followUp.link.id);
+
+    // An unchanged external checkout does not invalidate an exact manual review.
+    await hookAt("prompt", repo, "issue41-covered", "Ask for a manual review before leaving.");
+    fs.appendFileSync(file, "// already reviewed in this turn\n");
+    const already = await call(ce, "bridge_review", { request: "Review A before the cd." });
+    await approve(already.structuredContent.id);
+    const coveredCount = () => fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").split('"op":"turn_covered"').length;
+    const previousCount = coveredCount();
+    await hookAt("cwd", external, "issue41-covered");
+    await hookAt("stop", external, "issue41-covered", "No second review needed.");
+    for (let i = 0; i < 100 && coveredCount() === previousCount; i++) await sleep(100);
+    assert.equal(coveredCount(), previousCount + 1);
+
+    // A timeout during the directory change is retried, even if cwd stays put.
+    await hookAt("prompt", repo, "issue41-timeout", "Enter B under a tight hook budget.");
+    await hookAt("cwd", worktree, "issue41-timeout", undefined, { AGENT_REVIEW_BRIDGE_TEST_STOP_BUDGET: "0" });
+    fs.appendFileSync(path.join(worktree, "parser.js"), "// edit after timeout\n");
+    await hookAt("stop", worktree, "issue41-timeout", "B must be covered.");
+    const recovered = await turnReview("issue41-timeout");
+    assert.deepEqual(recovered.paths, [worktree]);
+    await approve(recovered.link.id);
+
     // The same MCP server still has A in its environment. It must use the
     // directory reported by the worktree hook when paths are omitted.
-    await hookAt("cwd", worktree, "issue41-manual");
+    await runHook("claude", "cwd", {
+      session_id: session, cwd: repo, hook_event_name: "PostToolUse", tool_name: "EnterWorktree",
+      tool_response: { worktreePath: worktree },
+    });
     const manual = await call(ce, "bridge_review", { request: "Review the current worktree." });
     assert.deepEqual(read().links[manual.structuredContent.id].reqPaths.map((p) => p.path), [worktree]);
     await approve(manual.structuredContent.id);
     await call(ce, "bridge_auto", { on: false });
+    const exit = (tool_response) => runHook("claude", "cwd", {
+      session_id: session, cwd: worktree, hook_event_name: "PostToolUse", tool_name: "ExitWorktree", tool_response,
+    });
+    const directory = () => JSON.parse(fs.readFileSync(path.join(dir, "turns", `claude-${session}.cwd`), "utf8")).cwd;
+    assert.equal((await exit({ restoredCwd: sub, originalCwd: worktree, originalCwdMissing: true })).code, 0);
+    assert.equal(directory(), sub, "ExitWorktree prefers the actual restored directory");
+    assert.equal((await exit({ originalCwd: repo })).code, 0);
+    assert.equal(directory(), repo, "an old ExitWorktree response also overrides stale cwd");
     await hookAt("cwd", sub, "issue41-key");
     const key = textOf(await call(ce, "bridge_auto", { on: true, every_turn: false, thread_id: thread }));
     assert.ok(key.includes(`Tracked: ${repo}.`));
@@ -1417,6 +1465,52 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     assert.deepEqual(read().links[keyReview.structuredContent.id].reqPaths.map((p) => p.path), [repo]);
     await approve(keyReview.structuredContent.id);
     await call(ce, "bridge_auto", { on: false });
+
+    const moved = await connect("claude", { CLAUDE_CODE_SESSION_ID: session, CLAUDE_PROJECT_DIR: external });
+    try {
+      const changed = await call(moved, "bridge_review", { reviewer: "openai", thread_id: thread, request: "Review after changing projects." });
+      const movedRequest = await deliveredTo(thread, /Review after changing projects/);
+      assert.ok(movedRequest.includes(`${external} (git:`));
+      await approve(changed.structuredContent.id);
+      await hookAt("start", external, "issue41-moved", undefined, { CLAUDE_PROJECT_DIR: external });
+      const tracked = textOf(await call(moved, "bridge_auto", { on: true, every_turn: true, thread_id: thread }));
+      assert.ok(tracked.includes(`Tracked: ${external}.`));
+      await call(moved, "bridge_auto", { on: false });
+    } finally {
+      await moved.close();
+    }
+
+    // A session rooted outside Git can still review edits in a Git checkout it enters.
+    const plain = path.join(dir, "plain-project");
+    fs.mkdirSync(plain);
+    const plainSession = "claude-worktree-plain";
+    const plainChat = await connect("claude", { CLAUDE_CODE_SESSION_ID: plainSession, CLAUDE_PROJECT_DIR: plain });
+    const plainHook = (event, cwd, turn) => runHook("claude", event, {
+      session_id: plainSession, cwd, prompt_id: turn, prompt: "Edit the checkout.", last_assistant_message: "Edited.",
+    }, { CLAUDE_PROJECT_DIR: plain });
+    try {
+      await plainHook("start", plain, "issue41-plain");
+      await call(plainChat, "bridge_auto", { on: true, every_turn: true, thread_id: thread });
+      await plainHook("prompt", plain, "issue41-plain");
+      await plainHook("cwd", external, "issue41-plain");
+      fs.appendFileSync(externalFile, "edit from non-Git origin\n");
+      await plainHook("stop", external, "issue41-plain");
+      const entered = await turnReview("issue41-plain");
+      assert.deepEqual(entered.paths, [external]);
+      assert.doesNotMatch(entered.body, /relationship to the project could not be checked/);
+      await approve(entered.link.id);
+
+      await plainHook("prompt", external, "issue41-plain-stay");
+      fs.appendFileSync(externalFile, "one more edit\n");
+      await plainHook("stop", external, "issue41-plain-stay");
+      const stayedInGit = await turnReview("issue41-plain-stay");
+      assert.deepEqual(stayedInGit.paths, [external]);
+      assert.match(stayedInGit.body, /Edited untracked files/);
+      await approve(stayedInGit.link.id);
+      await call(plainChat, "bridge_auto", { on: false });
+    } finally {
+      await plainChat.close();
+    }
 
     const scopedSession = "claude-worktree-subfolder";
     const subChat = await connect("claude", { CLAUDE_CODE_SESSION_ID: scopedSession, CLAUDE_PROJECT_DIR: sub });

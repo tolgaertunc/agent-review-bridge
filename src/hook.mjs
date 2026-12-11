@@ -30,7 +30,7 @@
 import { sameEndpoint } from "./common.mjs";
 import fs from "node:fs";
 import path from "node:path";
-import { readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
+import { readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
 import { baseline, fingerprint, withinBudget, checkoutFolders } from "./git.mjs";
 import { stampPrompt } from "./made.mjs";
 import { autoFor, claudeTurnPaths, AUTO_RULES, AUTO_RULES_SHORT, AUTO_RULES_EVERY, AUTO_RULES_EVERY_SHORT, AUTO_REMINDER, REMIND_AFTER, autoGuard, autoJoinWait, standingReviewer, GUARD_HEAD } from "./auto.mjs";
@@ -149,16 +149,22 @@ const stopBudget = () => {
 
 // The Claude MCP server inherits the starting directory. Pass it the last
 // directory reported by the main session, without waiting for the broker.
-const reportedCwd = event === "cwd" ? input.new_cwd ?? input.cwd : input.cwd;
+const toolResponse = input.tool_response;
+const toolCwd = input.tool_name === "EnterWorktree" ? toolResponse?.worktreePath
+  : input.tool_name === "ExitWorktree" ? toolResponse?.restoredCwd ?? (toolResponse?.originalCwdMissing ? null : toolResponse?.originalCwd) : null;
+const reportedCwd = event === "cwd" ? input.new_cwd ?? toolCwd ?? input.cwd : input.cwd;
 let directories;
 if (app === "claude" && !input.agent_id && ["start", "prompt", "cwd", "stop"].includes(event) && typeof reportedCwd === "string" && path.isAbsolute(reportedCwd)) {
   const previous = claudeDirectories(endpoint);
   const startup = event === "start" && [undefined, "startup", "clear"].includes(input.source);
-  const origin = previous?.origin ?? (startup ? reportedCwd : process.env.CLAUDE_PROJECT_DIR || reportedCwd);
+  const projectDir = process.env.CLAUDE_PROJECT_DIR || previous?.projectDir;
+  const moved = claudeProjectChanged(previous, projectDir);
+  const origin = moved ? projectDir : previous?.origin ?? (startup ? reportedCwd : projectDir || reportedCwd);
   const cwd = path.resolve(reportedCwd);
-  directories = previous?.cwd === cwd
-    ? previous
-    : { origin, cwd, ...withinBudget(t0 + stopBudget(), () => checkoutFolders(origin, cwd, previous?.folder)) };
+  directories = !moved && !previous?.unresolved && previous?.cwd === cwd
+    ? { ...previous, projectDir }
+    : { origin, cwd, projectDir, ...withinBudget(t0 + stopBudget(), () => checkoutFolders(origin, cwd, moved ? origin : previous?.folder)) };
+  if (moved) fs.rmSync(turnFile(endpoint), { force: true });
   const file = claudeCwdFile(endpoint);
   const tmp = `${file}.${process.pid}.tmp`;
   try {
@@ -177,6 +183,10 @@ function readBaseline() {
   }
 }
 
+function turnBaselines(record) {
+  return record?.baselines ?? (record?.cwd && record.ref ? { [record.cwd]: record } : {});
+}
+
 if (event === "cwd") {
   if (directories && (autoFor(readState(), endpoint)?.everyTurn || stateBehind())) {
     const by = t0 + stopBudget();
@@ -186,11 +196,7 @@ if (event === "cwd") {
     const sameTurn = !prev?.turnId || prev.turnId === turnId;
     if (cwd && (!sameTurn || prev?.cwd !== cwd)) {
       // Keep the first snapshot of each checkout for a return during this turn.
-      const baselines = sameTurn ? prev?.baselines ?? {} : {};
-      if (sameTurn && prev?.ref && !Object.hasOwn(baselines, prev.cwd)) {
-        const { baselines: saved, ...base } = prev;
-        baselines[prev.cwd] = base;
-      }
+      const baselines = sameTurn ? turnBaselines(prev) : {};
       if (!Object.hasOwn(baselines, cwd)) {
         baselines[cwd] = { ...withinBudget(by, () => baseline(cwd)), outside: !!directories.outside };
       }
@@ -289,11 +295,15 @@ if (event === "stop") {
   const everyTurn = !!auto?.everyTurn || behind;
   if (everyTurn) {
     // the snapshot taken when the turn started
-    const base = readBaseline();
+    const saved = app === "claude" && !directories ? claudeDirectories(endpoint) : null;
+    const projectDir = process.env.CLAUDE_PROJECT_DIR;
+    const projectChanged = claudeProjectChanged(saved, projectDir);
+    const current = directories ?? (projectChanged ? { folder: projectDir } : saved);
+    const base = projectChanged ? null : readBaseline();
     fs.rmSync(turnFile(endpoint), { force: true });
     const by = t0 + stopBudget();
-    const cwd = directories?.folder ?? (app === "claude" ? claudeDirectories(endpoint)?.folder : null) ?? base?.cwd ?? input.cwd;
-    const baselines = base?.baselines ?? (base?.cwd && base.ref ? { [base.cwd]: base } : {});
+    const cwd = current?.folder ?? base?.cwd ?? input.cwd;
+    const baselines = turnBaselines(base);
     const start = baselines[cwd];
     const visited = Object.fromEntries(Object.entries(baselines).filter(([folder]) => folder !== cwd));
     const active = app === "claude" ? claudeTurnPaths(cwd, auto) : Object.keys(auto?.paths ?? {});
@@ -305,7 +315,7 @@ if (event === "stop") {
       turnId: input.turn_id ?? input.prompt_id ?? null,
       lastMessage: input.last_assistant_message ?? "",
       cwd: cwd ?? null,
-      ...(app === "claude" && { visited, ...(!behind && { scope: active }) }),
+      ...(app === "claude" && { visited, scopeUncertain: !!current?.unresolved, ...(!behind && { scope: active }) }),
       base: start?.ref ? { head: start.head, ref: start.ref, untracked: start.untracked, ...(start.staged && { staged: start.staged }) } : null,
       at: t0,
       more: true,
@@ -322,6 +332,10 @@ if (event === "stop") {
         if (Date.now() >= by) break;
         snapshots[folder] = first?.ref ? withinBudget(by, () => baseline(folder)) : null;
       }
+      const outside = current?.outside && current.visited;
+      if (outside && !snapshots[outside] && Date.now() < by) {
+        snapshots[outside] = withinBudget(by, () => baseline(outside));
+      }
       const ends = {};
       const visitedProjectPaths = Object.keys(visited).filter((p) => !visited[p]?.outside || snapshots[p]);
       for (const p of new Set([...active, ...visitedProjectPaths])) {
@@ -331,7 +345,11 @@ if (event === "stop") {
       writeOutbox("turn_facts", { endpoint, at: t0, snap: end && { ref: end.ref, untracked: end.untracked, ...(end.staged && { staged: end.staged }) }, ends, snapshots });
       // the next turn starts where this one ended, even if no prompt hook runs
       // before it (the prompt hook replaces it when one does)
-      if (end) fs.writeFileSync(turnFile(endpoint), JSON.stringify({ ...end, turnId: null, at: Date.now() }));
+      const outsideEnd = outside && snapshots[outside];
+      if (outsideEnd) {
+        const baselines = { ...(end && { [cwd]: end }), [outside]: { ...outsideEnd, outside: true } };
+        fs.writeFileSync(turnFile(endpoint), JSON.stringify({ cwd: outside, baselines, turnId: null, at: Date.now() }));
+      } else if (end) fs.writeFileSync(turnFile(endpoint), JSON.stringify({ ...end, turnId: null, at: Date.now() }));
     }
     hookLog({ queued: "turn_end", ms: Date.now() - t0 });
   }
@@ -434,10 +452,15 @@ if (event === "prompt") {
     const prev = readBaseline();
     if (!turnId || prev?.turnId !== turnId) {
       // within the same budget as the Stop hook's facts (none in time: unknown)
-      const base = input.cwd
-        ? withinBudget(Date.now() + stopBudget(), () => baseline(directories?.folder ?? input.cwd))
-        : null;
-      if (base) fs.writeFileSync(turnFile(endpoint), JSON.stringify({ ...base, turnId, at: Date.now() }));
+      const by = t0 + stopBudget();
+      const cwd = directories?.folder ?? input.cwd;
+      const base = cwd ? withinBudget(by, () => baseline(cwd)) : null;
+      const outside = directories?.outside && directories.visited;
+      const outsideBase = outside && withinBudget(by, () => baseline(outside));
+      if (outsideBase) {
+        const baselines = { ...(base && { [cwd]: base }), [outside]: { ...outsideBase, outside: true } };
+        fs.writeFileSync(turnFile(endpoint), JSON.stringify({ cwd: outside, baselines, turnId, at: t0 }));
+      } else if (base) fs.writeFileSync(turnFile(endpoint), JSON.stringify({ ...base, turnId, at: t0 }));
       else fs.rmSync(turnFile(endpoint), { force: true });
     }
   }

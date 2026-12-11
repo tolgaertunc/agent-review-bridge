@@ -193,7 +193,15 @@ export function checkoutFolders(origin, cwd, previous = origin) {
       return { folder, visited: folder };
     }
   } catch {
-    // Without a known relationship, keep the project folder.
+    // A directory without a checkout cannot add Git changes. Otherwise keep
+    // the project scope and retry an unknown Git relationship on the next hook.
+    try {
+      if (!gitAbove(root)) return { folder: previous };
+      if (!gitAbove(start)) return { folder: previous, visited: root, outside: true };
+    } catch {
+      // A directory we cannot inspect is unknown too.
+    }
+    return { folder: previous, unresolved: true };
   }
   return { folder: previous, visited: root, outside: true };
 }
