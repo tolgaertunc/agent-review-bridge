@@ -220,6 +220,11 @@ export const listenerFile = (endpoint) => path.join(LISTENERS_DIR, endpoint.app 
 export const turnFile = (endpoint) => path.join(TURNS_DIR, `${safeName(endpoint)}.json`);
 export const claudeCwdFile = (endpoint) => path.join(TURNS_DIR, `${safeName(endpoint)}.cwd`);
 
+// Claude's project folder as this process got it, written the way paths are
+// compared here: on Windows Claude gives it as C:/..., while approvals and
+// requests use C:\...
+export const claudeProjectDir = () => (process.env.CLAUDE_PROJECT_DIR ? path.resolve(process.env.CLAUDE_PROJECT_DIR) : null);
+
 export function claudeProjectChanged(saved, projectDir) {
   if (!saved?.origin || !projectDir) return false;
   if (saved.projectDir) return !!path.relative(saved.projectDir, projectDir);
@@ -239,6 +244,8 @@ export function claudeProjectChanged(saved, projectDir) {
 export function claudeDirectories(endpoint, projectDir) {
   try {
     const saved = JSON.parse(fs.readFileSync(claudeCwdFile(endpoint), "utf8"));
+    // (a record written before its folders were spelled that way too)
+    for (const key of ["origin", "projectDir", "cwd", "folder", "visited"]) if (typeof saved[key] === "string") saved[key] = path.resolve(saved[key]);
     return claudeProjectChanged(saved, projectDir) ? null : saved;
   } catch {
     return null;

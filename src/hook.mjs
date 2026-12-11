@@ -30,7 +30,7 @@
 import { sameEndpoint } from "./common.mjs";
 import fs from "node:fs";
 import path from "node:path";
-import { notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
+import { notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, claudeProjectDir, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
 import { baseline, fingerprint, withinBudget, checkoutFolders } from "./git.mjs";
 import { stampPrompt } from "./made.mjs";
 import { autoFor, claudeTurnPaths, AUTO_RULES, AUTO_RULES_SHORT, AUTO_RULES_EVERY, AUTO_RULES_EVERY_SHORT, AUTO_REMINDER, REMIND_AFTER, autoGuard, autoJoinWait, standingReviewer, GUARD_HEAD } from "./auto.mjs";
@@ -161,7 +161,7 @@ let directories;
 if (app === "claude" && !input.agent_id && ["start", "prompt", "cwd", "stop"].includes(event) && typeof reportedCwd === "string" && path.isAbsolute(reportedCwd)) {
   const previous = claudeDirectories(endpoint);
   const startup = event === "start" && [undefined, "startup", "clear"].includes(input.source);
-  const projectDir = process.env.CLAUDE_PROJECT_DIR || previous?.projectDir;
+  const projectDir = claudeProjectDir() || previous?.projectDir;
   const moved = claudeProjectChanged(previous, projectDir);
   const origin = moved ? projectDir : previous?.origin ?? (startup ? reportedCwd : projectDir || reportedCwd);
   const cwd = path.resolve(reportedCwd);
@@ -302,7 +302,7 @@ if (event === "stop") {
   if (everyTurn) {
     // the snapshot taken when the turn started
     const saved = app === "claude" && !directories ? claudeDirectories(endpoint) : null;
-    const projectDir = process.env.CLAUDE_PROJECT_DIR;
+    const projectDir = claudeProjectDir();
     const projectChanged = claudeProjectChanged(saved, projectDir);
     const current = directories ?? (projectChanged ? { folder: projectDir } : saved);
     const record = readBaseline();

@@ -1552,6 +1552,35 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
       await moveChat.close();
     }
 
+    // Claude on Windows gives hooks the project folder as C:/..., and the
+    // bridge keeps its approvals under C:\...: the same folder, so an
+    // approved project that didn't change isn't listed again (a resumed
+    // session takes its project from that variable)
+    const slashSession = "claude-worktree-slashes";
+    const slashed = repo.split(path.sep).join("/");
+    const slashChat = await connect("claude", { CLAUDE_CODE_SESSION_ID: slashSession, CLAUDE_PROJECT_DIR: slashed });
+    const slashHook = (event, turn) => runHook("claude", event, {
+      session_id: slashSession, cwd: repo, source: "resume", ...(turn && { prompt_id: turn }), prompt: "Edit.", last_assistant_message: "Edited.",
+    }, { CLAUDE_PROJECT_DIR: slashed });
+    try {
+      await slashHook("start");
+      await call(slashChat, "bridge_auto", { on: true, every_turn: true, thread_id: thread });
+      await slashHook("prompt", "issue41-slash-a");
+      fs.appendFileSync(file, "// edit under a project folder written with slashes\n");
+      await slashHook("stop", "issue41-slash-a");
+      const first = await turnReview("issue41-slash-a");
+      assert.deepEqual(first.paths, [repo]);
+      await approve(first.link.id);
+      await slashHook("prompt", "issue41-slash-b");
+      await slashHook("stop", "issue41-slash-b");
+      const second = await turnReview("issue41-slash-b");
+      assert.deepEqual(second.paths, [], "the approved project that didn't change isn't listed again");
+      await approve(second.link.id);
+      await call(slashChat, "bridge_auto", { on: false });
+    } finally {
+      await slashChat.close();
+    }
+
     const scopedSession = "claude-worktree-subfolder";
     const subChat = await connect("claude", { CLAUDE_CODE_SESSION_ID: scopedSession, CLAUDE_PROJECT_DIR: sub });
     try {

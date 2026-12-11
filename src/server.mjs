@@ -15,7 +15,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import path from "node:path";
 import crypto from "node:crypto";
-import { call, keepOwner, HOST_ID, chatName, CLAUDE_WHERE, claudeDirectories } from "./broker.mjs";
+import { call, keepOwner, HOST_ID, chatName, CLAUDE_WHERE, claudeDirectories, claudeProjectDir } from "./broker.mjs";
 import { makeNamed, newAppChat, newThread, NO_PLUGIN, REVIEWERS, THREAD_PREFIX } from "./reviewers.mjs";
 import { nextStep, NO_GROUP_EVERY_TURN } from "./review-messages.mjs";
 import { chatHost, hostNames, namedEndpoint } from "./client-capabilities.mjs";
@@ -333,7 +333,7 @@ server.registerTool(
 // starting directory and is still the fallback before a hook has reported.
 function projectDir(extra, endpoint) {
   if (SIDE !== "claude") return codexTurnCwd(extra);
-  return (endpoint && claudeDirectories(endpoint, process.env.CLAUDE_PROJECT_DIR)?.folder) ?? process.env.CLAUDE_PROJECT_DIR;
+  return (endpoint && claudeDirectories(endpoint, claudeProjectDir())?.folder) ?? claudeProjectDir();
 }
 
 // this chat's auto mode, if on
@@ -545,7 +545,7 @@ server.registerTool(
     const folder = projectDir(extra, primary);
     const scoped = SIDE === "claude" && auto?.everyTurn;
     if (round && !paths?.length && round.paths?.length) paths = round.paths;
-    else if (paths?.length) paths = paths.map((p) => path.resolve(SIDE === "claude" ? claudeDirectories(primary, process.env.CLAUDE_PROJECT_DIR)?.cwd ?? folder ?? "" : "", p));
+    else if (paths?.length) paths = paths.map((p) => path.resolve(SIDE === "claude" ? claudeDirectories(primary, claudeProjectDir())?.cwd ?? folder ?? "" : "", p));
     const askedPaths = paths?.length ? paths : !plan && folder ? [path.resolve(folder)] : undefined;
     // 2. The request, built and size-checked before anything is opened or made
     // (a next round of several reviewers: one text each, with its own earlier
@@ -768,7 +768,7 @@ server.registerTool(
     const everyTurn = !host.everyTurnRefusal && (every_turn ?? (before ? !!before.everyTurn : readConfig().autoReviews === "every-turn"));
     const folder = projectDir(extra, endpoint);
     const scoped = SIDE === "claude" && everyTurn;
-    const namedPaths = paths?.map((p) => path.resolve(SIDE === "claude" ? claudeDirectories(endpoint, process.env.CLAUDE_PROJECT_DIR)?.cwd ?? folder ?? "" : "", p));
+    const namedPaths = paths?.map((p) => path.resolve(SIDE === "claude" ? claudeDirectories(endpoint, claudeProjectDir())?.cwd ?? folder ?? "" : "", p));
     // Keep approval history across changes in active scope.
     const startingFolder = scoped && before?.everyTurn ? null : folder;
     const start = [...new Set([startingFolder, ...(namedPaths ?? [])].filter(Boolean))].map((p) => {
