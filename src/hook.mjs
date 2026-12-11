@@ -131,6 +131,10 @@ if (fs.existsSync(path.join(DATA_DIR, "debug-hooks")))
 const endpoint = input.session_id ? { app, id: input.session_id } : null;
 if (app !== "antigravity" && (!endpoint || !["claude", "openai"].includes(app))) process.exit(0);
 const t0 = Date.now();
+// The turn this hook runs in, as the app names it (none: unknown)
+const runningTurn = input.turn_id ?? input.prompt_id ?? null;
+// a turn record that belongs to that turn (one without an id never does)
+const ofRunningTurn = (record) => !!runningTurn && record?.turnId === runningTurn;
 // The bridge keeps its state beside state.json while state.json can't be
 // replaced (Windows: another process has it open), so state.json may be
 // behind: hooks then act on nothing they'd read from it (no wake, no Stop
@@ -164,7 +168,9 @@ if (app === "claude" && !input.agent_id && ["start", "prompt", "cwd", "stop"].in
   directories = !moved && !previous?.unresolved && previous?.cwd === cwd
     ? { ...previous, projectDir }
     : { origin, cwd, projectDir, ...withinBudget(t0 + stopBudget(), () => checkoutFolders(origin, cwd, moved ? origin : previous?.folder)) };
-  if (moved) fs.rmSync(turnFile(endpoint), { force: true });
+  // the project changed: records of another turn don't go to the new one,
+  // but this turn's own do, so its work before the change is still reviewed
+  if (moved && !ofRunningTurn(readBaseline())) fs.rmSync(turnFile(endpoint), { force: true });
   const file = claudeCwdFile(endpoint);
   const tmp = `${file}.${process.pid}.tmp`;
   try {
@@ -192,7 +198,7 @@ if (event === "cwd") {
     const by = t0 + stopBudget();
     const cwd = directories.visited;
     const prev = readBaseline();
-    const turnId = input.turn_id ?? input.prompt_id ?? prev?.turnId ?? null;
+    const turnId = runningTurn ?? prev?.turnId ?? null;
     const sameTurn = !prev?.turnId || prev.turnId === turnId;
     if (cwd && (!sameTurn || prev?.cwd !== cwd)) {
       // Keep the first snapshot of each checkout for a return during this turn.
@@ -299,7 +305,8 @@ if (event === "stop") {
     const projectDir = process.env.CLAUDE_PROJECT_DIR;
     const projectChanged = claudeProjectChanged(saved, projectDir);
     const current = directories ?? (projectChanged ? { folder: projectDir } : saved);
-    const base = projectChanged ? null : readBaseline();
+    const record = readBaseline();
+    const base = projectChanged && !ofRunningTurn(record) ? null : record;
     fs.rmSync(turnFile(endpoint), { force: true });
     const by = t0 + stopBudget();
     const cwd = current?.folder ?? base?.cwd ?? input.cwd;
@@ -312,7 +319,7 @@ if (event === "stop") {
     // exists whatever happens next.
     writeOutbox("turn_end", {
       endpoint,
-      turnId: input.turn_id ?? input.prompt_id ?? null,
+      turnId: runningTurn,
       lastMessage: input.last_assistant_message ?? "",
       cwd: cwd ?? null,
       ...(app === "claude" && { visited, scopeUncertain: !!current?.unresolved, ...(!behind && { scope: active }) }),
@@ -431,7 +438,7 @@ if (event === "prompt") {
   // asked is written down all the same, and the broker takes it or leaves it)
   const behind = stateBehind();
   if ((auto || behind) && user) {
-    writeOutbox("auto_prompt", { endpoint, turnId: input.turn_id ?? input.prompt_id ?? null, prompt: input.prompt });
+    writeOutbox("auto_prompt", { endpoint, turnId: runningTurn, prompt: input.prompt });
     fs.rmSync(chainFile(endpoint), { force: true });
   }
   const everyTurn = !!auto?.everyTurn;
@@ -440,7 +447,7 @@ if (event === "prompt") {
   // the answer. (While state.json may be behind, so may its mode: the turn is
   // written down all the same, and the broker takes it or leaves it.)
   if (everyTurn || behind) {
-    const turnId = input.turn_id ?? input.prompt_id ?? null;
+    const turnId = runningTurn;
     // the broker tells the app's notices and its own deliveries apart, each
     // delivery once, so the same text pasted again later is the user's; only
     // the Stop check's own words are known here alone

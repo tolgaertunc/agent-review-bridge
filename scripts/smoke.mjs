@@ -1512,6 +1512,46 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
       await plainChat.close();
     }
 
+    // The project folder changes while a turn runs: that turn's records stay,
+    // so its work before the change is reviewed. A record of another turn, or
+    // one with no turn id, isn't carried into the new project.
+    const moveSession = "claude-worktree-project-move";
+    const moveChat = await connect("claude", { CLAUDE_CODE_SESSION_ID: moveSession, CLAUDE_PROJECT_DIR: repo });
+    const moveHook = (event, cwd, project, turn) => runHook("claude", event, {
+      session_id: moveSession, cwd, ...(turn && { prompt_id: turn }), prompt: "Edit.", last_assistant_message: "Edited.",
+    }, { CLAUDE_PROJECT_DIR: project });
+    try {
+      await moveHook("start", repo, repo);
+      await call(moveChat, "bridge_auto", { on: true, every_turn: true, thread_id: thread });
+      await moveHook("prompt", repo, repo, "issue41-move");
+      fs.appendFileSync(file, "// edit before the project moved\n");
+      await moveHook("cwd", worktree, worktree, "issue41-move");
+      await moveHook("stop", worktree, worktree, "issue41-move");
+      const within = await turnReview("issue41-move");
+      assert.ok(within.paths.includes(repo), "the turn's work before the project moved is reviewed");
+      assert.match(within.body, /parser\.js/);
+      await approve(within.link.id);
+
+      // the record the last Stop left has no turn id, nor has this turn
+      fs.appendFileSync(path.join(worktree, "parser.js"), "// edited between turns\n");
+      await moveHook("stop", repo, repo);
+      const noIds = await deliveredTo(thread, /Automatic review of a turn of Claude Code session claude-worktree-project-move, sent/, 100);
+      const noIdsLink = read().links[noIds.match(/Review request m\d+ \(link (L\d+)\)/)[1]];
+      assert.ok(!(noIdsLink.reqPaths ?? []).some((p) => p.path === worktree), "a record without a turn id isn't carried over");
+      await approve(noIdsLink.id);
+
+      // a turn that never reached its end left its record; the next turn moves
+      await moveHook("prompt", repo, repo, "issue41-left");
+      fs.appendFileSync(file, "// edit in a turn that never ended\n");
+      await moveHook("stop", worktree, worktree, "issue41-next");
+      const next = await turnReview("issue41-next");
+      assert.ok(!next.paths.includes(repo), "another turn's record isn't carried over");
+      await approve(next.link.id);
+      await call(moveChat, "bridge_auto", { on: false });
+    } finally {
+      await moveChat.close();
+    }
+
     const scopedSession = "claude-worktree-subfolder";
     const subChat = await connect("claude", { CLAUDE_CODE_SESSION_ID: scopedSession, CLAUDE_PROJECT_DIR: sub });
     try {
