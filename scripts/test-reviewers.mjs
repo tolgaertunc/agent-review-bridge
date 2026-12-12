@@ -341,7 +341,7 @@ try {
     assert.ok(patch.includes("+THE-LAST-LINE") && !patch.includes("truncated"), "the whole patch");
     assert.match(patch, /\?\? new\.txt/, "new files listed");
     assert.ok(req.text.includes(file), "the request names the file");
-    assert.match(req.text, /diff truncated|The file lists are left out|```diff/, "the pasted diff is cut or left out here");
+    assert.match(req.text, /diff truncated|The lists of new files are left out|```diff/, "the pasted diff is cut or left out here");
     // a request so long the pasted diff is left out: the patch file stays named
     const long = reviewRequest({ side: "claude", request: "R".repeat(25_000), plan: false, paths: [repo], folder: repo, includeDiff: true, patchDir: path.join(dir, "patches", "p2") });
     assert.ok(!long.text.includes("```diff"), "no pasted diff");

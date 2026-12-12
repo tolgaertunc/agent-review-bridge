@@ -85,11 +85,11 @@ assert.match(revReq, /Is the trim change safe for quoted CSV\?\n\nAs the reviewe
 assert.doesNotMatch(revReq, /Your answer to the previous round|No earlier answer/, "a new review has no earlier answer");
 assert.match(revReq, /Is the trim change safe for quoted CSV\?/);
 assert.match(revReq, /Where the changes are: read them yourself/);
-assert.match(revReq, /Run each command whole \(the file lists can be cut short\)/, "the reviewer is told not to narrow a cut list");
+assert.match(revReq, /Run each command whole\./, "the reviewer is told not to narrow the command");
 assert.match(revReq, /Don't open secret files/);
 assert.match(revReq, /\(git: uncommitted changes against HEAD\)/);
 assert.match(revReq, /git -C '.*' diff --no-ext-diff --no-textconv [0-9a-f]+ -- '\.'/);
-assert.match(revReq, /parser\.js/);
+assert.doesNotMatch(revReq, /parser\.js/, "a changed file isn't listed: the command shows it");
 assert.doesNotMatch(revReq, /^[-+]export const parse/m, "the diff isn't pasted");
 assert.doesNotMatch(revReq, /super-secret/);
 const revId = revReq.match(/Review request (m\d+)/)[1];
