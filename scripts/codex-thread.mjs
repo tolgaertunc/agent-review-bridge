@@ -9,7 +9,7 @@
 //   --thread <id> --set-permissions --sandbox ... --approvals ...   set again, in a session of its own
 
 import { createThread, sendToThread, listQueue, clearQueue, setPermissions } from "../src/codex.mjs";
-import { codexPermissions, readConfig } from "../src/config.mjs";
+import { codexPermissions, readConfig, SETTINGS, valuesOf } from "../src/config.mjs";
 import { remember } from "../src/made.mjs";
 
 const args = process.argv.slice(2);
@@ -32,8 +32,20 @@ const noWake = flag("--no-wake");
 const list = flag("--list");
 const clear = flag("--clear");
 const setPerms = flag("--set-permissions");
+// --sandbox and --approvals take codexSandbox's and codexApprovals' values;
+// anything else (or none given after the flag) stops here, before ChatGPT is asked
+const setting = (flagName, name) => {
+  const i = args.indexOf(flagName);
+  if (i === -1) return undefined;
+  const value = args.splice(i, 2)[1];
+  if (!SETTINGS[name].values.includes(value)) {
+    console.error(`${flagName} takes ${valuesOf(name)}, not ${value === undefined ? "nothing" : JSON.stringify(value)}`);
+    process.exit(2);
+  }
+  return value;
+};
 const cfg = readConfig();
-const permissions = codexPermissions({ codexSandbox: opt("--sandbox") ?? cfg.codexSandbox, codexApprovals: opt("--approvals") ?? cfg.codexApprovals });
+const permissions = codexPermissions({ codexSandbox: setting("--sandbox", "codexSandbox") ?? cfg.codexSandbox, codexApprovals: setting("--approvals", "codexApprovals") ?? cfg.codexApprovals });
 const prompt = args.join(" ");
 const opts = { debug: !!process.env.DEBUG };
 

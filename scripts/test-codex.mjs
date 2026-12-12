@@ -160,6 +160,57 @@ const create = (s, args) => createThreadOn(s, { name: "x", seed: "y", permission
   const refusedSettings = session({ resumeFails: true });
   await assert.rejects(setPermissionsOn(refusedSettings, "T1", permissions), /^Error: not sent: the chat's sandbox and approvals .*: unknown field `approvalsReviewer`$/);
   console.log("codex 12 settings before a message: own session, queue looked at, loaded with them and let go; not with something queued; refused, said");
+
+  // 13 a queue that can't be read as one isn't taken for empty: nothing loaded,
+  // not sent; "another process has it open" counts only from loading it
+  const answering = (queueList) => {
+    const s = server();
+    const rpc = s.rpc;
+    s.rpc = async (method, params) => {
+      if (method !== "thread/queue/list") return rpc(method, params);
+      s.calls.push({ method, params });
+      return queueList();
+    };
+    return s;
+  };
+  for (const odd of [{}, { data: null }, { data: { length: 0 } }, null]) {
+    const s = answering(async () => odd);
+    await assert.rejects(setPermissionsOn(s, "T1", permissions), /^Error: not sent: the chat's sandbox and approvals .*: the chat's queue couldn't be read$/);
+    assert.deepEqual(methods(s), ["thread/queue/list"], `not loaded after ${JSON.stringify(odd)}`);
+  }
+  const writerOnList = answering(async () => Promise.reject(rpcError(-32600, "thread T1 already has an active writer")));
+  await assert.rejects(setPermissionsOn(writerOnList, "T1", permissions), /^Error: not sent: .*already has an active writer$/);
+  assert.deepEqual(methods(writerOnList).filter((x) => x !== "thread/read"), ["thread/queue/list"], "not loaded");
+  // a refusal for a chat thread/read says isn't there: definite, not held
+  const gone = answering(async () => Promise.reject(rpcError(-32600, "no rollout found for thread id T1")));
+  const read = gone.rpc;
+  gone.rpc = async (method, params) => (method === "thread/read" ? Promise.reject(rpcError(-32600, "invalid thread id: T1")) : read(method, params));
+  await assert.rejects(setPermissionsOn(gone, "T1", permissions), (e) => e.definite === true && /^ChatGPT has no chat T1 \(no rollout found for thread id T1\)$/.test(e.message));
+  // thread/read reads it, or fails some other way: held, never taken for gone
+  for (const readAnswer of [async () => ({ thread: { id: "T1" } }), async () => Promise.reject(new Error("codex app-server didn't answer thread/read within 15 s"))]) {
+    const s = answering(async () => Promise.reject(rpcError(-32600, "no rollout found for thread id T1")));
+    const inner = s.rpc;
+    s.rpc = async (method, params) => (method === "thread/read" ? readAnswer() : inner(method, params));
+    await assert.rejects(setPermissionsOn(s, "T1", permissions), (e) => !e.definite && /^not sent: the chat's sandbox and approvals/.test(e.message));
+  }
+  console.log("codex 13 a queue not read as a list: nothing loaded, not sent; another process having the chat open counts only from loading it; a chat thread/read says isn't there ends its delivery, anything else is held");
+}
+
+// 14 the probe script refuses a sandbox or approvals it doesn't know before
+// asking ChatGPT anything
+{
+  const { spawnSync } = await import("node:child_process");
+  const probe = (...a) => spawnSync(process.execPath, [new URL("./codex-thread.mjs", import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, "$1"), "--thread", "T1", "--set-permissions", ...a], { encoding: "utf8", env: { ...process.env, AGENT_REVIEW_BRIDGE_CODEX_BIN: "no-such-codex" } });
+  for (const [args, said] of [
+    [["--approvals", "aut"], /--approvals takes "user" or "auto", not "aut"/],
+    [["--sandbox", "read-write"], /--sandbox takes "read-only", "workspace-write" or "danger-full-access", not "read-write"/],
+    [["--sandbox"], /--sandbox takes .*, not nothing/],
+  ]) {
+    const r = probe(...args);
+    assert.equal(r.status, 2, `${args.join(" ")}: ${r.stderr}`);
+    assert.match(r.stderr, said);
+  }
+  console.log("codex 14 probe script: an unknown or missing --sandbox or --approvals stops it before anything is asked");
 }
 
 console.log("codex: all passed");

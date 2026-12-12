@@ -23,7 +23,8 @@ const RPC_MS = 60_000;
 export class AppServer {
   static async open({ debug = false, timeoutMs = RPC_MS } = {}) {
     const bin = findCodexCli();
-    if (!bin) throw new Error("ChatGPT Desktop's codex CLI not found (set AGENT_REVIEW_BRIDGE_CODEX_BIN)");
+    // (definite: nothing can reach ChatGPT until that changes, unlike a slow start)
+    if (!bin) throw Object.assign(new Error("ChatGPT Desktop's codex CLI not found (set AGENT_REVIEW_BRIDGE_CODEX_BIN)"), { definite: true });
     const s = new AppServer(bin, debug);
     try {
       await s.rpc("initialize", { clientInfo: { name: "agent-review-bridge", version: "0.1.0" }, capabilities: { experimentalApi: true } }, { timeoutMs });
@@ -203,15 +204,20 @@ export async function createThreadOn(s, { model, effort, cwd, name, seed, permis
 // Queue a prompt for the desktop app and make sure it picks it up. clientId
 // comes back on the turn's user message, so the turn can be found later.
 // `wanted()`, asked once the app-server is up and right before queueing:
-// false sends nothing (the prompt was called off meanwhile). Once queued, it
-// is sent: it can't be called back.
+// false sends nothing (the prompt was called off meanwhile, or the record
+// that it is being queued couldn't be kept). Once queued, it is sent: it
+// can't be called back. An error ChatGPT answers the queueing with (one with
+// a code) means it wasn't queued (`definite`); a timeout or a lost
+// connection leaves it unknown.
 export async function sendToThread(threadId, prompt, { wake = true, clientId = crypto.randomUUID(), wanted, ...opts } = {}) {
   const queued = await withServer(async (s) => {
     if (wanted && !wanted()) throw new Error(NOT_WANTED);
-    const r = await s.rpc("thread/queue/add", { threadId, input: [{ type: "text", text: prompt }], clientUserMessageId: clientId });
+    const r = await s.rpc("thread/queue/add", { threadId, input: [{ type: "text", text: prompt }], clientUserMessageId: clientId }).catch((e) => {
+      throw e.code != null ? Object.assign(e, { definite: true }) : e;
+    });
     return r.queuedSubmission.id;
   }, opts);
-  if (wake) openUrl(`codex://threads/wake/${threadId}`);
+  if (wake) wakeThread(threadId);
   return { queued, clientId };
 }
 
@@ -233,27 +239,49 @@ export async function setPermissions(threadId, permissions, { wake = false, ...o
     return await withServer((s) => setPermissionsOn(s, threadId, permissions), opts);
   } catch (e) {
     if (!e.queued) throw e;
-    if (wake) openUrl(`codex://threads/wake/${threadId}`);
-    throw new Error(`${e.message}; ${wake ? "ChatGPT Desktop was woken to run them" : "they run once this chat is open in ChatGPT Desktop or the Codex CLI"}`);
+    if (wake) wakeThread(threadId);
+    throw Object.assign(new Error(`${e.message}; ${wake ? "ChatGPT Desktop was woken to run them" : "they run once this chat is open in ChatGPT Desktop or the Codex CLI"}`), { woken: wake });
   }
 }
 
 // (on a given app-server session, so tests can stand one in)
 export async function setPermissionsOn(s, threadId, permissions) {
-  let queued = 0;
+  const notSet = (e, queued = 0) => Object.assign(new Error(`${NOT_SET}: ${String(e.message || e)}`), { queued, cause: e });
+  // a refusal from ChatGPT is held and tried again, unless thread/read says
+  // the chat isn't there (as measured, see NO_SUCH_THREAD): that won't change
+  // (definite). Anything else, thread/read failing too, is never taken for that.
+  const refused = async (e) => {
+    const gone = await s.rpc("thread/read", { threadId }).then(
+      () => false,
+      (r) => NO_SUCH_THREAD.test(String(r?.message ?? "")),
+    );
+    return gone ? Object.assign(new Error(`ChatGPT has no chat ${threadId} (${String(e.message || e)})`), { definite: true, cause: e }) : notSet(e);
+  };
+  // (only a list read as one says the queue is empty: loading the chat with
+  // anything queued could run it here)
+  let list;
   try {
-    queued = (await s.rpc("thread/queue/list", { threadId }))?.data?.length ?? 0;
-    if (queued) throw new Error(`the chat still has ${queued} message(s) queued, which loading it here could run`);
+    list = (await s.rpc("thread/queue/list", { threadId }))?.data;
+  } catch (e) {
+    throw e.code != null ? await refused(e) : notSet(e);
+  }
+  if (!Array.isArray(list)) throw notSet(new Error("the chat's queue couldn't be read"));
+  if (list.length) throw notSet(new Error(`the chat still has ${list.length} message(s) queued, which loading it here could run`), list.length);
+  try {
     await s.rpc("thread/resume", { threadId, excludeTurns: true, ...permissions });
   } catch (e) {
+    // (the one failure the message goes on after: measured on thread/resume only)
     const why = String(e.message || e);
-    if (!queued && HELD_OPEN.test(why)) return { applied: false, why: openElsewhere(why) };
-    throw Object.assign(new Error(`${NOT_SET}: ${why}`), { queued });
+    if (HELD_OPEN.test(why)) return { applied: false, why: openElsewhere(why) };
+    throw e.code != null ? await refused(e) : notSet(e);
   }
   // (the session ends right after, which lets it go too)
   await s.rpc("thread/unsubscribe", { threadId }).catch(() => {});
   return { applied: true };
 }
+
+// Wake ChatGPT Desktop to run what a chat has queued
+export const wakeThread = (threadId) => openUrl(`codex://threads/wake/${threadId}`);
 
 // what thread/resume answers for a chat another process has loaded
 const HELD_OPEN = /already has an active writer/i;
@@ -448,11 +476,15 @@ export async function turnOf(threadId, clientId, { timeoutMs = 15_000, ...opts }
   }
   return withServer(
     async (s) => {
+      // the queue first: a prompt that leaves it between the two reads is then
+      // among the turns, never missed by both
+      // (seen queued: that's the answer, whatever the turns would say)
+      const q = await s.rpc("thread/queue/list", { threadId }, { timeoutMs });
+      if ((q?.data ?? []).some((x) => x.clientUserMessageId === clientId)) return { state: "queued" };
       const t = await s.rpc("thread/turns/list", { threadId, limit: 100, itemsView: "summary" }, { timeoutMs });
       const turn = (t?.data ?? []).find((x) => (x.items ?? []).some((i) => i.type === "userMessage" && i.clientId === clientId));
       if (turn) return { state: turn.status, error: turn.error ?? null, completedAt: turn.completedAt ?? null };
-      const q = await s.rpc("thread/queue/list", { threadId }, { timeoutMs });
-      return { state: (q?.data ?? []).some((x) => x.clientUserMessageId === clientId) ? "queued" : "unknown" };
+      return { state: "unknown" };
     },
     { deadlineMs: timeoutMs, ...opts },
   );

@@ -90,10 +90,14 @@ const REINSTALL = "Run `node scripts/install.mjs` from this checkout, then resta
     ok(A, "config.json", fs.existsSync(file) ? file : `none, so the defaults are used (optional: ${file})`);
     for (const name of Object.keys(SETTINGS)) {
       const set = `Set "${name}" to ${valuesOf(name)}${SETTINGS[name].standard === undefined ? ", or remove it" : ""}.`;
+      // (codexWake unusable: said as that, before anything reads its value)
+      if (name === "codexWake" && config.error) {
+        fail(A, name, config.error, set);
+        continue;
+      }
       const value = config[name] ?? "not set";
       const now = `${value} (${MEANS[name][value]})`;
-      if (name === "codexWake" && config.error) fail(A, name, config.error, set);
-      else if (config.invalid && name in config.invalid) warn(A, name, `${JSON.stringify(config.invalid[name])} isn't one of its values, so this is used: ${now}`, set);
+      if (config.invalid && name in config.invalid) warn(A, name, `${JSON.stringify(config.invalid[name])} isn't one of its values, so this is used: ${now}`, set);
       else ok(A, name, now);
     }
   }

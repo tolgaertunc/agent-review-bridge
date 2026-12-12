@@ -51,7 +51,7 @@ The installer writes it with the defaults if there is none, and never changes on
 
 - Apply only to ChatGPT chats the bridge makes. Your own chats keep theirs.
 - Are set when a chat is made, and again before each message to it.
-- Can't be changed while the chat is open elsewhere, usually in ChatGPT Desktop. The message still goes, and the agent is told once; `bridge_status` lists the chat under `permissionsNotApplied`. If they can't be set for another reason, the message waits and is tried again every two minutes.
+- Can't be changed while the chat is open elsewhere, usually in ChatGPT Desktop. The message still goes, and the agent is told once; `bridge_status` lists the chat under `permissionsNotApplied`. If they can't be set for another reason, the message waits and is tried again every two minutes, for up to six hours from when it was first held; then whoever waits is told it wasn't sent. A chat ChatGPT says doesn't exist ends it at once. A chat the bridge made gets one message at a time, with the settings as they are when its turn comes.
 - Don't make `"read-only"` absolute: an approved request can still write. With `"auto"`, you aren't asked.
 - Are checked on Windows only (ChatGPT Desktop 26.1123). In a temporary folder not on Codex's trusted list, chats ran read-only whatever was set.
 

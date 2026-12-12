@@ -321,30 +321,125 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
   console.log("9 a failed ChatGPT turn for a plain message tells its sender, unless it was replied to");
 }
 
-// 10. a send that never reported back is checked against the thread before
-// it is sent again, and keeps its id either way
+// 10. a send an owner left behind is checked against the thread by the owner
+// that takes over, before anything is sent again: one whose queueing had
+// begun is never sent again (no trace isn't proof it never got there); one
+// whose queueing never began goes again, with the same id. The owner making
+// a send never takes it for left behind (see test-config 8).
 {
-  const delivered = (cid) => fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").split("\n").filter((l) => l.includes('"fake-codex-deliver"') && l.includes(cid)).length;
-  fake({ deliverHang: true });
-  const a = await call("link_create", { primary: CLAUDE, advisor: GPT, request: "Stuck send A." });
-  const ma = await until(() => reqOf(a.id)?.dispatch?.clientId && reqOf(a.id));
-  const cid = ma.dispatch.clientId;
-  fake({ deliverHang: true, turns: { [cid]: { state: "queued" } } });
-  await sleep(50);
-  await call("status"); // any op runs dispatch: the stuck send is checked
-  await until(() => reqOf(a.id).dispatch.state === "sent");
-  assert.equal(delivered(cid), 1, "the thread had it: not sent twice");
-  const b = await call("link_create", { primary: CLAUDE, advisor: GPT, request: "Stuck send B." });
-  const mb = await until(() => reqOf(b.id)?.dispatch?.clientId && reqOf(b.id));
-  fake({});
-  await sleep(50);
-  await call("status");
-  await until(() => reqOf(b.id).dispatch.state === "sent");
-  assert.equal(delivered(mb.dispatch.clientId), 2, "no trace of it: sent again");
-  assert.equal(reqOf(b.id).dispatch.clientId, mb.dispatch.clientId, "with the same id");
-  assert.equal(reqOf(b.id).watch.clientId, mb.dispatch.clientId);
-  await call("link_close", { linkId: a.id });
-  await call("link_close", { linkId: b.id });
+  const dir10 = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-left-"));
+  try {
+    const P = { app: "openai", id: "gpt-left" };
+    const old = Date.now() - 5 * 60_000;
+    const m = (id, dispatch) => ({ id, from: "claude", to: "openai", toEndpoint: P, kind: "review-result", linkId: "L1", text: `Left ${id}.`, ts: old, readAt: null, dispatch: { state: "sending", at: old, attempt: 1, ...dispatch } });
+    fs.writeFileSync(
+      path.join(dir10, "state.json"),
+      JSON.stringify({
+        protocol: 39, seq: 3, linkSeq: 1, notes: [],
+        links: { L1: { id: "L1", mode: "review", active: false, createdAt: old, closedAt: old, primary: P, advisor: { app: "claude", id: "c" }, advisories: [], round: 1, decision: "approved" } },
+        messages: [m("m1", { clientId: "cid-queued", queueing: old }), m("m2", { clientId: "cid-never" }), m("m3", { clientId: "cid-unseen", queueing: Date.now() - 1000 }), m("m4", { clientId: "cid-unkept" })],
+      }),
+    );
+    // the image beside state.json, newer, says m4's queueing began: state.json
+    // never had that, so it never got that far (see queueing)
+    const kept = JSON.parse(fs.readFileSync(path.join(dir10, "state.json"), "utf8"));
+    kept.saveSeq = 1;
+    fs.writeFileSync(path.join(dir10, "state.json"), JSON.stringify(kept));
+    // (with the watch that checkpoint writes, which goes with it)
+    fs.writeFileSync(path.join(dir10, "state.json.pending"), JSON.stringify({ ...kept, saveSeq: 2, messages: kept.messages.map((x) => (x.id === "m4" ? { ...x, dispatch: { ...x.dispatch, queueing: old }, watch: { clientId: "cid-unkept", since: old, next: 0, checks: 0 } } : x)) }));
+    fs.writeFileSync(path.join(dir10, "fake-codex.json"), JSON.stringify({ turns: { "cid-queued": { state: "queued" } } }));
+    const env10 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir10, AGENT_REVIEW_BRIDGE_PORT: "7480", AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.01" };
+    await new Promise((resolve) => {
+      const p = spawn(process.execPath, ["--input-type=module", "-e", `const b=await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)});await b.call("status");setTimeout(()=>process.exit(0),1500);`], { env: env10 });
+      p.on("close", resolve);
+    });
+    const st10 = JSON.parse(fs.readFileSync(path.join(dir10, "state.json"), "utf8"));
+    const ev10 = fs.readFileSync(path.join(dir10, "events.jsonl"), "utf8");
+    const sent = (cid) => ev10.split("\n").filter((l) => l.includes('"fake-codex-deliver"') && l.includes(cid)).length;
+    const of = (id) => st10.messages.find((x) => x.id === id).dispatch;
+    assert.equal(of("m1").state, "sent", "the thread had it");
+    assert.equal(sent("cid-queued"), 0, "not sent twice");
+    assert.equal(sent("cid-never"), 1, "never queued: sent again");
+    assert.equal(of("m2").clientId, "cid-never", "with the same id");
+    assert.equal(of("m3").state, "unconfirmed", "queueing begun, no trace: not known");
+    assert.equal(sent("cid-unseen"), 0, "and not sent again");
+    assert.equal(sent("cid-unkept"), 1, "a queueing only the image beside state.json had: sent, once");
+    assert.equal(of("m4").state, "sent");
+    assert.ok(st10.messages.find((x) => x.id === "m4").watch.since > old, "watched from the queueing that went, not the one that never did");
+  } finally {
+    fs.rmSync(dir10, { recursive: true, force: true });
+  }
+  // An older version's open send, carried over and kept only beside
+  // state.json (its queueing counted as begun, see load), while state.json,
+  // an older version's, has none recorded. That says nothing about queueing:
+  // it isn't taken for never queued, nor sent again on a guess.
+  // And a deadline passing while the send is being looked into decides
+  // nothing: the lookup does (found queued: sent, the review still open).
+  {
+    const dir11 = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-carried-"));
+    const P = { app: "openai", id: "gpt-carried" };
+    const C = { app: "claude", id: "claude-carried" };
+    const old = Date.now() - 5 * 60_000;
+    const run = (env, ms, steps = "") =>
+      new Promise((resolve) => {
+        const p = spawn(process.execPath, ["--input-type=module", "-e", `const b=await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)});await b.call("status");setInterval(()=>b.call("status").catch(()=>{}),300);${steps}setTimeout(()=>process.exit(0),${ms});`], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir11, AGENT_REVIEW_BRIDGE_PORT: "7480", ...env } });
+        p.on("close", resolve);
+      });
+    try {
+      const msg = (id, dispatch, extra) => ({ id, from: "claude", to: "openai", toEndpoint: P, kind: "review-result", linkId: "L1", text: `Carried ${id}.`, ts: old, readAt: null, dispatch, ...extra });
+      const link = { id: "L1", mode: "review", active: false, createdAt: old, closedAt: old, primary: P, advisor: C, advisories: [], round: 1, decision: "approved" };
+      const older = { protocol: 38, saveSeq: 1, seq: 3, linkSeq: 1, notes: [], links: { L1: link }, messages: [msg("m1", { state: "sending", at: old, attempt: 2, clientId: "cid-carried" })] };
+      fs.writeFileSync(path.join(dir11, "state.json"), JSON.stringify(older));
+      fs.writeFileSync(path.join(dir11, "state.json.pending"), JSON.stringify({ ...older, protocol: 39, saveSeq: 2, messages: [msg("m1", { state: "sending", at: old, attempt: 2, clientId: "cid-carried", queueing: old })] }));
+      await run({}, 800);
+      const st = JSON.parse(fs.readFileSync(path.join(dir11, "state.json"), "utf8"));
+      const ev = fs.readFileSync(path.join(dir11, "events.jsonl"), "utf8");
+      assert.notEqual(st.messages[0].dispatch.state, "resend", "not taken for never queued");
+      assert.ok(!/"op":"fake-codex-deliver"[^\n]*cid-carried/.test(ev) && !ev.includes('"op":"not-queued"'), "not sent again");
+
+      // a review whose send is left open (its queueing begun), its answer's
+      // deadline long past; the thread can't be read at first, then has it queued
+      fs.rmSync(path.join(dir11, "state.json.pending"), { force: true });
+      fs.writeFileSync(path.join(dir11, "events.jsonl"), "");
+      const review = { id: "L2", mode: "review", active: true, createdAt: old, primary: C, advisor: P, advisories: [], round: 1, request: "x" };
+      const recent = Date.now() - 3000;
+      fs.writeFileSync(
+        path.join(dir11, "state.json"),
+        JSON.stringify({ protocol: 39, saveSeq: 1, seq: 5, linkSeq: 2, notes: [], links: { L2: review }, messages: [{ id: "m5", from: "claude", to: "openai", toEndpoint: P, kind: "review-request", linkId: "L2", text: "Review this.", ts: old, readAt: null, dispatch: { state: "sending", at: recent, attempt: 1, clientId: "cid-open", queueing: old }, watch: { clientId: "cid-open", since: old, next: 0, checks: 3 } }] }),
+      );
+      fs.writeFileSync(path.join(dir11, "fake-codex.json"), JSON.stringify({ hang: true }));
+      const events = () => fs.readFileSync(path.join(dir11, "events.jsonl"), "utf8");
+      const owner = run({ AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.1", AGENT_REVIEW_BRIDGE_TEST_DEADLINE_MS: "60000" }, 9000);
+      await until(() => /"op":"watch"[^\n]*"id":"m5"/.test(events()), 8000);
+      fs.writeFileSync(path.join(dir11, "fake-codex.json"), JSON.stringify({ turns: { "cid-open": { state: "queued" } } }));
+      await owner;
+      const st5 = JSON.parse(fs.readFileSync(path.join(dir11, "state.json"), "utf8"));
+      assert.equal(st5.messages.find((x) => x.id === "m5").dispatch.state, "sent", "the lookup found it");
+      assert.equal(st5.links.L2.active, true, "the review stays open");
+      assert.ok(!st5.messages.some((x) => x.kind === "failed"), "nobody told it failed");
+
+      // the other order: the lookup finds the prompt queued first, and the
+      // thread can't be read after that. The prompt is in the chat's queue: its
+      // answer is waited for from now, so no deadline read fails the review
+      fs.writeFileSync(path.join(dir11, "events.jsonl"), "");
+      fs.writeFileSync(
+        path.join(dir11, "state.json"),
+        JSON.stringify({ protocol: 39, saveSeq: 1, seq: 6, linkSeq: 3, notes: [], links: { L3: { ...review, id: "L3" } }, messages: [{ id: "m6", from: "claude", to: "openai", toEndpoint: P, kind: "review-request", linkId: "L3", text: "Review this too.", ts: old, readAt: null, dispatch: { state: "sending", at: old, attempt: 1, clientId: "cid-late", queueing: old }, watch: { clientId: "cid-late", since: old, next: 0, checks: 3 } }] }),
+      );
+      fs.writeFileSync(path.join(dir11, "fake-codex.json"), JSON.stringify({ turns: { "cid-late": { state: "queued" } } }));
+      const late = run({ AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.2", AGENT_REVIEW_BRIDGE_TEST_DEADLINE_MS: "60000" }, 6000);
+      await until(() => /"op":"reconcile"[^\n]*"found":"queued"/.test(events()), 5000);
+      fs.writeFileSync(path.join(dir11, "fake-codex.json"), JSON.stringify({ hang: true }));
+      await late;
+      const st6 = JSON.parse(fs.readFileSync(path.join(dir11, "state.json"), "utf8"));
+      assert.match(events(), /"op":"watch"[^\n]*"id":"m6"/, "a read of the thread failed after the lookup");
+      assert.equal(st6.messages.find((x) => x.id === "m6").dispatch.state, "sent");
+      assert.equal(st6.links.L3.active, true, "the review stays open");
+      assert.ok(!st6.messages.some((x) => x.kind === "failed"), "nobody told it failed");
+    } finally {
+      fs.rmSync(dir11, { recursive: true, force: true });
+    }
+  }
   // a late error from the first attempt doesn't undo a send the thread confirmed
   fake({ deliverRejectAfter: 400 });
   const c = await call("link_create", { primary: CLAUDE, advisor: GPT, request: "Late error." });
@@ -368,8 +463,11 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
   await call("link_close", { linkId: d.id });
   const e = await call("link_create", { primary: CLAUDE, advisor: GPT, request: "Error, not queued." });
   const me = await until(() => reqOf(e.id)?.dispatch?.clientId && reqOf(e.id));
-  const n = await until(() => failedFor(me.id)[0]);
-  assert.match(n.text, /it couldn't be handed to ChatGPT Desktop \(no answer from ChatGPT Desktop within 60 s \(test\)\)/);
+  // (no trace after its queueing began: not known, so not sent again; at the
+  // deadline the requester hears its delivery couldn't be confirmed)
+  await until(() => reqOf(e.id).dispatch.state === "unconfirmed");
+  const n = await until(() => failedFor(me.id)[0], 15_000);
+  assert.match(n.text, /its delivery to the chat couldn't be confirmed/);
   // a failed send while the thread can't be read either: nothing is decided;
   // the watch confirms it later, or finds no trace and tells
   fake({ deliverRejectAfter: 150, hang: true });
@@ -386,9 +484,9 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
   const h = await call("link_create", { primary: CLAUDE, advisor: GPT, request: "Unconfirmed, then no trace." });
   const mh = await until(() => reqOf(h.id)?.dispatch?.state === "unconfirmed" && reqOf(h.id));
   fake({});
-  const nh = await until(() => failedFor(mh.id)[0]);
-  assert.match(nh.text, /it couldn't be handed to ChatGPT Desktop/);
-  console.log("10 a send that never reported back is checked first: not sent twice, resent with the same id; a late error can't undo a confirmed send; a failed send is told only when the thread shows no trace; unreadable, it stays unconfirmed for the watch");
+  const nh = await until(() => failedFor(mh.id)[0], 15_000);
+  assert.match(nh.text, /its delivery to the chat couldn't be confirmed/);
+  console.log("10 a send left behind is checked first: not sent twice, sent again with the same id only if its queueing never began; a late error can't undo a confirmed send; a failed send with no trace stays unconfirmed and is told as not confirmed at the deadline; unreadable, it stays unconfirmed for the watch");
 }
 
 // 11. a review Claude takes with bridge_receive (after joining) is covered
@@ -554,7 +652,13 @@ const gptPrimary = { app: "openai", id: "gpt-asker" };
   assert.match(n.text, new RegExp(`The Claude Code session ${C.id} is waiting for the user to approve a tool in Claude Desktop or the Claude Code CLI \\(Bash\\)\\. Its answer to ${req.id} comes after that\\.`));
   assert.match(inlineText(n), new RegExp(`The answer to ${req.id} waits for the user's approval`));
   assert.match(nextStep(n), /Tell the user, in their language, that the other chat is waiting for their approval there: put it alone on the first line of your reply, starting with ❗❗❗\./);
-  assert.equal(n.watch, undefined, "a notice is never watched");
+  // a notice's own delivery is followed until it's known, and nothing after:
+  // no answer is waited for
+  await until(() => {
+    const x = state().messages.find((y) => y.id === n.id);
+    return x.dispatch?.state === "sent" && (!x.watch || x.watch.done);
+  });
+  assert.equal(failedFor(n.id).length, 0, "no answer-related failure for a notice");
   // a second wait in the same work is told too
   await prompt("Claude needs your permission to use Read");
   assert.match((await until(() => waiting(req.id)[1])).text, /\(Read\)/, "a second wait is told again");
@@ -1438,35 +1542,44 @@ async function ownerOver(stateObj, fakeObj, ms = 1500) {
 {
   const C = { app: "claude", id: "claude-capped" };
   const G = { app: "openai", id: "gpt-capped" };
-  await everyOn(C, G);
-  await end2(C, "turn 0");
-  const out = await until(() => reviewsTo2(G)[0], 10000); // out: the rest wait for its answer
-  for (let i = 1; i <= 12; i++) await end2(C, `turn ${i}`);
-  // (once the last turn is in: the cap already holds at ten on the way there)
-  const jobs = await until(() => {
-    const j = state().auto[`claude:${C.id}`].jobs ?? [];
-    return j.length === 10 && j.at(-1).lastMessage === "turn 12" && j;
-  }, 8000);
-  // turn 1 is next in line (held while turn 0's review is out), so turns 2
-  // and 3, the oldest after it, went
-  assert.deepEqual(jobs.map((j) => j.lastMessage), ["turn 1", "turn 4", "turn 5", "turn 6", "turn 7", "turn 8", "turn 9", "turn 10", "turn 11", "turn 12"]);
-  assert.equal(notesFor2(C).filter((n) => /More than 10 of your turns were waiting/.test(n.text)).length, 1, "said once");
-  // a retry put in line counts too (turn 0's review fails): still ten, the retry first
-  process.env.AGENT_REVIEW_BRIDGE_TEST_RETRY_MS = "3000"; // it waits long enough to be seen
+  // (turn 0's review must stay out while twelve turns end, each a hook
+  // process: at this scale its answer's deadline would be 4.3 s)
+  const deadlineWas = process.env.AGENT_REVIEW_BRIDGE_TEST_DEADLINE_MS;
+  process.env.AGENT_REVIEW_BRIDGE_TEST_DEADLINE_MS = "600000";
   try {
-    const watched = await until(() => reviewsTo2(G)[0]?.watch?.clientId && reviewsTo2(G)[0], 8000);
-    fake({ turns: { [watched.watch.clientId]: { state: "failed", completedAt: 1, error: { message: "usage limit" } } } });
-    const after = await until(() => {
-      const j = state().auto[`claude:${C.id}`].jobs;
-      return j?.[0]?.retry && j;
+    await everyOn(C, G);
+    await end2(C, "turn 0");
+    const out = await until(() => reviewsTo2(G)[0], 10000); // out: the rest wait for its answer
+    for (let i = 1; i <= 12; i++) await end2(C, `turn ${i}`);
+    // (once the last turn is in: the cap already holds at ten on the way there)
+    const jobs = await until(() => {
+      const j = state().auto[`claude:${C.id}`].jobs ?? [];
+      return j.length === 10 && j.at(-1).lastMessage === "turn 12" && j;
     }, 8000);
-    assert.equal(after.length, 10, "still ten");
-    assert.equal(after[0].retry, out.linkId, "the retry first in line");
+    // turn 1 is next in line (held while turn 0's review is out), so turns 2
+    // and 3, the oldest after it, went
+    assert.deepEqual(jobs.map((j) => j.lastMessage), ["turn 1", "turn 4", "turn 5", "turn 6", "turn 7", "turn 8", "turn 9", "turn 10", "turn 11", "turn 12"]);
+    assert.equal(notesFor2(C).filter((n) => /More than 10 of your turns were waiting/.test(n.text)).length, 1, "said once");
+    // a retry put in line counts too (turn 0's review fails): still ten, the retry first
+    process.env.AGENT_REVIEW_BRIDGE_TEST_RETRY_MS = "3000"; // it waits long enough to be seen
+    try {
+      const watched = await until(() => reviewsTo2(G)[0]?.watch?.clientId && reviewsTo2(G)[0], 8000);
+      fake({ turns: { [watched.watch.clientId]: { state: "failed", completedAt: 1, error: { message: "usage limit" } } } });
+      const after = await until(() => {
+        const j = state().auto[`claude:${C.id}`].jobs;
+        return j?.[0]?.retry && j;
+      }, 8000);
+      assert.equal(after.length, 10, "still ten");
+      assert.equal(after[0].retry, out.linkId, "the retry first in line");
+    } finally {
+      delete process.env.AGENT_REVIEW_BRIDGE_TEST_RETRY_MS;
+      fake({});
+    }
+    await call("auto_set", { endpoint: C, on: false });
   } finally {
-    delete process.env.AGENT_REVIEW_BRIDGE_TEST_RETRY_MS;
-    fake({});
+    if (deadlineWas === undefined) delete process.env.AGENT_REVIEW_BRIDGE_TEST_DEADLINE_MS;
+    else process.env.AGENT_REVIEW_BRIDGE_TEST_DEADLINE_MS = deadlineWas;
   }
-  await call("auto_set", { endpoint: C, on: false });
   console.log("24 waiting turns capped at ten, a retry put in line included: the oldest waiting go, the newest stay, one note");
 }
 
