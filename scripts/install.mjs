@@ -282,4 +282,4 @@ console.log(`${uninstall ? "removed" : "set"} the /${CLEANUP} command (Claude Co
 
 console.log("Restart both apps for the change to take effect.");
 // ChatGPT skips a new or changed hook until the user trusts it
-if (!uninstall) console.log("ChatGPT Desktop: open it normally, with its window, and trust the agent-review-bridge hooks it asks you to review; `npm run doctor` shows any it still skips.");
+if (!uninstall) console.log("ChatGPT Desktop: after an install or update, open it with its window and run `npm run doctor`. If bridge hooks are new or modified, review and trust them in hook settings, then restart ChatGPT Desktop; `doctor` shows any it still skips.");

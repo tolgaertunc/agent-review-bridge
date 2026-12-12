@@ -270,7 +270,7 @@ Run `npm run doctor` first; it prints a fix for each problem it finds.
 
 - **Codex never reviews anything:** its hooks may be untrusted. Restart ChatGPT Desktop normally, with its window open, trust the hooks, and run `doctor`.
 - **"Claude session isn't listening":** open that Claude Code session in Claude Desktop, or resume it with the Claude Code CLI (`claude --resume <id>`, in the folder it started in); it picks up waiting messages when it starts.
-- **Nothing happens after an update:** re-run `node scripts/install.mjs` (with `--antigravity` if you use the App) and restart the apps.
+- **Nothing happens after an update:** re-run `node scripts/install.mjs` (with `--antigravity` if you use the App) and restart the apps. Then run `npm run doctor`. If it reports ChatGPT hooks as new or modified, review and trust the agent-review-bridge hooks in ChatGPT Desktop's hook settings, restart ChatGPT Desktop again, and re-run `doctor`.
 - **Gemini isn't found:** install the Antigravity CLI and sign in once, or set `AGENT_REVIEW_BRIDGE_AGY_BIN`; `doctor` shows which one is used.
 - **A Gemini chat in the App never answers:** run `node scripts/install.mjs --antigravity` and restart the App; `doctor` checks its plugin and sidecar.
 - **The installer can't find the Claude Code CLI:** it prints the `claude mcp add-json` command to run yourself, or set `AGENT_REVIEW_BRIDGE_CLAUDE_BIN` and run it again.
