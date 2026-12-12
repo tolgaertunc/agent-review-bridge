@@ -1889,9 +1889,9 @@ class BrokerState {
       prompt: job.prompt,
       fixTurn: !!(prev || failed?.roundOf),
       heading: failed
-        ? `Retry of round ${round} of review ${this.firstRound(failed).id}: the previous attempt (${failed.id}) got no answer.`
+        ? `Retry of round ${round} of review ${this.firstRound(failed).id}: the previous attempt (${failed.id}) got no answer.${round > 1 ? ` ${LATER_ROUND}` : ""}`
         : prev
-          ? `Round ${round} of review ${this.firstRound(prev).id}: this turn answers your changes requested in ${prev.id}. Answer each point the agent disagrees with: accept it or hold, and say why. ${LATER_ROUND}`
+          ? `Round ${round} of review ${this.firstRound(prev).id}: this turn answers your changes requested in ${prev.id}. ${LATER_ROUND}`
           : null,
       previous: failed ? (failed.roundOf ? this.lastAnswer(failed) : null) : prev ? this.lastAnswer(prev) : null,
       lastMessage: job.lastMessage,
@@ -2430,8 +2430,8 @@ class BrokerState {
     const id = "L" + ++this.s.linkSeq;
     prev.continuedBy = id;
     const heading = retry
-      ? `Retry of round ${round} of review ${this.firstRound(prev).id}: the previous attempt (${roundOf}) got no answer.`
-      : `Round ${round} of review ${roundOf} (earlier rounds ended with [CHANGES REQUESTED]). Answer each point the requester disagrees with: accept it or hold, and say why. ${LATER_ROUND}`;
+      ? `Retry of round ${round} of review ${this.firstRound(prev).id}: the previous attempt (${roundOf}) got no answer.${round > 1 ? ` ${LATER_ROUND}` : ""}`
+      : `Round ${round} of review ${roundOf} (earlier rounds ended with [CHANGES REQUESTED]). ${LATER_ROUND}`;
     const link = { id, mode: "review", name: prev.name ?? null, active: true, createdAt: Date.now(), primary, advisor: prev.advisor, advisories: [], round, roundOf };
     if (prev.plan) link.plan = true;
     if (prev.noGate) link.noGate = true;
@@ -2464,8 +2464,8 @@ class BrokerState {
       const id = "L" + ++this.s.linkSeq;
       l.continuedBy = id;
       const heading = retry
-        ? `Retry of round ${round} of review ${this.firstRound(l).id}: your previous attempt (${l.id}) got no answer.`
-        : `Round ${round} of review ${l.id} (it has ${n} reviewers, and is approved only once all approve; the requester changed the work since the last round). Answer each point the requester disagrees with: accept it or hold, and say why. ${LATER_ROUND_GROUP}`;
+        ? `Retry of round ${round} of review ${this.firstRound(l).id}: your previous attempt (${l.id}) got no answer.${round > 1 ? ` ${LATER_ROUND_GROUP}` : ""}`
+        : `Round ${round} of review ${l.id} (it has ${n} reviewers, and is approved only once all approve; the requester changed the work since the last round). ${LATER_ROUND_GROUP}`;
       const link = { id, mode: "review", name: l.name ?? null, active: true, createdAt: Date.now(), primary, advisor: l.advisor, advisories: [], round, roundOf: l.id };
       if (prev.plan) link.plan = true;
       if (prev.noGate) link.noGate = true;

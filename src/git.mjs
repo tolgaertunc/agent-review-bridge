@@ -373,21 +373,19 @@ export function usableBase(info, ref) {
 }
 
 // What a reviewer needs to find the changes under one git path itself: the
-// short status and stat (secret paths left out) and the command to show them
+// new files, which the diff leaves out (secret paths left out), and the
+// command that shows the rest. Changed files aren't listed: the command shows them.
 export function reviewSummary(info, base) {
   const spec = gitPathspec(info.top, info.spec);
-  // long lists are cut; the command below always shows everything
-  const cap = (out, what) => {
-    const lines = out.trimEnd().split("\n").filter(Boolean);
-    return lines.length > MAX_LIST ? [...lines.slice(0, MAX_LIST), `… ${lines.length - MAX_LIST} more ${what}`].join("\n") : lines.join("\n");
-  };
-  const status = cap(statusOf(info, spec), "changed or new files");
-  const stat = cap(git(info.top, ["diff", "--stat", base, "--", ...spec]), "lines of the stat");
-  return { status, stat, spec, command: diffCommand(info.top, [base], spec) };
+  // new files only, picked before the cut so many changes can't hide them
+  const lines = statusOf(info, spec).split("\n").filter((l) => l.startsWith("?? "));
+  const untracked = lines.length > MAX_LIST ? [...lines.slice(0, MAX_LIST), `… ${lines.length - MAX_LIST} more new files: git status --short --untracked-files=all with the same paths lists them all`].join("\n") : lines.join("\n");
+  return { untracked, spec, command: diffCommand(info.top, [base], spec) };
 }
 
 // every changed or new file under one git path (secret paths left out)
-const statusOf = (info, spec) => git(info.top, ["status", "--short", "--untracked-files=all", "--", ...spec]);
+// (porcelain: the short format with no color, whatever color.status says)
+const statusOf = (info, spec) => git(info.top, ["status", "--porcelain=v1", "--untracked-files=all", "--", ...spec]);
 // the changes under one git path as a patch, whole (secret paths left out)
 const patchOf = (info, base, spec) => git(info.top, ["diff", "--no-ext-diff", "--no-textconv", base, "--", ...spec]);
 
