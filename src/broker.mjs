@@ -628,7 +628,11 @@ class BrokerState {
     const tries = this.unsaved ? 0 : 20;
     const main = writeReplace(STATE_FILE, text, tries);
     if (main === true) {
-      if (this.unsaved) logEvent({ op: "saved-again", after: Date.now() - this.unsaved.at });
+      if (this.unsaved) {
+        logEvent({ op: "saved-again", after: Date.now() - this.unsaved.at });
+        // what waited for state.json goes now, whichever save wrote it
+        setImmediate(() => !this.retired && this.dispatch());
+      }
       this.unsaved = null;
       this.dropPending();
       return true;
@@ -1327,8 +1331,8 @@ class BrokerState {
     // a state that couldn't be written: saved again, then what waited goes;
     // an image beside state.json that couldn't be removed: tried again (one
     // that couldn't be read at takeover: each save moves it aside first)
-    if (this.unsaved && this.save() === true) this.dispatch();
-    else if (this.pendingLeft && !this.unsaved) this.dropPending();
+    if (this.unsaved) this.save();
+    else if (this.pendingLeft) this.dropPending();
     const now = Date.now();
     // a message held for its chat's settings (see hold), due to be tried again
     // (or its time up)
