@@ -30,7 +30,7 @@
 import { sameEndpoint } from "./common.mjs";
 import fs from "node:fs";
 import path from "node:path";
-import { readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
+import { notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
 import { baseline, fingerprint, withinBudget, checkoutFolders } from "./git.mjs";
 import { stampPrompt } from "./made.mjs";
 import { autoFor, claudeTurnPaths, AUTO_RULES, AUTO_RULES_SHORT, AUTO_RULES_EVERY, AUTO_RULES_EVERY_SHORT, AUTO_REMINDER, REMIND_AFTER, autoGuard, autoJoinWait, standingReviewer, GUARD_HEAD } from "./auto.mjs";
@@ -384,9 +384,10 @@ if (event === "stop") {
 if (event === "start") {
   const state = readState();
   // review requests addressed to this chat on open one-off reviews, unanswered
-  // (none listed while state.json may be behind: one may have been taken back)
+  // (none listed while state.json may be behind: one may have been taken back;
+  // nor one not in this chat yet, held for its settings)
   const waiting = (stateBehind() ? [] : (state?.messages ?? [])).filter(
-    (m) => m.kind === "review-request" && sameEndpoint(m.toEndpoint, endpoint) && !m.answeredAt && state.links?.[m.linkId]?.active && state.links[m.linkId].mode === "review",
+    (m) => m.kind === "review-request" && sameEndpoint(m.toEndpoint, endpoint) && !m.answeredAt && state.links?.[m.linkId]?.active && state.links[m.linkId].mode === "review" && !notQueuedYet(state, m),
   );
   const auto = autoFor(state, endpoint);
   const context = [

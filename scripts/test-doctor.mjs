@@ -8,6 +8,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
 import { findCodexCli, findClaudeCli } from "../src/platform.mjs";
+import { SETTINGS, DEFAULTS } from "../src/config.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-doctor-"));
 const env = {
@@ -43,37 +44,59 @@ assert.equal(d.get("Claude Code", "Stop hook (stop)").status, "fail");
 assert.equal(d.get("ChatGPT Desktop", "MCP server").status, "fail");
 assert.equal(d.get("Broker", "owner").status, "warn");
 assert.match(d.get("Rules", "rules file").detail, /^none/, "no rules file: reported, not a problem");
-assert.match(d.get("Rules", "closed apps").detail, /\(ask\)$/, "asking first is the default");
+// no config.json: each setting's default, nothing to fix
+assert.match(d.get("Settings", "config.json").detail, /^none, so the defaults are used/);
+const settings = (d) => Object.fromEntries(Object.keys(SETTINGS).map((n) => [n, d.get("Settings", n)]));
+for (const [n, row] of Object.entries(settings(d))) {
+  assert.equal(row.status, "ok", n);
+  assert.ok(row.detail.startsWith(`${DEFAULTS[n] ?? "not set"} (`), `${n}: ${row.detail}`);
+}
 fs.mkdirSync(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR);
 fs.writeFileSync(path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "rules.md"), "x".repeat(9000));
 assert.equal(doctor().get("Rules", "rules file").status, "warn", "a file over the cap is flagged");
 fs.writeFileSync(path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "rules.md"), "Answer in Turkish.");
 assert.equal(doctor().get("Rules", "rules file").status, "ok");
-// a config.json that can't be read: the setting a running bridge uses isn't
-// known here, so it isn't reported as the default
-fs.writeFileSync(path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "config.json"), "{ not json");
-const broken = doctor();
-assert.equal(broken.get("Rules", "config.json").status, "fail");
-assert.equal(broken.get("Rules", "closed apps").status, "warn", "closed apps: unknown, not the default");
-fs.rmSync(path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "config.json"));
-// what to fix: the JSON when it isn't JSON, else the codexWake it doesn't take
+// a config.json that can't be read: the settings a running bridge uses aren't
+// known here, so none is reported as its default
 const cfgFile = path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "config.json");
-// (the Codex wake row, unknown meanwhile, says the same as the file's row)
-const fixes = (d = doctor()) => [d.get("Rules", "config.json").fix, d.get("Rules", "Codex wake").fix];
 fs.writeFileSync(cfgFile, "{ not json");
-let [fileFix, wakeFix] = fixes();
-assert.match(fileFix, /Fix the file's JSON/);
-assert.equal(wakeFix, fileFix, "Codex wake: fix the file first");
-fs.writeFileSync(cfgFile, JSON.stringify({ codexWake: "sometimes" }));
-[fileFix, wakeFix] = fixes();
-assert.match(fileFix, /^Set "codexWake" to "auto" or "never"\.$/, "valid JSON: the setting is what's fixed");
-assert.equal(wakeFix, fileFix);
+const broken = doctor();
+assert.equal(broken.get("Settings", "config.json").status, "fail");
+assert.match(broken.get("Settings", "config.json").fix, /Fix the file's JSON/);
+assert.ok(Object.values(settings(broken)).every((row) => !row), "no setting listed");
+// valid values: each said, with nothing to fix (false is geminiWebSearch's off)
+const put = (cfg) => (fs.writeFileSync(cfgFile, JSON.stringify(cfg)), doctor());
+const good = { openClosedApps: "always", autoReviews: "every-turn", geminiWebSearch: false, codexWake: "never", codexSandbox: "danger-full-access", codexApprovals: "auto", readChatsInReviewers: "allow" };
+assert.deepEqual(Object.keys(good), Object.keys(SETTINGS), "all of them");
+const fine = put(good);
+assert.equal(fine.get("Settings", "config.json").detail, cfgFile);
+for (const [n, row] of Object.entries(settings(fine))) {
+  assert.equal(row.status, "ok", n);
+  assert.ok(row.detail.startsWith(`${good[n] || "off"} (`) && !/undefined/.test(row.detail), `${n}: ${row.detail}`);
+}
+// every value the settings take has its meaning
+for (let i = 0; i < Math.max(...Object.values(SETTINGS).map((s) => s.values.length)); i++)
+  for (const [n, row] of Object.entries(settings(put(Object.fromEntries(Object.entries(SETTINGS).map(([n, s]) => [n, s.values[i] ?? s.values[0]]))))))
+    assert.ok(row.status === "ok" && !/undefined/.test(row.detail), `${n}: ${row.detail}`);
+// values they don't take: a warning with what is used instead and what they
+// take; codexWake's is a problem, since messages may wait for it. A name the
+// bridge doesn't know isn't looked at.
+const wrong = put({ ...Object.fromEntries(Object.keys(SETTINGS).map((n) => [n, "wrong"])), codexSandbx: "read-only" });
+for (const [n, row] of Object.entries(settings(wrong))) {
+  const { standard, values } = SETTINGS[n];
+  assert.equal(row.status, n === "codexWake" ? "fail" : "warn", n);
+  if (n !== "codexWake") assert.ok(row.detail.startsWith(`"wrong" isn't one of its values, so this is used: ${standard ?? "not set"} (`), row.detail);
+  for (const v of values) assert.ok(row.fix.includes(JSON.stringify(v)), `${n}: ${row.fix}`);
+}
+assert.equal(wrong.get("Settings", "codexSandbox").fix, 'Set "codexSandbox" to "read-only", "workspace-write" or "danger-full-access".');
+assert.equal(wrong.get("Settings", "readChatsInReviewers").fix, 'Set "readChatsInReviewers" to "allow", or remove it.');
+assert.equal(wrong.get("Settings", "config.json").status, "ok", "the file itself is fine");
+assert.ok(!wrong.report.results.some((r) => /codexSandbx/.test(r.name + r.detail)));
 fs.rmSync(cfgFile);
+console.log("doctor 0 settings: each value said; one a setting doesn't take is a warning (codexWake's a problem); a broken file is a problem");
 // one that can't be read at all (here a folder): its access or path, not its JSON
 fs.mkdirSync(cfgFile);
-const unreadableDoctor = doctor();
-const unreadable = unreadableDoctor.get("Rules", "config.json");
-assert.equal(unreadableDoctor.get("Rules", "Codex wake").fix, unreadable.fix);
+const unreadable = doctor().get("Settings", "config.json");
 assert.match(unreadable.detail, /can't be read \(EISDIR\)/);
 assert.match(unreadable.fix, /permissions, and that it isn't a folder/);
 assert.doesNotMatch(unreadable.fix, /JSON/);
@@ -97,7 +120,7 @@ if (process.platform === "win32") {
   row = d2.get("ChatGPT Desktop", "bundled codex");
   assert.equal(row.status, "ok");
   assert.match(row.detail, /from PATH \(the Codex CLI's\)$/);
-  assert.match(d2.get("Rules", "Codex wake").detail, /AGENT_REVIEW_BRIDGE_CODEX_BIN only chooses the codex the bridge runs\), so it is never woken.*\(auto acts as never\)$/);
+  assert.match(d2.get("Settings", "codexWake").detail, /^auto \(.*AGENT_REVIEW_BRIDGE_CODEX_BIN only chooses the codex the bridge runs\), so it is never woken.*acts as never\)$/);
   // none at all
   fs.mkdirSync(path.join(root, "empty"));
   row = codexRow("empty");

@@ -1092,8 +1092,10 @@ server.registerTool(
     const caller = await identify(SIDE, extra);
     const endpoint = await self(extra);
     await call("report", { side: SIDE, event: "caller", data: { tool: "bridge_status", ...caller } });
-    const configError = readConfig().error;
-    return text(JSON.stringify({ chat: endpoint, ...(await call("status", { endpoint })), chatgptLimits: await chatgptLimits(), server: serverInfo, caller, ...(configError && { configError }) }, null, 2));
+    const { error: configError, codexSandbox, codexApprovals } = readConfig();
+    // (the settings of the ChatGPT chats the bridge makes, as this server reads them now)
+    const codexChats = { codexSandbox, codexApprovals };
+    return text(JSON.stringify({ chat: endpoint, ...(await call("status", { endpoint })), chatgptLimits: await chatgptLimits(), server: serverInfo, caller, codexChats, ...(configError && { configError }) }, null, 2));
   },
 );
 

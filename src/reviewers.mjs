@@ -8,6 +8,7 @@ import { chatReviewers, namedEndpoint } from "./client-capabilities.mjs";
 import { CHAT_ID } from "./antigravity.mjs";
 import { askForChat } from "./appchats.mjs";
 import { remember } from "./made.mjs";
+import { codexPermissions } from "./config.mjs";
 import { antigravityPlugin, dataDir } from "./platform.mjs";
 
 export const NO_PLUGIN =
@@ -18,10 +19,13 @@ export const NO_PLUGIN =
 export const THREAD_PREFIX = "Agent review bridge · ";
 export const threadName = (name) => (name.startsWith(THREAD_PREFIX) ? name : THREAD_PREFIX + name);
 
-// A new ChatGPT thread, read-only: it reviews, it doesn't touch the project.
+// A new ChatGPT thread: it reviews, it doesn't touch the project. Its sandbox
+// and approvals are the user's codexSandbox and codexApprovals (read-only and
+// the user by default), set again before each message (see dispatch).
 // It works in `cwd` (the calling chat's folder, else this server's), which
 // the result gives back as the folder the Codex CLI resumes it in.
 export async function newThread({ model, effort, name, seed, cwd = process.cwd(), project }) {
+  const permissions = codexPermissions();
   // tests: the chats that would be made are listed in <data dir>/fake-threads.json
   // (=fail: ChatGPT can't be reached)
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
@@ -41,7 +45,7 @@ export async function newThread({ model, effort, name, seed, cwd = process.cwd()
       // none yet
     }
     const threadId = `gpt-new-${made.length + 1}`;
-    made.push({ threadId, model: model ?? null, effort: effort ?? null, name: threadName(name) });
+    made.push({ threadId, model: model ?? null, effort: effort ?? null, name: threadName(name), permissions });
     fs.writeFileSync(file, JSON.stringify(made));
     await call("reviewer_chat", { endpoint: { app: "openai", id: threadId } });
     remember("codex", threadId, { name: threadName(name), project });
@@ -49,7 +53,7 @@ export async function newThread({ model, effort, name, seed, cwd = process.cwd()
   }
   const { createThread, ModelChoiceError } = await import("./codex.mjs");
   try {
-    const t = { ...(await createThread({ model, effort, name: threadName(name), seed, sandbox: "read-only", cwd, onCreated: (id) => remember("codex", id, { name: threadName(name), project }) })), cwd };
+    const t = { ...(await createThread({ model, effort, name: threadName(name), seed, permissions, cwd, onCreated: (id) => remember("codex", id, { name: threadName(name), project }) })), cwd };
     await call("reviewer_chat", { endpoint: { app: "openai", id: t.threadId } });
     return t;
   } catch (e) {

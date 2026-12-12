@@ -10,18 +10,38 @@ import fs from "node:fs";
 import path from "node:path";
 import { configDir, chatgptDesktopInstalled } from "./platform.mjs";
 
-const OPEN = ["ask", "always"];
-// auto mode: the agent asks at the moments that matter, or every turn is
-// reviewed on its own
-const AUTO_REVIEWS = ["key-moments", "every-turn"];
-// may a Gemini reviewer search the web
-const ON_OFF = ["on", "off"];
-// does a message for a Codex thread wake ChatGPT Desktop ("never": for the
-// Codex CLI, whoever has the thread open runs it)
-const WAKE = ["auto", "never"];
-const DEFAULTS = { openClosedApps: "ask", autoReviews: "key-moments", geminiWebSearch: "on", codexWake: "auto" };
+// who answers the approval requests of a ChatGPT chat the bridge makes: the
+// user, or ChatGPT's own approval reviewer ("approve for me")
+const APPROVALS = { user: "user", auto: "auto_review" };
+
+// Every setting: the values it takes, and its default (none: not set)
+export const SETTINGS = {
+  openClosedApps: { values: ["ask", "always"], standard: "ask" },
+  // auto mode: the agent asks at the moments that matter, or every turn is
+  // reviewed on its own
+  autoReviews: { values: ["key-moments", "every-turn"], standard: "key-moments" },
+  // may a Gemini reviewer search the web
+  geminiWebSearch: { values: ["on", "off"], standard: "on" },
+  // does a message for a Codex thread wake ChatGPT Desktop ("never": for the
+  // Codex CLI, whoever has the thread open runs it)
+  codexWake: { values: ["auto", "never"], standard: "auto" },
+  // the sandbox of a ChatGPT chat the bridge makes (ChatGPT's own names)
+  codexSandbox: { values: ["read-only", "workspace-write", "danger-full-access"], standard: "read-only" },
+  codexApprovals: { values: Object.keys(APPROVALS), standard: "user" },
+  // may chats that review for another chat read the user's chats
+  readChatsInReviewers: { values: ["allow"] },
+};
+export const DEFAULTS = Object.fromEntries(Object.entries(SETTINGS).flatMap(([name, { standard }]) => (standard === undefined ? [] : [[name, standard]])));
+// a setting's values, to name them: "a", "b" or "c"
+export const valuesOf = (name) => SETTINGS[name].values.map((v) => JSON.stringify(v)).join(", ").replace(/, (?=[^,]*$)/, " or ");
+// (geminiWebSearch false means off too: taking it for an invalid value would
+// turn it on)
+const meant = (name, value) => (name === "geminiWebSearch" && value === false ? "off" : value);
+const takes = (name, value) => value === undefined || SETTINGS[name].values.includes(meant(name, value));
+const inForce = (name, value) => (value !== undefined && takes(name, value) ? meant(name, value) : SETTINGS[name].standard);
 
 export const configFile = () => path.join(configDir(), "config.json");
+const asText = (settings) => JSON.stringify(settings, null, 2) + "\n";
 
 // What the file holds: { raw, found } (raw {} with no file), or { raw: {},
 // error, kind } when it is there but unusable: kind "unreadable" (no access,
@@ -68,27 +88,43 @@ export function readConfig() {
   // guessed: unset is "auto"; an unknown value or a file that can't be used
   // keeps the value last read, and with none it is null (unknown): messages
   // for ChatGPT chats then wait until it's known
-  const wakeBad = raw.codexWake !== undefined && !WAKE.includes(raw.codexWake);
+  const wakeBad = !takes("codexWake", raw.codexWake);
   if (!error && !wakeBad) lastWake = raw.codexWake ?? DEFAULTS.codexWake;
-  const problem = error ?? (wakeBad ? `has codexWake ${JSON.stringify(raw.codexWake)} (only "auto" or "never")` : null);
+  const problem = error ?? (wakeBad ? `has codexWake ${JSON.stringify(raw.codexWake)} (only ${valuesOf("codexWake")})` : null);
   const kept = [
     error && (lastGood ? "the settings last read from it are kept" : "the defaults are used"),
     lastWake === null ? "messages for ChatGPT chats wait" : wakeBad && !error && `codexWake stays ${JSON.stringify(lastWake)}, as last read`,
   ].filter(Boolean);
-  // (an "error" the user put in the file isn't a problem reading it)
-  const { error: _, ...settings } = raw;
+  // (an "error" the user put in the file isn't a problem reading it, nor are
+  // the other names used for one below)
+  const { error: _, errorKind: _kind, invalid: _invalid, ...settings } = raw;
+  // values a setting doesn't take, for doctor: its default is used instead
+  // (codexWake's is in `error`)
+  const invalid = Object.fromEntries(Object.keys(SETTINGS).flatMap((name) => (name === "codexWake" || takes(name, raw[name]) ? [] : [[name, raw[name]]])));
   return {
     ...settings,
-    openClosedApps: OPEN.includes(raw.openClosedApps) ? raw.openClosedApps : DEFAULTS.openClosedApps,
-    autoReviews: AUTO_REVIEWS.includes(raw.autoReviews) ? raw.autoReviews : DEFAULTS.autoReviews,
-    // (false means off too: taking it for an invalid value would turn it on)
-    geminiWebSearch: raw.geminiWebSearch === false ? "off" : ON_OFF.includes(raw.geminiWebSearch) ? raw.geminiWebSearch : DEFAULTS.geminiWebSearch,
+    ...Object.fromEntries(Object.keys(SETTINGS).map((name) => [name, inForce(name, raw[name])])),
     codexWake: lastWake,
+    ...(Object.keys(invalid).length && { invalid }),
     // and what's wrong, for what to fix: "unreadable", "json", or (the file
     // is fine as JSON) "codexWake"
     ...(problem && { error: `${configFile()} ${problem}; ${kept.join(", and ")} until it's fixed`, errorKind: kind ?? "codexWake" }),
   };
 }
+
+// What codexSandbox and codexApprovals ask of a ChatGPT chat the bridge made,
+// as ChatGPT's app-server takes them when it makes the chat (thread/start)
+// and when it loads it again before each message (thread/resume), since
+// ChatGPT Desktop may change a chat's sandbox meanwhile. The approval policy
+// is always given, so one the chat would otherwise take from the app (as
+// "never") doesn't hold.
+export function codexPermissions({ codexSandbox, codexApprovals } = readConfig()) {
+  return { sandbox: codexSandbox, approvalPolicy: "on-request", approvalsReviewer: APPROVALS[codexApprovals] };
+}
+// why they couldn't be set, for a chat another process has loaded
+export const openElsewhere = (error) => `another process, usually ChatGPT Desktop, has this chat open (${error})`;
+// what a message fails with when they couldn't be set before it
+export const NOT_SET = "not sent: the chat's sandbox and approvals (codexSandbox, codexApprovals in config.json) couldn't be set";
 
 // Keeps whatever else the user put in the file; refuses to replace a file it
 // can't read
@@ -96,5 +132,21 @@ export function writeConfig(patch) {
   const { raw, error } = readRaw();
   if (error) throw new Error(`${configFile()} ${error}: nothing was changed; fix or remove the file first`);
   fs.mkdirSync(configDir(), { recursive: true });
-  fs.writeFileSync(configFile(), JSON.stringify({ ...raw, ...patch }, null, 2) + "\n");
+  fs.writeFileSync(configFile(), asText({ ...raw, ...patch }));
+}
+
+// The file a new install starts with: the defaults written out, so the user
+// sees what can be set and where. Only when there is none: a file that is
+// there is the user's, even one that can't be read, and stays as it is.
+// true when it was made now.
+export function createConfig() {
+  fs.mkdirSync(configDir(), { recursive: true });
+  try {
+    // (in one step: made only if nothing is there, whatever runs meanwhile)
+    fs.writeFileSync(configFile(), asText(DEFAULTS), { flag: "wx" });
+    return true;
+  } catch (e) {
+    if (e.code === "EEXIST") return false;
+    throw e;
+  }
 }

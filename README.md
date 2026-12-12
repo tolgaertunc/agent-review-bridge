@@ -69,6 +69,7 @@ At user level, so it covers every project:
 - Claude Code: adds the bridge's MCP server (`claude mcp add-json -s user`), adds its hooks to `~/.claude/settings.json`, and allows the bridge's own tools there without a permission prompt (a chat woken by the bridge can't wait for a click).
 - ChatGPT Desktop: adds the MCP server to `~/.codex/config.toml`, its tools approved by default for the same reason, and its hooks to `~/.codex/hooks.json`.
 - The Antigravity App, only with `--antigravity`: adds the bridge's plugin (its MCP server, hooks and a sidecar) under `~/.gemini/config/plugins/agent-review-bridge/` and enables it in the App's `config.json`. The headless Gemini reviewer needs no install.
+- The bridge's own settings: writes `config.json` with the defaults if there is none (see [Configuration](docs/configuration.md)). One that is there is left as it is, and uninstalling keeps it.
 - Before it edits `settings.json`, `config.toml` or `hooks.json`, it saves a copy next to each (`*.bak-<time>`). Your other settings and hooks stay as they are. The hooks point at this folder: re-run the installer if you move it.
 
 </details>
@@ -213,6 +214,10 @@ When you review, don't run the tests.
 
 The file (up to 8,000 characters) reaches every chat that is linked or has just had a bridge message, with each prompt and with the bridge's tool results. It never travels inside a message from the other agent, so that agent can't forge your rules. What you say in a chat comes first. These are instructions, not enforcement.
 
+## Settings
+
+Every setting and its values: [docs/configuration.md](docs/configuration.md).
+
 ## Cleaning up the chats the bridge made
 
 The bridge opens chats as it goes: ChatGPT threads named `Agent review bridge · …`, its headless Gemini reviewer's conversations, Gemini chats in the Antigravity App. To delete them, run the command yourself in any of the apps: `/agent-review-bridge-cleanup` in Claude Code and the Antigravity App, the `agent-review-bridge-cleanup` skill in ChatGPT, with `codex`, `gemini` or `all` (the default).
@@ -239,7 +244,7 @@ Messages the bridge sends on its own don't ask. A message for a closed Claude se
 - **What is sent:** the agent's review request (or, when every turn is reviewed, your message for that turn and the agent's final answer), and whatever the reviewer reads from your folders. It goes to the reviewer's vendor. `include_diff` also pastes the changes into the request, for a reviewer that can't read the paths. A Gemini reviewer's request and what it reads go to Google, under your Antigravity account's data settings. The request and the answer of a run lie in a folder only you can read (`runs` in the bridge's state folder) until the answer is taken in.
 - **Secret paths are filtered by name:** file lists, diffs and commands exclude paths matching patterns such as `.env*`, key and certificate extensions, `*secret*`, `*credential*`, `.netrc`, `.npmrc`, and folders such as `secrets/`, `.ssh/`, `.aws/`; the reviewer is told not to open them. In git folders these patterns are case-sensitive, so names such as `.ENV` or `ID_RSA` can still be included. Outside git the matching ignores case. This is no content scan: a secret inside another file, in the agent's request, in your messages or in an agent's answer is sent as it is.
 - **The other agent can't give orders:** its messages are marked as agent messages, not user instructions, and can't authorize anything.
-- **Reviewer chats the bridge creates run read-only:** in Codex through its sandbox; in the Antigravity App through permission rules, as far as the App allows (see [A Gemini chat in the Antigravity App](#a-gemini-chat-in-the-antigravity-app)). Gemini run through its CLI gets read-only settings of its own. A chat that joins with a code keeps its own permissions; it is told not to act on the project.
+- **Reviewer chats the bridge creates run read-only:** in Codex through its sandbox (unless you choose another with `codexSandbox`, see [Configuration](docs/configuration.md#the-chatgpt-chats-permissions)); in the Antigravity App through permission rules, as far as the App allows (see [A Gemini chat in the Antigravity App](#a-gemini-chat-in-the-antigravity-app)). Gemini run through its CLI gets read-only settings of its own. A chat that joins with a code keeps its own permissions; it is told not to act on the project.
 - **Reading a chat sends it to the reader's vendor.** Agents are told to read only a chat you asked for, and chats that review for another chat can't read chats (`"readChatsInReviewers": "allow"` in `config.json` changes that).
 - **Local only:** the bridge's broker listens on `127.0.0.1` and requires a token. Its state lives in your user folder; old messages are pruned after a day (read) or a week.
 
@@ -275,10 +280,6 @@ Run `npm run doctor` first; it prints a fix for each problem it finds.
 - **A Gemini chat in the App never answers:** run `node scripts/install.mjs --antigravity` and restart the App; `doctor` checks its plugin and sidecar.
 - **The installer can't find the Claude Code CLI:** it prints the `claude mcp add-json` command to run yourself, or set `AGENT_REVIEW_BRIDGE_CLAUDE_BIN` and run it again.
 - **The bundled `codex` isn't found:** set `AGENT_REVIEW_BRIDGE_CODEX_BIN` to the `codex` the bridge should run; `doctor` shows which one is used. That only chooses the CLI: it doesn't tell the bridge that ChatGPT Desktop is installed. The bridge wakes ChatGPT Desktop only where it finds the `codex` the app installs in its standard place (`%LOCALAPPDATA%\OpenAI\Codex\bin` on Windows, `ChatGPT.app` in `/Applications` or `~/Applications` on macOS); otherwise `"codexWake": "auto"` acts as `"never"`.
-
-A `config.json` that is there but can't be read, or isn't valid JSON, is never taken for no settings. The settings last read from it stay in force, or the defaults until one was read. Each of the bridge's processes keeps what it read itself, so one started while the file is broken (a new chat's server, say) uses the defaults. `bridge_status` (`configError`) and `doctor` say what's wrong, and the bridge doesn't write over it. No `config.json` at all means the defaults.
-
-Other settings: `AGENT_REVIEW_BRIDGE_AGY_BIN` (Antigravity CLI), `AGENT_REVIEW_BRIDGE_CONFIG_DIR` (where `rules.md` and `config.json` live), `AGENT_REVIEW_BRIDGE_DIR` (state), `AGENT_REVIEW_BRIDGE_PORT` (broker port, default 7457), `AGENT_REVIEW_BRIDGE_MAX_ROUNDS` (default 6).
 
 ## Known limits
 

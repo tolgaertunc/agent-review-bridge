@@ -22,13 +22,13 @@ import { fileURLToPath } from "node:url";
 import { openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf } from "./platform.mjs";
 import { claudeTurnPaths, autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { chatHost, namedEndpoint, CLAUDE_WHERE } from "./client-capabilities.mjs";
-import { readConfig, wakeUnknown, wakeHere } from "./config.mjs";
+import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET, openElsewhere } from "./config.mjs";
 import { sameEndpoint, MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
 import { minimalTurnRequest } from "./request.mjs";
 import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, everyTurnRefusal, headlessBin } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { messageKey } from "./antigravity.mjs";
-import { remember } from "./made.mjs";
+import { remember, isRecorded } from "./made.mjs";
 
 import { DATA_DIR, STATE_FILE, PENDING_FILE, imageOf, newestImage, removePending, waitForReadableState, writeReplace } from "./state-files.mjs";
 import { coversReviewerRoster, groupDecision, maxRounds, nextRound, rejectionsBefore, roundLimits, SOFT_STOP, validateDecision } from "./review-policy.mjs";
@@ -61,7 +61,7 @@ const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 38);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 39);
 
 export const SIDES = ["claude", "openai"];
 export { CLAUDE_WHERE };
@@ -96,7 +96,10 @@ const WATCH = Object.fromEntries(
   // (limits: how long ChatGPT's usage limits, once read, are taken as they were)
   // (closed, closedMax: while ChatGPT is closed, how long a turn's review
   // waits before it looks again, at first and at most)
-  Object.entries({ first: 15_000, second: 60_000, every: 60_000, deadline: 6 * 3600_000, read: 15_000, stuck: 60_000, approval: 60_000, unheard: 10 * 60_000, limits: 30_000, closed: 15_000, closedMax: 2 * 60_000 }).map(([k, v]) => [
+  // (held: how long a message whose chat's settings couldn't be set waits before it's tried again;
+  // heldWake: how often ChatGPT Desktop is woken at most for such a chat)
+  // (recheck: how long after a thread showed no trace of a prompt it's asked again, see lookup)
+  Object.entries({ first: 15_000, second: 60_000, every: 60_000, deadline: 6 * 3600_000, read: 15_000, stuck: 60_000, approval: 60_000, unheard: 10 * 60_000, limits: 30_000, closed: 15_000, closedMax: 2 * 60_000, held: 2 * 60_000, heldWake: 10 * 60_000, recheck: 2_000 }).map(([k, v]) => [
     k,
     Math.max(20, v * WATCH_SCALE),
   ]),
@@ -300,10 +303,44 @@ export function bridgePrompt(state, endpoint, prompt) {
 // is sent; see dispatch.)
 export const codexWakes = (wake = readConfig().codexWake) => wakeHere(wake) === "auto";
 
-// `wanted()`: still to be sent? Asked right before it is queued (a delivery
-// can take seconds to get there): a prompt called off meanwhile isn't sent.
-// `wake` is the attempt's own choice (see codexWakes).
-async function deliverToCodex(threadId, text, { clientId, wake }, wanted) {
+// A chat the bridge made: it gets the user's codexSandbox and codexApprovals
+// before each message. made/ records it; the state knows older ones too (made
+// before made/ existed, or whose record couldn't be written)
+export const managedChat = (s, id) => isRecorded("codex", id) || !!s?.reviewerChats?.[`openai:${id}`];
+
+// A message for such a chat that isn't in it, and can't be yet: held for its
+// settings, or not as far as being queued. Not the chat's to read or answer
+// (one whose queueing has begun may have arrived: its answer counts)
+export const notQueuedYet = (s, m) => m.toEndpoint?.app === "openai" && !m.dispatch?.queueing && m.dispatch?.state !== "sent" && !m.promptMatched && managedChat(s, m.toEndpoint.id);
+
+// what a chat is told about a message for it that isn't in it yet
+const NOT_THERE = (id) => `${id} hasn't reached this chat yet: the bridge sends it once the chat's sandbox and approvals can be set (bridge_status shows why). Nothing to do with it before then.`;
+
+// the first protocol whose sends record when their queueing began
+const QUEUEING_RECORDED = 39;
+
+// The send states whose outcome is still open: a chat the bridge made takes
+// no other message meanwhile (see dispatch)
+const OPEN_SEND = new Set(["sending", "checking", "unconfirmed"]);
+
+// When this broker last woke ChatGPT Desktop for a chat whose messages are
+// held (see setPermissions): at most once per WATCH.heldWake each (an owner
+// that takes over may wake it once more)
+const heldWakeAt = new Map();
+
+// One attempt to queue a prompt in a Codex thread. `current()`: still this
+// attempt's to make? Asked before the settings and right before queueing.
+// `permissions`: the sandbox and approvals set first, for a chat the bridge
+// made (none for a chat of the user's: its own stay); if they can't be set,
+// nothing is sent. `queueing(set)`, right before it is queued, with how the
+// settings went: false (its record couldn't be kept) queues nothing. `wake`
+// is the attempt's own choice (see codexWakes). Resolves with `{ applied }`
+// when `permissions` were asked for: false with `why` when another process
+// has the chat open and they couldn't be set, the message sent all the same.
+async function deliverOnce(threadId, text, { clientId, wake }, { current, permissions, queueing }) {
+  let set;
+  const ready = () => current() && queueing(set);
+  const wakeHeld = wake && Date.now() - (heldWakeAt.get(threadId) ?? 0) >= WATCH.heldWake;
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "fail") throw new Error("ChatGPT Desktop not reachable (test)");
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "slow") await new Promise((r) => setTimeout(r, 1500));
@@ -315,17 +352,48 @@ async function deliverToCodex(threadId, text, { clientId, wake }, wanted) {
     }
     // (deliverDelay: the app-server takes that long to come up)
     if (f.deliverDelay) await new Promise((r) => setTimeout(r, f.deliverDelay));
-    if (wanted && !wanted()) throw new Error("not sent: called off before it was queued");
+    // (settingsFail: ChatGPT refuses the chat's settings; settingsQueued: the
+    // chat has something queued, so they aren't set and ChatGPT Desktop may be
+    // woken to run it; settingsOpen: another process has the chat open, so they
+    // can't be set; settingsDelay: setting them takes that long)
+    if (permissions) {
+      if (!current()) throw new Error("not sent: called off before it was queued");
+      logEvent({ op: "fake-codex-settings-start", threadId });
+      if (f.settingsDelay) await new Promise((r) => setTimeout(r, f.settingsDelay));
+      set = f.settingsOpen ? { applied: false, why: openElsewhere(f.settingsOpen) } : { applied: !f.settingsFail && !f.settingsQueued };
+      logEvent({ op: "fake-codex-settings", threadId, permissions, ok: set.applied });
+      if (f.settingsQueued) {
+        if (wakeHeld) {
+          heldWakeAt.set(threadId, Date.now());
+          logEvent({ op: "fake-codex-wake", threadId });
+        }
+        throw new Error(`${NOT_SET}: the chat still has 1 message(s) queued, which loading it here could run`);
+      }
+      if (f.settingsFail) throw new Error(`${NOT_SET}: ${f.settingsFail}`);
+    }
+    if (!ready()) throw new Error("not sent: called off before it was queued");
     logEvent({ op: "fake-codex-deliver", threadId, text, clientId, wake });
     if (f.deliverHang) await new Promise(() => {});
     if (f.deliverRejectAfter) {
       await new Promise((r) => setTimeout(r, f.deliverRejectAfter));
       throw new Error("no answer from ChatGPT Desktop within 60 s (test)");
     }
-    return;
+    return set;
   }
-  const { sendToThread } = await import("./codex.mjs");
-  await sendToThread(threadId, text, { clientId, wake, deadlineMs: 60_000, wanted });
+  const { sendToThread, setPermissions, NOT_WANTED } = await import("./codex.mjs");
+  if (permissions) {
+    // (called off already: not even its settings)
+    if (!current()) throw new Error(NOT_WANTED);
+    // However that fails, nothing was queued. Held and tried again (see hold),
+    // unless it can't change by itself (no codex CLI): not sent, and said
+    set = await setPermissions(threadId, permissions, { wake: wakeHeld, deadlineMs: 60_000 }).catch((e) => {
+      if (e.woken) heldWakeAt.set(threadId, Date.now());
+      if (e.definite || String(e.message || e).startsWith(NOT_SET)) throw e;
+      throw Object.assign(new Error(`${NOT_SET}: ${e.message || e}`), { cause: e });
+    });
+  }
+  await sendToThread(threadId, text, { clientId, wake, deadlineMs: 60_000, wanted: ready });
+  return set;
 }
 
 // The prompts whose fate the bridge follows: a review's request (its
@@ -373,11 +441,21 @@ function buildTurn(input) {
 class BrokerState {
   constructor() {
     this.load(newestImage());
+    // the send attempts this owner is making now (message id: attempt), from
+    // when one is taken on until its outcome is known: never taken for left
+    // behind, however long it takes. An owner that takes over starts with none.
+    this.live = new Map();
   }
 
   // (the state as kept, from either file; reading only)
   load(img) {
     this.s = { ...freshState(), ...(img ?? {}) };
+    // An older version didn't record when a queueing began (see queueing): a
+    // send of its still open may have been queued, so it counts as begun
+    // (never sent again unless the thread shows it isn't there)
+    if ((img?.protocol ?? 0) < QUEUEING_RECORDED)
+      for (const m of this.s.messages ?? [])
+        if (m.toEndpoint?.app === "openai" && OPEN_SEND.has(m.dispatch?.state) && !m.dispatch.queueing) m.dispatch = { ...m.dispatch, queueing: m.dispatch.at ?? m.ts };
     delete this.s.widgets; // left over from the MCP Apps panel spike
     // auto mode's reviewer was a ChatGPT thread id before it could be a chat
     // in either app
@@ -513,6 +591,23 @@ class BrokerState {
     // or an auto mode still names it
     const named = new Set([...Object.values(s.links).map((l) => l.advisor), ...Object.values(s.auto ?? {}).flatMap(reviewersOf)].map((e) => e?.id));
     for (const id of Object.keys(s.headless ?? {})) if (!named.has(id)) delete s.headless[id];
+    // A chat's permissions record (see permissionsSet): gone with the chat (the
+    // bridge no longer knows it made it: deleted). Otherwise kept while the
+    // chat may still get messages (a review or auto mode names it, a message
+    // for it isn't settled) or its warning isn't delivered yet; a week after
+    // its last change with none of that, it goes too
+    for (const [chat, r] of Object.entries(s.permsUnapplied ?? {})) {
+      if (!managedChat(s, chat)) {
+        delete s.permsUnapplied[chat];
+        continue;
+      }
+      const inUse =
+        named.has(chat) ||
+        s.messages.some((m) => m.toEndpoint?.id === chat && !m.readAt) ||
+        s.notes.some((n) => !n.deliveredAt && n.key.startsWith(`perms:${chat}:`));
+      const last = typeof r === "number" ? r : Math.max(r?.since ?? 0, r?.seq ?? 0);
+      if (!inUse && now - last > 7 * DAY) delete s.permsUnapplied[chat];
+    }
   }
 
   // Never throws: the owner mustn't die of a refused rename. true once the
@@ -533,7 +628,11 @@ class BrokerState {
     const tries = this.unsaved ? 0 : 20;
     const main = writeReplace(STATE_FILE, text, tries);
     if (main === true) {
-      if (this.unsaved) logEvent({ op: "saved-again", after: Date.now() - this.unsaved.at });
+      if (this.unsaved) {
+        logEvent({ op: "saved-again", after: Date.now() - this.unsaved.at });
+        // what waited for state.json goes now, whichever save wrote it
+        setImmediate(() => !this.retired && this.dispatch());
+      }
       this.unsaved = null;
       this.dropPending();
       return true;
@@ -600,6 +699,7 @@ class BrokerState {
       this.dropPending();
       if (this.pendingLeft) logEvent({ op: "pending-unreadable", error: "can't be moved aside yet" });
     }
+    if (newer) this.notQueued(pending, main.img);
     this.load(img);
     if (pending && !newer) this.dropPending();
     else if (pending) this.save();
@@ -609,6 +709,28 @@ class BrokerState {
     const retired = this.retireAdvisor();
     if (this.recoverGroups() || retired) this.save();
     return "adopted";
+  }
+
+  // A queueing begins only once its record is in state.json (see queueing):
+  // one the image beside it records, still at that point (sending), for an
+  // attempt state.json has as sending without it never got that far, so that
+  // attempt goes again (an owner that died before it could keep that it was
+  // called off left it so). Only against a state.json written by a version
+  // that records queueing: an older one's says nothing about it
+  notQueued(pending, main) {
+    if ((main?.protocol ?? 0) < QUEUEING_RECORDED) return;
+    const kept = new Map((main?.messages ?? []).map((m) => [m.id, m]));
+    for (const m of pending.messages ?? []) {
+      const d = m.dispatch;
+      const there = kept.get(m.id);
+      if (d?.state !== "sending" || !d.queueing || there?.dispatch?.state !== "sending" || there.dispatch.attempt !== d.attempt || there.dispatch.queueing) continue;
+      const { queueing: _, perm: __, ...rest } = d;
+      m.dispatch = { ...rest, state: "resend", at: Date.now() };
+      // (the watch that checkpoint wrote, as state.json had it before)
+      if (there.watch) m.watch = there.watch;
+      else delete m.watch;
+      logEvent({ op: "not-queued", id: m.id });
+    }
   }
 
   handle(op, a, outboxFile) {
@@ -729,21 +851,53 @@ class BrokerState {
     // a chat told why its messages are held: kept on disk even when nothing
     // is sent, so it isn't told again after a restart
     let told = false;
+    let changed = false;
+    // A chat the bridge made takes one message at a time: its settings are set
+    // in a session that loads it, which could run anything queued there (see
+    // setPermissions). The chats with a send whose outcome is still open, an
+    // earlier owner's included, as the state has them, and those this owner
+    // is still sending to (one called off meanwhile may still have its
+    // session open, setting the chat's settings)
+    const busy = new Map();
+    for (const m of this.s.messages)
+      if (m.toEndpoint?.app === "openai" && (OPEN_SEND.has(m.dispatch?.state) || this.live.has(m.id))) busy.set(m.toEndpoint.id, [...(busy.get(m.toEndpoint.id) ?? []), m.id]);
     for (const m of this.s.messages) {
-      // a "sending" left behind by an owner that died mid-send is retried,
-      // unless its turn already ran (the thread had it after all)
-      const stuck = ["sending", "checking"].includes(m.dispatch?.state) && Date.now() - m.dispatch.at > WATCH.stuck;
-      if (m.toEndpoint?.app !== "openai" || (m.dispatch && !stuck && m.dispatch.state !== "resend")) continue;
-      if (stuck && m.promptMatched) {
-        m.dispatch = { ...m.dispatch, state: "sent", at: Date.now() };
-        m.readAt ??= Date.now();
+      if (m.toEndpoint?.app !== "openai" || m.dropped) continue;
+      const d = m.dispatch;
+      // a send left behind by an owner that died mid-send (one this owner is
+      // making is never that, however long it takes) is looked into, unless
+      // its turn already ran (the thread had it after all)
+      const mine = this.live.has(m.id) && this.live.get(m.id) === d?.attempt;
+      const stuck = ["sending", "checking"].includes(d?.state) && !mine && Date.now() - d.at > WATCH.stuck;
+      // held because its chat's sandbox and approvals couldn't be set (see
+      // hold): tried again in a while, until its time is up
+      const held = d?.state === "held" && Date.now() >= d.retryAt && !this.settled(m);
+      if (held && Date.now() >= d.holdUntil) {
+        this.notSent(m, d.error);
+        changed = true;
         continue;
       }
-      // the queueing may have gone through: ask the thread before sending again
-      if (stuck && m.dispatch.clientId) {
+      // the chat had it (its prompt hook matched it): an open send is settled
+      if (m.promptMatched && d?.queueing && ["checking", "unconfirmed"].includes(d.state)) {
+        this.delivered(m);
+        changed = true;
+        continue;
+      }
+      if (d && !stuck && !held && d.state !== "resend") continue;
+      if (stuck && m.promptMatched) {
+        this.delivered(m);
+        changed = true;
+        continue;
+      }
+      // the queueing may have gone through: ask the thread before sending
+      // again. One whose queueing never began wasn't queued: it goes again,
+      // whether the thread can be read or not
+      if (stuck && d.clientId && d.queueing) {
         this.reconcile(m);
         continue;
       }
+      const managed = managedChat(this.s, m.toEndpoint.id);
+      if (managed && (busy.get(m.toEndpoint.id) ?? []).some((id) => id !== m.id)) continue;
       // whether to wake ChatGPT Desktop isn't known (config.json unusable,
       // nothing valid read before): held, not sent on a guess; it goes with
       // the first dispatch (any op) once the setting is known. The chat it
@@ -756,94 +910,175 @@ class BrokerState {
           this.tellWaitOnce(m, to, "codex-wake", `A message from the bridge for this chat was held while ${wakeUnknown(cfg.error)}. It is sent once config.json can be read; if it hasn't come, ask the user to fix config.json (bridge_status says what's wrong).`, `held:${autoKey(to)}:codex-wake`) || told;
         continue;
       }
-      // the id its turn will carry, and the watch, are recorded before the
-      // prompt is queued: the turn can fail before queueing even returns. A
-      // resend keeps the id, so the turn is still found.
-      const clientId = m.dispatch?.clientId ?? crypto.randomUUID();
-      before.push([m, m.dispatch, m.watch && { ...m.watch }]);
+      // the id its turn will carry is recorded before anything is sent: the
+      // turn can fail before queueing even returns. A resend keeps the id, so
+      // the turn is still found.
+      const clientId = d?.clientId ?? crypto.randomUUID();
+      before.push([m, d]);
       // whether ChatGPT Desktop is woken for it (codexWake), chosen once per
       // attempt and kept with it, so a setting changed meanwhile doesn't split it
       // (never for one posted where waking wasn't asked about: see post)
-      m.dispatch = { state: "sending", at: Date.now(), clientId, attempt: (m.dispatch?.attempt ?? 0) + 1, wake: !m.noWake && codexWakes(cfg.codexWake) };
-      if (watched(m) && !m.watch) m.watch = { clientId, since: Date.now(), next: Date.now() + WATCH.first, checks: 0 };
-      else if (m.watch) Object.assign(m.watch, { clientId, next: Date.now() + WATCH.first });
-      due.push(m);
+      m.dispatch = { state: "sending", at: Date.now(), clientId, attempt: (d?.attempt ?? 0) + 1, wake: !m.noWake && codexWakes(cfg.codexWake), ...(d?.holdUntil && { holdUntil: d.holdUntil, error: d.error }) };
+      // a chat the bridge made gets the user's codexSandbox and codexApprovals
+      // again first, as they are now that it's this message's turn (ChatGPT
+      // Desktop may have changed the chat's, or the user config.json); a chat
+      // of the user's keeps its own
+      due.push([m, managed ? codexPermissions(cfg) : null]);
+      if (managed) busy.set(m.toEndpoint.id, [...(busy.get(m.toEndpoint.id) ?? []), m.id]);
     }
     if (!due.length) {
-      if (told) this.save();
+      if (told || changed) this.save();
       return;
     }
-    // on disk before the thread can run it, so an owner that takes over still
-    // knows the prompt is the bridge's; if it can't be written, nothing is
-    // sent, and the records are as they were
+    // on disk before anything is sent, so an owner that takes over knows of
+    // the attempt; if it can't be written, nothing is sent, and the records
+    // are as they were
     if (this.save() !== true) {
-      for (const [m, d, w] of before) {
+      for (const [m, d] of before) {
         if (d === undefined) delete m.dispatch;
         else m.dispatch = d;
-        if (w === undefined) delete m.watch;
-        else m.watch = w;
       }
       return;
     }
-    for (const m of due) {
+    for (const [m, permissions] of due) {
       // an answer counts only for the attempt it belongs to, on a live owner:
       // a late one from an earlier attempt can't undo what the thread confirmed
       const { attempt } = m.dispatch;
+      this.live.set(m.id, attempt);
       const current = () => !this.retired && m.dispatch.attempt === attempt && m.dispatch.state === "sending";
       // (called off meanwhile, as when auto mode is turned off: not queued at all)
-      deliverToCodex(m.toEndpoint.id, inlineText(m), m.dispatch, current).then(
-        () => {
-          if (!current()) return;
-          m.dispatch = { ...m.dispatch, state: "sent", at: Date.now() };
-          // the text is in the thread itself now (its queue, then its
-          // history), so bridge_receive has nothing left to hand over
-          m.readAt ??= Date.now();
-          this.health(m, true);
-          logEvent({ op: "dispatch", id: m.id, to: m.toEndpoint, ok: true });
-          this.save();
-        },
-        (e) => {
-          if (!current()) return;
-          const error = String(e.message || e);
-          logEvent({ op: "dispatch", id: m.id, to: m.toEndpoint, ok: false, error });
-          // a watched one may have been queued anyway (a timeout): ask the
-          // thread before telling whoever waits
-          if (m.watch) return this.reconcile(m, error);
-          m.dispatch = { ...m.dispatch, state: "error", at: Date.now(), error };
-          this.health(m, false, error);
-          this.save();
-        },
-      );
+      deliverOnce(m.toEndpoint.id, inlineText(m), m.dispatch, { current, permissions, queueing: (set) => this.queueing(m, attempt, permissions, set) })
+        .then(
+          () => {
+            if (!current()) return;
+            this.delivered(m);
+            this.save();
+          },
+          (e) => {
+            if (!current()) return;
+            const error = String(e.message || e);
+            logEvent({ op: "dispatch", id: m.id, to: m.toEndpoint, ok: false, error });
+            // its chat's settings couldn't be set: nothing was queued
+            if (error.startsWith(NOT_SET)) return this.hold(m, error);
+            // past the start of its queueing, it may be in the thread all the
+            // same (no answer in time, the connection lost): asked of the thread
+            // before anything else; before it, or refused by ChatGPT, it isn't
+            if (m.dispatch.queueing && !e.definite) return this.reconcile(m, error);
+            this.notSent(m, error);
+            this.save();
+          },
+        )
+        .finally(() => {
+          if (this.live.get(m.id) === attempt) this.live.delete(m.id);
+          // the next message for that chat, if it waited for this one
+          if (!this.retired && managedChat(this.s, m.toEndpoint.id)) setImmediate(() => !this.retired && this.dispatch());
+        });
     }
   }
 
+  // Right before a prompt is queued in its chat: on disk first that its
+  // queueing begins (from here on it may be in the chat, so it's never sent
+  // again unless the chat shows it isn't there), with how its chat's settings
+  // went, and the watch on its turn from this moment. If that can't be kept,
+  // nothing is queued: the attempt is back to waiting, and that's what is kept
+  // (an image beside state.json that said it was being queued would have a
+  // new owner take it for maybe sent).
+  queueing(m, attempt, asked, set) {
+    if (this.retired || m.dispatch.attempt !== attempt || m.dispatch.state !== "sending") return false;
+    const at = Date.now();
+    // one held before whose time ran out during this try: not queued now, it
+    // ends as held (see dispatch)
+    if (m.dispatch.holdUntil && at >= m.dispatch.holdUntil) {
+      m.dispatch = { ...m.dispatch, state: "held", at, retryAt: at };
+      this.save();
+      return false;
+    }
+    const was = { dispatch: m.dispatch, watch: m.watch && { ...m.watch } };
+    m.dispatch = { ...m.dispatch, queueing: at, ...(set && { perm: { asked, applied: set.applied, ...(set.why && { why: set.why }) } }) };
+    // (its turn is watched from now: an earlier try's watch was of no turn)
+    m.watch = { clientId: m.dispatch.clientId, since: at, next: at + WATCH.first, checks: 0, ...(m.watch?.rollout && { rollout: m.watch.rollout }) };
+    if (this.save() === true) return true;
+    m.dispatch = { ...was.dispatch, state: "resend", at };
+    if (was.watch === undefined) delete m.watch;
+    else m.watch = was.watch;
+    this.save();
+    return false;
+  }
+
+  // The prompt is in its chat (its queue, then its history). One path for
+  // however that came out (the queueing answered, a look at the thread, the
+  // chat's own prompt hook, its answer), so a warning about the chat's
+  // permissions is never skipped; nothing more for one already sent. `r`:
+  // what the thread showed, if that's how: a prompt still queued there whose
+  // queueing had no answer had ChatGPT Desktop not woken for it, so it is now
+  // (if this attempt may wake it).
+  delivered(m, r = null) {
+    const d = m.dispatch ?? {};
+    if (d.state === "sent") return;
+    m.dispatch = { ...d, state: "sent", at: Date.now(), ...(d.perm && { permissions: d.perm.applied ? "applied" : "not applied" }) };
+    // the text is in the thread itself now, so bridge_receive has nothing left to hand over
+    m.readAt ??= Date.now();
+    this.health(m, true);
+    if (d.perm) this.permissionsSet(m, d.perm);
+    // seen still queued: its answer's wait counts from now, as when a watch
+    // read sees it so (a deadline read already under way decides nothing)
+    if (r?.state === "queued" && m.watch) Object.assign(m.watch, { queuedAt: Date.now(), final: false });
+    if (r?.state === "queued" && d.wake && d.state !== "sending") {
+      if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) logEvent({ op: "fake-codex-wake", threadId: m.toEndpoint.id, late: true });
+      else import("./codex.mjs").then(({ wakeThread }) => wakeThread(m.toEndpoint.id)).catch(() => {});
+    }
+    logEvent({ op: "dispatch", id: m.id, to: m.toEndpoint, ok: true, ...(d.perm && { permissionsApplied: d.perm.applied }), ...(r && { found: r.state }) });
+  }
+
+  // Not in its chat, for sure: whoever waits is told (a review, a message),
+  // or, for the bridge's own notices, the one they were for
+  notSent(m, error) {
+    if (watched(m)) return this.notHanded(m, error);
+    m.dispatch = { ...m.dispatch, state: "error", at: Date.now(), error };
+    this.health(m, false, error);
+  }
+
+  // A thread asked whether it has a prompt (see turnOf): one that showed no
+  // trace of it is asked once more after a moment, as a prompt can be on its
+  // way from the queue to a turn. "unknown" is still only "not seen there".
+  async lookup(m, clientId = m.dispatch.clientId) {
+    const { turnOf } = await import("./codex.mjs");
+    const ask = () => turnOf(m.toEndpoint.id, clientId, { timeoutMs: WATCH.read });
+    const r = await ask();
+    if (r?.state !== "unknown") return r;
+    await new Promise((resolve) => setTimeout(resolve, WATCH.recheck));
+    return ask();
+  }
+
   // A send whose outcome isn't known: one that never reported back (its owner
-  // died), or one that failed with `sendError` (it may have been queued all
-  // the same). If the thread has the prompt (queued, or a turn carries its
-  // id), it was sent. With no trace of it among the latest turns or the queue,
-  // a send that never reported back goes again with the same id, and one that
-  // failed is told to whoever waits. If the thread can't be read, nothing is
-  // decided: a failed send stays "unconfirmed" and the watch settles it (a
-  // trace of it later, a failed turn, no trace, or the deadline); one that
-  // never reported back waits for the next try.
+  // died), or one that failed with `sendError` after its queueing began (it
+  // may have been queued all the same). If the thread has the prompt (queued,
+  // or a turn carries its id), it was sent. No trace of it is no proof it
+  // never got there (only the latest turns are read): it stays "unconfirmed",
+  // and its watch settles it (a trace of it later, or its deadline: then it's
+  // told as not confirmed, never sent again); so does one whose thread can't
+  // be read. (Only a send whose queueing began comes here: one that never got
+  // that far goes again, see dispatch.)
   async reconcile(m, sendError = null) {
     const attempt = (m.dispatch.attempt ?? 0) + 1;
     m.dispatch = { ...m.dispatch, state: "checking", at: Date.now(), attempt };
+    this.live.set(m.id, attempt);
     this.save();
     let r = null;
     try {
-      const { turnOf } = await import("./codex.mjs");
-      r = await turnOf(m.toEndpoint.id, m.dispatch.clientId, { timeoutMs: WATCH.read });
+      r = await this.lookup(m);
     } catch (e) {
       logEvent({ op: "reconcile", id: m.id, error: String(e.message || e) });
     }
+    if (this.live.get(m.id) === attempt) this.live.delete(m.id);
     if (this.retired || m.dispatch.attempt !== attempt || m.dispatch.state !== "checking") return;
-    if (r && r.state !== "unknown") {
-      m.dispatch = { ...m.dispatch, state: "sent", at: Date.now() };
-      m.readAt ??= Date.now();
-    } else if (sendError && r) this.notHanded(m, sendError);
-    else if (sendError) m.dispatch = { ...m.dispatch, state: "unconfirmed", at: Date.now(), error: sendError };
-    else m.dispatch = { ...m.dispatch, state: r ? "resend" : "sending", at: Date.now() };
+    if (r && r.state !== "unknown") this.delivered(m, r);
+    else {
+      m.dispatch = { ...m.dispatch, state: "unconfirmed", at: Date.now(), ...(sendError && { error: sendError }) };
+      // (its watch settles it, again if it had ended; one an older version
+      // left without one gets it)
+      if (!m.watch || m.watch.done) m.watch = { clientId: m.dispatch.clientId, since: m.watch?.since ?? m.dispatch.queueing, next: Date.now() + WATCH.first, checks: m.watch?.checks ?? 0 };
+    }
     logEvent({ op: "reconcile", id: m.id, found: r?.state ?? null });
     this.save();
     this.dispatch();
@@ -1019,6 +1254,74 @@ class BrokerState {
     this.fail(m, `it couldn't be handed to ChatGPT Desktop (${error})`, { unavailable: true });
   }
 
+  // The sandbox and approvals of the chat a message is for (codexSandbox,
+  // codexApprovals) couldn't be set, so nothing was queued: it isn't sent with
+  // whatever the chat had. It waits and is tried again every so often (the
+  // setting fixed, ChatGPT updated, the chat's queue run meanwhile), until it
+  // goes or the deadline from its first hold passes (holdUntil, kept across
+  // tries and owners: then it is told as not sent, see dispatch); whoever
+  // waits on it is told once.
+  hold(m, error) {
+    m.dispatch = { ...m.dispatch, state: "held", at: Date.now(), error, retryAt: Date.now() + WATCH.held, holdUntil: m.dispatch.holdUntil ?? Date.now() + deadlineMs() };
+    this.health(m, false, error, { note: false });
+    const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
+    if (to)
+      this.tellWaitOnce(
+        m,
+        to,
+        "codex-permissions",
+        `${m.kind === "review-request" ? "Review request" : "Message"} ${m.id} for the ChatGPT chat ${m.toEndpoint.id} waits: ${error}. The bridge tries again every few minutes; if it doesn't go, tell the user (bridge_status shows why).`,
+        `held:${m.id}:codex-permissions`,
+      );
+    logEvent({ op: "held", id: m.id, error });
+    this.save();
+  }
+
+  // A message is in a chat the bridge made, with its sandbox and approvals
+  // set first or not (`perm`, kept when its queueing began). Not set, because
+  // another process had the chat open (see setPermissions): sent all the
+  // same, as the user chose, but the chat may run with other permissions than
+  // codexSandbox and codexApprovals ask for, wider or narrower, and which ones
+  // isn't known. Whoever waits is told once per stretch of not knowing, and
+  // again only after they could be set in between. A chat's record says since
+  // when they aren't known (none: they are), the order of the attempt it was
+  // last set from (seq: when its queueing began, so a late answer about an
+  // older attempt doesn't undo a newer one's) and whether anyone was told: an
+  // attempt with nobody to tell doesn't use that up. A plain number is a
+  // record an older version kept: not known to have been told.
+  permissionsSet(m, perm) {
+    const chat = m.toEndpoint.id;
+    const all = (this.s.permsUnapplied ??= {});
+    const was = typeof all[chat] === "number" ? { since: all[chat], seq: 0, told: false } : all[chat];
+    const seq = m.dispatch.queueing ?? Date.now();
+    const newer = seq >= (was?.seq ?? 0);
+    if (perm.applied) {
+      if (!newer) return;
+      // (kept, with no stretch open, while an older attempt may still answer)
+      const older = this.s.messages.some((o) => o !== m && o.toEndpoint?.id === chat && OPEN_SEND.has(o.dispatch?.state) && (o.dispatch.queueing ?? 0) < seq);
+      if (older) all[chat] = { since: null, seq, told: false };
+      else delete all[chat];
+      return;
+    }
+    const rec = newer ? { since: was?.since ?? Date.now(), seq, told: !!(was?.since && was.told) } : was;
+    if (newer) all[chat] = rec;
+    // told already in this stretch; an older attempt's answer after a newer
+    // one could set them is still owed its own word
+    if (newer && rec.told) return;
+    const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
+    if (!to) return;
+    const asked = perm.asked ?? {};
+    this.note(
+      to,
+      `perms:${chat}:${m.id}`,
+      `${m.kind === "review-request" ? "Review request" : "Message"} ${m.id} went to the ChatGPT chat ${chat}, but its permissions couldn't be set first: ${perm.why}. ` +
+        `config.json asks for sandbox "${asked.sandbox}" with ${asked.approvalsReviewer === "user" ? "the user" : "ChatGPT's own reviewer"} answering its requests; ` +
+        "what that chat actually runs with isn't known (it may be wider or narrower). Tell the user. The bridge tries again before each message, and says nothing more about this chat until they could be set.",
+    );
+    if (newer) rec.told = true;
+    logEvent({ op: "permissions_not_applied", id: m.id, chat, why: perm.why });
+  }
+
   // ----------------------------------------------------- no answer coming
   // A watched prompt's turn in its ChatGPT thread: checked early, then less
   // often, until it is settled or the deadline passes. The record lives in
@@ -1028,9 +1331,12 @@ class BrokerState {
     // a state that couldn't be written: saved again, then what waited goes;
     // an image beside state.json that couldn't be removed: tried again (one
     // that couldn't be read at takeover: each save moves it aside first)
-    if (this.unsaved && this.save() === true) this.dispatch();
-    else if (this.pendingLeft && !this.unsaved) this.dropPending();
+    if (this.unsaved) this.save();
+    else if (this.pendingLeft) this.dropPending();
     const now = Date.now();
+    // a message held for its chat's settings (see hold), due to be tried again
+    // (or its time up)
+    if (this.s.messages.some((m) => m.dispatch?.state === "held" && !m.dropped && now >= m.dispatch.retryAt && !this.settled(m))) this.dispatch();
     let changed = false;
     this.collectRuns(); // (and clears what an earlier owner left)
     // turn reviews held back (no reviewer yet, a usage limit) go once they can
@@ -1120,13 +1426,34 @@ class BrokerState {
       }
     }
     for (const m of this.s.messages) {
-      const w = m.watch;
-      if (!w || w.done || !w.clientId) continue;
-      const reading = w.inFlight && now - w.inFlight < 2 * WATCH.read + 1000;
-      if (this.settled(m)) {
-        w.done = true;
+      // a send whose outcome isn't known is always followed: a watch that
+      // ended (or none, from an older version) is opened again, from when its
+      // queueing began, its deadline kept
+      if (m.dispatch?.state === "unconfirmed" && (!m.watch || m.watch.done)) {
+        m.watch = { checks: 0, ...m.watch, clientId: m.dispatch.clientId, since: m.watch?.since ?? m.dispatch.queueing ?? m.dispatch.at, next: now, done: false };
         changed = true;
-      } else if (now - Math.max(w.since, w.queuedAt ?? 0) > deadlineMs()) {
+      }
+      const w = m.watch;
+      // (a message held for its chat's settings isn't in its thread: nothing
+      // there is its turn yet)
+      if (!w || w.done || !w.clientId || m.dispatch?.state === "held") continue;
+      // (a lookup is two thread reads and the pause between them; each read
+      // may take as long again to start its app-server)
+      const reading = w.inFlight && now - w.inFlight < 4 * WATCH.read + WATCH.recheck + 1000;
+      // what's left to know once it's answered, or of the bridge's own
+      // notices: whether it got there, while that isn't known (its queueing
+      // not answered yet: nothing to read for now)
+      const d = m.dispatch;
+      if ((this.settled(m) || !watched(m)) && d?.state !== "unconfirmed") {
+        if (!OPEN_SEND.has(d?.state)) {
+          w.done = true;
+          changed = true;
+        }
+        continue;
+      }
+      // (one held before has its deadline from then, kept: see hold)
+      const late = d?.state === "unconfirmed" && d.holdUntil ? now > d.holdUntil : now - Math.max(w.since, w.queuedAt ?? 0) > deadlineMs();
+      if (late) {
         // past the deadline, counted from when it was last seen still in the
         // thread's queue: one more read decides, never the clock alone (a
         // machine that slept, an owner that was down)
@@ -1145,39 +1472,72 @@ class BrokerState {
 
   async readTurn(m) {
     const w = m.watch;
+    // what this read is for: an answer that comes back after its watch was
+    // replaced, a later read started, or another attempt began (held, sent
+    // again) is of no use
+    const token = w.inFlight;
+    const attempt = m.dispatch?.attempt;
     let r = null;
     let error = null;
     try {
-      const { turnOf } = await import("./codex.mjs");
-      r = await turnOf(m.toEndpoint.id, w.clientId, { timeoutMs: WATCH.read });
+      r = await this.lookup(m, w.clientId);
     } catch (e) {
       error = String(e.message || e);
     }
-    if (this.retired || w.done) return;
+    if (this.retired || w.done || m.watch !== w || w.inFlight !== token) return;
     w.inFlight = null;
+    if (m.dispatch?.attempt !== attempt || m.dispatch?.state === "held") {
+      w.final = false;
+      return;
+    }
     w.checks++;
     w.next = Date.now() + (w.checks === 1 ? WATCH.second - WATCH.first : WATCH.every);
     // the deadline's read: a request still waiting in the thread's queue goes
     // on waiting (it is sent nowhere else); anything else not over by now
     // gets no answer, unreadable included
-    const final = w.final;
+    let final = w.final;
     w.final = false;
     if (!error && r?.state === "queued") w.queuedAt = Date.now();
+    // a send whose outcome wasn't known: a trace of it confirms it. None is no
+    // proof it never got there (only the latest turns are read): it stays so
+    // until a later read, or the deadline, when it's told as not confirmed and
+    // never sent again (a turn's review isn't sent again either)
+    if (m.dispatch?.state === "unconfirmed") {
+      if (!error && r.state !== "unknown") {
+        this.delivered(m, r);
+        // (the next message for that chat, if it waited for this one)
+        setImmediate(() => !this.retired && this.dispatch());
+        // the deadline that read was for was the delivery's: the answer's is
+        // its own (from when the queueing began, or it was last seen queued)
+        final = Date.now() - Math.max(w.since, w.queuedAt ?? 0) > deadlineMs();
+      } else {
+        if (final) {
+          const why = "its delivery to the chat couldn't be confirmed";
+          m.dispatch = { ...m.dispatch, state: "error", at: Date.now(), error: why };
+          this.health(m, false, why, { note: !watched(m) });
+          this.fail(m, why, { again: false });
+          w.done = true;
+          this.dispatch();
+        }
+        return this.save();
+      }
+    }
+    // the rest is about the answer: none to wait for (answered, or the
+    // bridge's own notice)
+    if (this.settled(m) || !watched(m)) {
+      w.done = true;
+      return this.save();
+    }
+    // while its send is still being made or looked into (sending, checking:
+    // dispatch and reconcile decide that), the deadline decides nothing yet
+    if (["sending", "checking"].includes(m.dispatch?.state)) final = false;
     const pastDeadline = () => this.fail(m, `no answer was confirmed within ${Math.round(deadlineMs() / 3600_000)} hours`);
     // a turn still running in the desktop app reads as "interrupted" from
     // another process; only a turn with an end time is over
-    // a send whose outcome wasn't known: a trace of it confirms it, none
-    // (the thread read fine) means it never got there
-    if (!error && m.dispatch?.state === "unconfirmed") {
-      if (r.state === "unknown") {
-        this.notHanded(m, m.dispatch.error);
-        return this.save();
-      }
-      m.dispatch = { ...m.dispatch, state: "sent", at: Date.now() };
-    }
-    // not known to be over (running, queued, unreadable): the reviewer may be
-    // waiting on an approval nobody sees
-    if (!r?.completedAt)
+    // not known to be over (running, unreadable): the reviewer may be waiting
+    // on an approval nobody sees. Not while it waits in the thread's queue:
+    // a request to approve something then is another turn's
+    if (!r?.completedAt && r?.state !== "queued")
       try {
         await this.checkApproval(m);
       } catch (e) {
@@ -1213,7 +1573,9 @@ class BrokerState {
   // unavailable sides can't bounce them); a review's link closes, a plain
   // message's link stays as it is.
   // (lateOk: the reviewer may still answer; see takeLate)
-  fail(m, why, { unavailable = false, lateOk = false } = {}) {
+  // (again: false, a turn's review isn't sent again: one whose delivery
+  // couldn't be confirmed may be in the chat already)
+  fail(m, why, { unavailable = false, lateOk = false, again: sendAgain = true } = {}) {
     const link = this.s.links[m.linkId];
     if (!watched(m) || this.settled(m)) return;
     let to = m.fromEndpoint;
@@ -1257,7 +1619,7 @@ class BrokerState {
       const waits = (link.turn?.waits ?? 0) + (unavailable ? 1 : 0);
       const live = link.turn && entry?.on && entry.everyTurn && entry.since === link.autoSince;
       const tooLong = waits > turnWaits();
-      const again = live && tries <= TURN_TRIES && !tooLong;
+      const again = live && sendAgain && tries <= TURN_TRIES && !tooLong;
       const job = live && { ...link.turn, id: "j" + ++this.s.seq, tries, waits, retry: link.id };
       if (again) {
         (entry.jobs ??= []).unshift({ ...job, waitUntil: Date.now() + (unavailable ? backoff(waits) : retryUnit()) });
@@ -1337,6 +1699,13 @@ class BrokerState {
     // was just answered); older ones are only counted
     const all = Object.values(s.links).filter(mine);
     const open = all.filter((l) => l.active);
+    // the ChatGPT chats this chat has to do with: itself, the other side of
+    // its links, and its auto mode's pairing (asked for no chat: all of them)
+    const concerns = (chat) => !endpoint || sameEndpoint(chat, endpoint) || pairedIn(s, endpoint, chat) || all.some((l) => sameEndpoint(l.primary, chat) || sameEndpoint(l.advisor, chat));
+    // (since when each chat's permissions aren't known, as a time)
+    const unapplied = Object.entries(s.permsUnapplied ?? {})
+      .map(([id, r]) => [id, typeof r === "number" ? r : r?.since])
+      .filter(([id, since]) => since && concerns({ app: "openai", id }));
     const recent = all
       .filter((l) => !l.active && Date.now() - (l.closedAt ?? l.createdAt) < STATUS_RECENT.ms)
       .sort((a, b) => (b.closedAt ?? 0) - (a.closedAt ?? 0))
@@ -1365,6 +1734,9 @@ class BrokerState {
           .filter((e) => e && !sameEndpoint(e, endpoint) && s.endpoints?.[autoKey(e)]?.lastFailure)
           .map((e) => [autoKey(e), s.endpoints[autoKey(e)].lastFailure]),
       ),
+      // ChatGPT chats the bridge made whose permissions couldn't be set before
+      // the last message (another process had them open), with since when
+      ...(unapplied.length && { permissionsNotApplied: Object.fromEntries(unapplied) }),
       // auto mode, without the turns' own texts
       ...(endpoint &&
         s.auto?.[autoKey(endpoint)] && {
@@ -2624,10 +2996,13 @@ class BrokerState {
     if (!req) throw new Error(`no review request ${requestId} for this chat`);
     if (req.kind !== "review-request") throw new Error(`${requestId} is a ${req.kind}, not a review request; reply to it with bridge_send and reply_to "${requestId}"`);
     if (req.answeredAt) throw new Error(`review request ${requestId} is already answered`);
+    if (notQueuedYet(this.s, req)) throw new Error(NOT_THERE(requestId));
     const link = this.s.links[req.linkId];
     const late = !link?.active && this.takeLate(link, req);
     if (!link?.active) throw new Error(`review request ${requestId} belongs to a closed link`);
     req.answeredAt = Date.now();
+    // an answer is proof the request got there, whatever its send said
+    if (req.dispatch?.queueing && req.dispatch.state !== "sent") this.delivered(req);
     this.answered(req.id);
     const text =
       (late ? `(This answer came after the bridge told you none was coming for ${link.id}; it replaces that notice.)\n\n` : "") +
@@ -2810,7 +3185,8 @@ class BrokerState {
   // The answer to `id` is here: a notice that it waits for an approval, not
   // delivered yet, would only contradict it
   answered(id) {
-    for (const w of this.s.messages) if (w.kind === "waiting" && w.about === id && !w.readAt) w.readAt = Date.now();
+    // (taken out of delivery too: one held for its chat's settings isn't tried again)
+    for (const w of this.s.messages) if (w.kind === "waiting" && w.about === id && !w.readAt) this.dropUndelivered(w, "answered");
     this.dropUnheard((w) => w.about === id, "answered");
     this.dropWaitingNote(id); // the note form, for a plain message (keyed by its id)
   }
@@ -2896,6 +3272,7 @@ class BrokerState {
     if (replyTo) {
       const orig = this.s.messages.find((m) => m.id === replyTo && sameEndpoint(m.toEndpoint, endpoint));
       if (!orig) throw new Error(`no message ${replyTo} for this chat to reply to`);
+      if (notQueuedYet(this.s, orig)) throw new Error(NOT_THERE(replyTo));
       const link = this.s.links[orig.linkId];
       const to = orig.fromEndpoint ?? (link && (sameEndpoint(link.primary, endpoint) ? link.advisor : link.primary));
       if (HEADLESS[to?.app]) throw new Error(onlyReviews(to));
@@ -3131,8 +3508,11 @@ class BrokerState {
   op_receive({ side, endpoint, id }) {
     const now = Date.now();
     const mine = (m) => m.to === side && (!m.toEndpoint || sameEndpoint(m.toEndpoint, endpoint));
-    const out = id ? this.s.messages.filter((m) => m.id === id && mine(m)) : this.s.messages.filter((m) => mine(m) && !m.readAt);
+    // (one not in a chat the bridge made yet isn't handed over here either:
+    // it goes once its settings are set, see notQueuedYet)
+    const out = id ? this.s.messages.filter((m) => m.id === id && mine(m)) : this.s.messages.filter((m) => mine(m) && !m.readAt && !notQueuedYet(this.s, m));
     if (id && !out.length) throw new Error(`no message ${id} for this chat`);
+    if (id && notQueuedYet(this.s, out[0])) throw new Error(NOT_THERE(id));
     for (const m of out) {
       m.readAt ??= now;
       this.dropUnheard((w) => w.about === m.id, "picked up");

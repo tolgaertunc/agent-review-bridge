@@ -422,12 +422,15 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
       JSON.stringify({
         seq: 3, linkSeq: 1, notes: [],
         links: { L1: { id: "L1", mode: "review", active: false, createdAt: old, closedAt: old, primary: P, advisor: { app: "claude", id: "c" }, advisories: [], round: 1, decision: "approved" } },
-        messages: [m("m1", { dispatch: { state: "sending", at: old }, promptMatched: old }), m("m2", { dispatch: { state: "sending", at: old } })],
+        // (an older version's records: none says when its queueing began; m3
+        // may have been queued, so with no trace of it in the thread it isn't
+        // sent again on a guess)
+        messages: [m("m1", { dispatch: { state: "sending", at: old }, promptMatched: old }), m("m2", { dispatch: { state: "sending", at: old } }), m("m3", { dispatch: { state: "sending", at: Date.now() - 10_000, clientId: "cid-legacy" } })],
       }),
     );
-    const env5 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir5, AGENT_REVIEW_BRIDGE_PORT: "7493", AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1" };
+    const env5 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir5, AGENT_REVIEW_BRIDGE_PORT: "7493", AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.01" };
     await new Promise((resolve) => {
-      const p = spawn(process.execPath, ["--input-type=module", "-e", `const b=await import(${JSON.stringify(brokerUrl)});await b.call("status");setTimeout(()=>process.exit(0),300);`], { env: env5 });
+      const p = spawn(process.execPath, ["--input-type=module", "-e", `const b=await import(${JSON.stringify(brokerUrl)});await b.call("status");setTimeout(()=>process.exit(0),1000);`], { env: env5 });
       p.on("close", resolve);
     });
     const st5 = JSON.parse(fs.readFileSync(path.join(dir5, "state.json"), "utf8"));
@@ -435,6 +438,8 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
     assert.equal(st5.messages.find((x) => x.id === "m1").dispatch.state, "sent");
     assert.ok(!/"op":"fake-codex-deliver"[^\n]*"text":"CLAUDE: The review you asked for: m1 /.test(ev5), "a matched delivery isn't sent again");
     assert.match(ev5, /"op":"fake-codex-deliver"[^\n]*m2 \(link L1\)/, "an unmatched stuck one is retried");
+    assert.ok(!ev5.includes("cid-legacy") || !/"op":"fake-codex-deliver"[^\n]*cid-legacy/.test(ev5), "an older version's send with an id isn't sent again");
+    assert.equal(st5.messages.find((x) => x.id === "m3").dispatch.state, "unconfirmed");
     console.log("23 a stuck delivery whose turn already ran isn't resent; an unmatched one is retried");
   } finally {
     fs.rmSync(dir5, { recursive: true, force: true });
