@@ -1527,7 +1527,7 @@ async function ownerOver(stateObj, fakeObj, ms = 1500) {
   const G = { app: "openai", id: "gpt-too-big" };
   const many = Array.from({ length: 200 }, (_, i) => path.join(work2, `${"long-folder-name-".repeat(10)}${i}`)); // over a message once listed
   await everyOn(C, G);
-  await call("auto_set", { endpoint: C, on: true, paths: many.map((p) => ({ path: p, fp: null, head: null })) });
+  await call("auto_set", { endpoint: C, on: true, extraPaths: many, paths: many.map((p) => ({ path: p, fp: null, head: null })) });
   await call("turn_start", { endpoint: C, turnId: "big1", prompt: "x".repeat(6000), user: true });
   await call("turn_end", { endpoint: C, turnId: "big1", lastMessage: "y".repeat(10000), cwd: work2, at: Date.now() });
   const m = await until(() => reviewsTo2(G).find((x) => /turn big1/.test(x.text)), 40000); // the full try reads 200 paths first
@@ -1641,13 +1641,13 @@ async function ownerOver(stateObj, fakeObj, ms = 1500) {
   });
   const { fingerprint } = await import("../src/git.mjs");
   const [fa, fb] = [fingerprint(A, { fresh: true }).hash, fingerprint(B, { fresh: true }).hash];
-  await call("auto_set", { endpoint: C, on: true, everyTurn: true, reviewer: G, paths: [A, B].map((p) => ({ path: p, fp: null, head: null })) });
+  await call("auto_set", { endpoint: C, on: true, everyTurn: true, reviewer: G, extraPaths: [B], paths: [A, B].map((p) => ({ path: p, fp: null, head: null })) });
   const at0 = Date.now();
   await call("turn_start", { endpoint: C, turnId: "pt1", prompt: "Change both.", user: true, at: at0 });
   await sleep(20);
   const own = await call("link_create", { primary: C, advisor: { app: "openai", id: "gpt-partial-own" }, request: "Mine, both paths.", reqPaths: [{ path: A, fp: fa, head: null }, { path: B, fp: fb, head: null }] });
   const end = Date.now();
-  await call("turn_end", { endpoint: C, turnId: "pt1", lastMessage: "Changed both.", cwd: work2, at: end, more: true });
+  await call("turn_end", { endpoint: C, turnId: "pt1", lastMessage: "Changed both.", cwd: A, at: end, more: true });
   await call("turn_facts", { endpoint: C, at: end, snap: null, ends: { [A]: fa } }); // B not checked in time
   const r = await until(() => reviewsTo2(G).find((m) => /Changed both\./.test(m.text)), 10000);
   assert.ok(r, "reviewed: an unknown end isn't covered");

@@ -99,6 +99,8 @@ const CLAUDE_HOOKS = {
   // the auto mode rules again after a compaction or a resumed session
   SessionStart: [claudeListener, quick("claude", "start")],
   UserPromptSubmit: [quick("claude", "prompt")],
+  CwdChanged: [quick("claude", "cwd")],
+  PostToolUse: { matcher: "EnterWorktree|ExitWorktree", hooks: [quick("claude", "cwd")] },
   // a chat working for another waits on the user to approve a tool: whoever
   // waits on it is told (only when the prompt is really shown and unanswered)
   Notification: { matcher: "permission_prompt", hooks: [quick("claude", "permission")] },
@@ -187,6 +189,16 @@ console.log(`${uninstall ? "removed" : "set"} the /${CLEANUP} command (Claude Co
   backup(file);
   const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   text = text.replace(new RegExp(`\\n*${esc(begin)}[\\s\\S]*?${esc(end)}\\n?`, "g"), "\n");
+  // Older installs could leave the server outside the managed block. Remove
+  // that table before writing ours, or Codex rejects the duplicate TOML key.
+  const lines = text.split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!/^\s*\[mcp_servers\.agent_review_bridge\]\s*(?:#.*)?$/.test(lines[i])) continue;
+    let end = i + 1;
+    while (end < lines.length && !/^\s*\[/.test(lines[end])) end++;
+    lines.splice(i, end - i);
+  }
+  text = lines.join("\n");
   if (!uninstall) {
     text =
       text.trimEnd() +
@@ -284,4 +296,4 @@ if (uninstall) {
 
 console.log("Restart both apps for the change to take effect.");
 // ChatGPT skips a new or changed hook until the user trusts it
-if (!uninstall) console.log("ChatGPT Desktop: open it normally, with its window, and trust the agent-review-bridge hooks it asks you to review; `npm run doctor` shows any it still skips.");
+if (!uninstall) console.log("ChatGPT Desktop: after an install or update, open it with its window and run `npm run doctor`. If bridge hooks are new or modified, review and trust them in hook settings, then restart ChatGPT Desktop; `doctor` shows any it still skips.");

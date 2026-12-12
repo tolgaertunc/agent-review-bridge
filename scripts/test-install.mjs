@@ -51,6 +51,9 @@ assert.ok(claude.Stop.some((h) => h.command === "echo other"));
 assert.ok(claude.Stop.find((h) => h.command.includes("--event listen")).asyncRewake);
 assert.equal(claude.SessionStart.filter(ours).length, 2, "the listener and the auto mode rules");
 assert.ok(claude.SessionStart.some((h) => h.command.includes("--event start") && !h.asyncRewake));
+assert.ok(claude.CwdChanged.some((h) => h.command.includes("--event cwd")));
+assert.ok(read(path.join(claudeDir, "settings.json")).hooks.PostToolUse.some((g) =>
+  g.matcher === "EnterWorktree|ExitWorktree" && g.hooks.some((h) => h.command.includes("--event cwd"))));
 assert.ok(claude.StopFailure.filter(ours).length === 1 && claude.StopFailure[0].command.includes("--event stopfail"));
 assert.equal(claude.UserPromptSubmit.filter(ours).length, 1);
 // the approval notice: Notification, only for permission prompts
@@ -147,6 +150,16 @@ console.log("uninstall: only our entries removed");
   run("--uninstall");
   console.log("config.json: in the bridge's own config folder when none is named");
 }
+
+// An old unmarked registration must not make the next install invalid TOML.
+fs.writeFileSync(path.join(codexDir, "config.toml"), 'model = "x"\n\n[mcp_servers.agent_review_bridge]\ncommand = "old-node"\n\n[mcp_servers.other]\ncommand = "keep"\n');
+install();
+const migrated = fs.readFileSync(path.join(codexDir, "config.toml"), "utf8");
+assert.equal((migrated.match(/^\[mcp_servers\.agent_review_bridge\]$/gm) ?? []).length, 1);
+assert.match(migrated, /\[mcp_servers\.other\]\ncommand = "keep"/);
+install("--uninstall");
+assert.doesNotMatch(fs.readFileSync(path.join(codexDir, "config.toml"), "utf8"), /\[mcp_servers\.agent_review_bridge\]/);
+console.log("old unmarked Codex registration replaced without a duplicate table");
 
 // Windows volume without 8.3 names: the PowerShell call-operator form is
 // written instead, and it runs the hook

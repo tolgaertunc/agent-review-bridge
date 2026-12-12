@@ -124,13 +124,86 @@ function headOrEmpty(cwd) {
   }
 }
 
-const untracked = (cwd) => git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ".", ...EXCLUDES]).split("\n").filter(Boolean);
+// A linked worktree can live inside another worktree, as Claude's do. Git
+// lists the nested checkout as an untracked directory in its parent.
+function gitPathspec(top, spec) {
+  let fields;
+  try {
+    fields = git(top, ["worktree", "list", "--porcelain", "-z"]).split("\0");
+  } catch (err) {
+    if (err.status !== 129) throw err;
+    fields = git(top, ["worktree", "list", "--porcelain"]).split(/\r?\n/);
+  }
+  const nested = [];
+  for (const field of fields) {
+    if (!field.startsWith("worktree ")) continue;
+    const checkout = field.slice("worktree ".length);
+    if (!path.isAbsolute(checkout)) continue;
+    const relative = path.relative(top, checkout);
+    if (!relative || path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`)) continue;
+    nested.push(`:(top,exclude,literal)${relative.split(path.sep).join("/")}`);
+  }
+  return [spec, ...EXCLUDES, ...nested];
+}
+
+const snapshotPathspec = (cwd) => gitPathspec(git(cwd, ["rev-parse", "--show-toplevel"]).trimEnd(), ".");
+const untracked = (cwd, spec) => git(cwd, ["ls-files", "--others", "--exclude-standard", "--", ...spec]).split("\n").filter(Boolean);
 
 // content hashes, so edits to files that were already untracked show up
 function hashes(cwd, files) {
   if (!files.length) return {};
   const out = git(cwd, ["hash-object", "--stdin-paths"], files.join("\n") + "\n").trim().split("\n");
   return Object.fromEntries(files.map((f, i) => [f, out[i]]));
+}
+
+// Resolve subdirectories to their own worktree root, never to the common Git directory.
+function worktreeRoot(cwd) {
+  const absolute = path.resolve(cwd);
+  try {
+    let top;
+    try {
+      top = git(absolute, ["rev-parse", "--show-toplevel"]).trimEnd();
+    } catch {
+      // Retain the checkout boundary when Git reaches the hook's time budget.
+      const gitEntry = foundAbove(absolute, [".git"]);
+      if (!gitEntry) return absolute;
+      top = path.dirname(gitEntry);
+    }
+    const root = fs.realpathSync.native(top);
+    // Keep the path spelling the session used (e.g. macOS /var), so an
+    // approval already recorded under that spelling still applies.
+    const relative = path.relative(root, fs.realpathSync.native(absolute));
+    const reportedRoot = path.resolve(absolute, ...relative.split(path.sep).filter(Boolean).map(() => ".."));
+    return fs.realpathSync.native(reportedRoot) === root ? reportedRoot : root;
+  } catch {
+    return absolute;
+  }
+}
+
+// Keep the starting folder within its checkout, even after a shell cd.
+export function checkoutFolders(origin, cwd, previous = origin) {
+  if (origin === cwd) return { folder: origin, visited: origin };
+  const root = worktreeRoot(cwd);
+  const start = worktreeRoot(origin);
+  if (root === start) return { folder: origin, visited: origin };
+  try {
+    const common = (folder) => fs.realpathSync.native(path.resolve(folder, git(folder, ["rev-parse", "--git-common-dir"]).trimEnd()));
+    if (common(root) === common(start)) {
+      const folder = path.resolve(root, path.relative(start, origin));
+      return { folder, visited: folder };
+    }
+  } catch {
+    // A directory without a checkout cannot add Git changes. Otherwise keep
+    // the project scope and retry an unknown Git relationship on the next hook.
+    try {
+      if (!gitAbove(root)) return { folder: previous };
+      if (!gitAbove(start)) return { folder: previous, visited: root, outside: true };
+    } catch {
+      // A directory we cannot inspect is unknown too.
+    }
+    return { folder: previous, unresolved: true };
+  }
+  return { folder: previous, visited: root, outside: true };
 }
 
 // Snapshot of the work tree (a turn's start or end), or null when cwd isn't
@@ -143,17 +216,18 @@ export function baseline(cwd) {
     // a commit of the tracked changes, empty when there are none (HEAD is
     // the snapshot then); before the first commit there's nothing to stash
     const ref = head === EMPTY_TREE ? head : stashCreate(cwd) || head;
-    const files = untracked(cwd).slice(0, 500);
+    const spec = snapshotPathspec(cwd);
+    const files = untracked(cwd, spec).slice(0, 500);
     // before the first commit, the staged files too (by their content now),
     // or a turn that only staged a file would show no change
-    const staged = head === EMPTY_TREE ? cached(cwd).filter((f) => fs.existsSync(path.join(cwd, f))).slice(0, 500) : [];
-    return { cwd, ref, untracked: hashes(cwd, files), ...(staged.length && { staged: hashes(cwd, staged) }) };
+    const staged = head === EMPTY_TREE ? cached(cwd, spec).filter((f) => fs.existsSync(path.join(cwd, f))).slice(0, 500) : [];
+    return { cwd, head, ref, untracked: hashes(cwd, files), ...(staged.length && { staged: hashes(cwd, staged) }) };
   } catch {
     return null;
   }
 }
 
-const cached = (cwd) => git(cwd, ["ls-files", "--cached", "--", ".", ...EXCLUDES]).split("\n").filter(Boolean);
+const cached = (cwd, spec) => git(cwd, ["ls-files", "--cached", "--", ...spec]).split("\n").filter(Boolean);
 
 // HEAD's commit, or the empty tree before the first commit (git says HEAD
 // doesn't resolve: exit 1); throws when git can't tell
@@ -182,11 +256,15 @@ export function snapshotSummary(cwd, base, snap) {
     const changes = (key) => {
       const before = base[key] ?? {};
       const after = snap[key] ?? {};
-      return [Object.keys(after).filter((f) => !(f in before)), Object.keys(after).filter((f) => f in before && after[f] !== before[f])];
+      return [
+        Object.keys(after).filter((f) => !(f in before)),
+        Object.keys(after).filter((f) => f in before && after[f] !== before[f]),
+        Object.keys(before).filter((f) => !(f in after)),
+      ];
     };
-    const [added, edited] = changes("untracked");
-    const [newStaged, editedStaged] = changes("staged");
-    const statLines = git(cwd, ["diff", "--stat", base.ref, snap.ref, "--", ".", ...EXCLUDES]).trimEnd().split("\n").filter(Boolean);
+    const [added, edited, removed] = changes("untracked");
+    const [newStaged, editedStaged, removedStaged] = changes("staged");
+    const statLines = git(cwd, ["diff", "--stat", base.ref, snap.ref, "--", ...snapshotPathspec(cwd)]).trimEnd().split("\n").filter(Boolean);
     const stat = statLines.length > MAX_LIST + 1 ? [...statLines.slice(0, MAX_LIST), `… ${statLines.length - MAX_LIST - 1} more files`, statLines.at(-1)] : statLines;
     // the repository's first commit came in this turn: its diff is that whole
     // commit, files staged in earlier turns included
@@ -199,6 +277,8 @@ export function snapshotSummary(cwd, base, snap) {
       capList("Edited untracked files (content not tracked by git)", edited),
       capList("New staged files (no commit yet)", newStaged),
       capList("Edited staged files (no commit yet)", editedStaged),
+      capList("Files no longer untracked", removed),
+      !first && capList("Files no longer staged (no commit yet)", removedStaged),
     ]
       .filter(Boolean)
       .join("\n\n");
@@ -219,7 +299,8 @@ export { shellArg };
 // The command that shows a turn's own changes between its two snapshots
 // (secret paths left out)
 export function snapshotCommand(cwd, base, snap, shell = "posix") {
-  return shellCommand(["git", "-C", { q: cwd }, "diff", "--no-ext-diff", "--no-textconv", base.ref, snap.ref, "--", ".", ...EXCLUDES.map((q) => ({ q }))], shell);
+  const excludes = snapshotPathspec(cwd).slice(1);
+  return shellCommand(["git", "-C", { q: cwd }, "diff", "--no-ext-diff", "--no-textconv", base.ref, snap.ref, "--", ".", ...excludes.map((q) => ({ q }))], shell);
 }
 
 // ------------------------------------------------------- paths for review
@@ -294,41 +375,45 @@ export function usableBase(info, ref) {
 // What a reviewer needs to find the changes under one git path itself: the
 // short status and stat (secret paths left out) and the command to show them
 export function reviewSummary(info, base) {
-  const spec = [info.spec, ...EXCLUDES];
+  const spec = gitPathspec(info.top, info.spec);
   // long lists are cut; the command below always shows everything
   const cap = (out, what) => {
     const lines = out.trimEnd().split("\n").filter(Boolean);
     return lines.length > MAX_LIST ? [...lines.slice(0, MAX_LIST), `… ${lines.length - MAX_LIST} more ${what}`].join("\n") : lines.join("\n");
   };
-  const status = cap(statusOf(info), "changed or new files");
+  const status = cap(statusOf(info, spec), "changed or new files");
   const stat = cap(git(info.top, ["diff", "--stat", base, "--", ...spec]), "lines of the stat");
-  return { status, stat, command: pathCommand(info, base) };
+  return { status, stat, spec, command: diffCommand(info.top, [base], spec) };
 }
 
 // every changed or new file under one git path (secret paths left out)
-const statusOf = (info) => git(info.top, ["status", "--short", "--untracked-files=all", "--", info.spec, ...EXCLUDES]);
+const statusOf = (info, spec) => git(info.top, ["status", "--short", "--untracked-files=all", "--", ...spec]);
 // the changes under one git path as a patch, whole (secret paths left out)
-const patchOf = (info, base) => git(info.top, ["diff", "--no-ext-diff", "--no-textconv", base, "--", info.spec, ...EXCLUDES]);
+const patchOf = (info, base, spec) => git(info.top, ["diff", "--no-ext-diff", "--no-textconv", base, "--", ...spec]);
 
 // The complete changes under one git path, uncut, for a reviewer that can't
 // run git: every changed or new file, then the patch. Throws when git can't
 // give them (none is better than a part taken for the whole).
-export function fullChanges(info, base) {
+export function fullChanges(info, base, spec = gitPathspec(info.top, info.spec)) {
   return (
-    `# Changed and new files under ${info.path} (git status --short). New files, marked ??, aren't in the patch: read them directly.\n${statusOf(info).trimEnd() || "(none)"}\n\n` +
-    `# The patch: ${pathCommand(info, base)}\n${patchOf(info, base)}`
+    `# Changed and new files under ${info.path} (git status --short). New files, marked ??, aren't in the patch: read them directly.\n${statusOf(info, spec).trimEnd() || "(none)"}\n\n` +
+    `# The patch: ${diffCommand(info.top, [base], spec)}\n${patchOf(info, base, spec)}`
   );
 }
 
 // The command that shows the changes under one git path, for that shell
-export function pathCommand(info, base, shell = "posix") {
-  return shellCommand(["git", "-C", { q: info.top }, "diff", "--no-ext-diff", "--no-textconv", base, "--", ...[info.spec, ...EXCLUDES].map((q) => ({ q }))], shell);
+export function pathCommand(info, base, shell = "posix", spec = gitPathspec(info.top, info.spec)) {
+  return diffCommand(info.top, [base], spec, shell);
+}
+
+function diffCommand(cwd, refs, spec, shell = "posix") {
+  return shellCommand(["git", "-C", { q: cwd }, "diff", "--no-ext-diff", "--no-textconv", ...refs, "--", ...spec.map((q) => ({ q }))], shell);
 }
 
 // The changes under one git path as text, for a reviewer that can't read
 // the folder itself (secret paths left out, capped)
-export function pathDiff(info, base, maxChars) {
-  const patch = patchOf(info, base);
+export function pathDiff(info, base, maxChars, spec = gitPathspec(info.top, info.spec)) {
+  const patch = patchOf(info, base, spec);
   return patch.length > maxChars ? patch.slice(0, maxChars) + "\n… (diff truncated)" : patch;
 }
 
@@ -366,7 +451,7 @@ export function isSecretPath(rel) {
 
 // [relative name, absolute path] of every file under a git path
 function gitFiles(info) {
-  return git(info.top, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate", "--", info.spec, ...EXCLUDES])
+  return git(info.top, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--deduplicate", "--", ...gitPathspec(info.top, info.spec)])
     .split("\0")
     .filter(Boolean)
     .map((f) => [f, path.join(info.top, f)]);

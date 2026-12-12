@@ -1767,6 +1767,17 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
   assert.match(nextStep(cres), new RegExp(`round_of="${c.id}"`));
   assert.equal(state().auto[`claude:${P.id}`].extra[0].endpoint, null, "it isn't auto mode's extra reviewer any more");
 
+  // A missing answer must not hide the other reviewer's blocking finding.
+  const mixed = await call("link_create", { primary: Q, advisor: R1, request: "Review both.", also: [{ advisor: R2 }] });
+  await call("advise", { endpoint: R1, requestId: requestOf(mixed.id).id, decision: "changes_requested", blocking: [{ title: "Lost update" }] });
+  assert.equal(resultsOf(Q, mixed.id).length, 0);
+  await call("link_close", { endpoint: R2 });
+  const mixedResults = resultsOf(Q, mixed.id);
+  assert.equal(mixedResults.length, 1);
+  assert.equal(mixedResults[0].decision, "changes_requested");
+  assert.match(mixedResults[0].text, /Lost update/);
+  assert.match(mixedResults[0].text, /stopped reviewing/);
+
   // the requester stopping its own review: nothing to tell it
   const d = await call("link_create", { primary: Q, advisor: R1, request: "Again.", also: [{ advisor: R2 }] });
   await call("link_close", { endpoint: Q });

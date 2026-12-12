@@ -30,4 +30,7 @@ jobs:
           node-version: "22"
           cache: npm
       - run: npm ci
-      - run: npm test
+      - name: Core behavior and adapters
+        run: npm run test:core
+      - name: Broker, hooks and installation
+        run: npm run test:integration

@@ -9,6 +9,7 @@ import path from "node:path";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify, stripVTControlCharacters } from "node:util";
 import { findAgyCli, findCodexCli, findClaudeCli, commandOf, codexHome, dataDir, foundAbove, IS_WIN } from "./platform.mjs";
+import { DECISIONS } from "./review-policy.mjs";
 import { readConfig } from "./config.mjs";
 import { resumeCommand } from "./shell.mjs";
 
@@ -42,7 +43,6 @@ export function runEnv({ set = {}, drop = [], keep = [] } = {}, base = process.e
 // The answer's shape. `request_id` has one possible value, made for one run:
 // agy repeats the previous turn's answer when a resumed turn ends without
 // one, and still reports success, so an answer counts only with this value.
-const DECISIONS = ["approved", "changes_requested"];
 const FINDING = {
   type: "object",
   properties: { title: { type: "string" }, detail: { type: "string" }, file: { type: "string" }, line: { type: "integer" } },
@@ -462,6 +462,13 @@ export const HEADLESS = {
     },
   },
 };
+
+// Every-turn requests contain a command for the diff rather than a patch file.
+export function everyTurnRefusal(endpoint) {
+  const runner = HEADLESS[endpoint?.app];
+  return runner?.patchFile ? `${runner.name}, run by the bridge, has no shell to see a turn's changes with, so it can't review every turn` : null;
+}
+
 const key = (s) => String(s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
 
 // The model asked for, in a list whose slugs end with the effort: its slug or
