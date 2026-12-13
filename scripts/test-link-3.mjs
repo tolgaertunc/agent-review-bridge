@@ -79,6 +79,7 @@ let r;
     assert.equal(state().messages.filter((m) => sameTo(m.toEndpoint, W) && m.kind === "failed").length, 0, "no failure wake");
     // sent again to the same reviewer, which gets it once it listens again
     const retry = await until(() => state().messages.find((m) => m.kind === "review-request" && sameTo(m.toEndpoint, R) && state().links[m.linkId]?.retry), 15000);
+    assert.match(retry.text, /Check that the open blocking items are fixed/);
     assert.match(retry.text, new RegExp(`Retry of round 2 of review ${r1.linkId}: the previous attempt \\(${r2.linkId}\\) got no answer`));
     await call("receive", { side: "claude", endpoint: R });
     await call("advise", { endpoint: R, requestId: retry.id, decision: "approved" });
@@ -776,6 +777,28 @@ let r;
   await say(R2, d.group[1].id, "changes_requested");
   assert.ok(resultOf(d.id).softStop, "the third group rejection");
   assert.match(nextStep(resultOf(d.id)), /third round in a row: don't ask for another round/);
+  // A failed turn keeps that reviewer's round, even if the other reviewer answered.
+  const R3 = { app: "claude", id: "claude-group-retry" };
+  const retryAfterFailure = async (group) => {
+    await say(R1, group.id, "approved");
+    await call("receive", { side: "claude", endpoint: R3 });
+    await call("turn_failed", { endpoint: R3, at: Date.now(), error: "overloaded" });
+    assert.equal(state().links[group.group[1].id].decision, "failed");
+    return next(group.id, "Again.");
+  };
+  const first = await call("link_create", { primary: P, advisor: R1, request: "Review.", also: [{ advisor: R3 }] });
+  const retry = await retryAfterFailure(first);
+  const firstText = requestOf(retry.group[1].id).text;
+  assert.match(firstText, /^Retry of round 1 /);
+  assert.doesNotMatch(firstText, /Answer each point|earlier blocking items/);
+  await say(R1, retry.id, "approved");
+  await say(R3, retry.group[1].id, "changes_requested");
+  const second = await retryAfterFailure(await next(retry.id, "Fixed."));
+  const secondText = requestOf(second.group[1].id).text;
+  assert.match(secondText, /^Retry of round 2 /);
+  assert.match(secondText, /Check that the earlier blocking items \(yours and the other reviewers'\) are fixed/);
+  await say(R1, second.id, "approved");
+  await say(R3, second.group[1].id, "approved");
   console.log("50 several reviewers: the group's rejections count; no answer and its retry don't stop it early");
 }
 

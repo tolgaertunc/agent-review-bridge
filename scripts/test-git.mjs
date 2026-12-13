@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { baseline, snapshotSummary, snapshotCommand, pathInfo, reviewSummary, pathCommand, shellArg, fingerprint, usableBase, withinBudget } from "../src/git.mjs";
 import { resumeCommand } from "../src/shell.mjs";
-import { commandBlocks } from "../src/request.mjs";
+import { commandBlocks, reviewRequest } from "../src/request.mjs";
 import { runPosix, powershell, runPowershell, gitBash } from "./reviewer-shell.mjs";
 
 // the fingerprint keeps a small cache in the bridge's data folder: a throwaway one here
@@ -107,6 +107,10 @@ const shown = (d, base, end) => runPosix(snapshotCommand(d, base, end));
   assert.match(sum.command, /--no-ext-diff --no-textconv/);
   assert.match(sum.command, /':\(glob,exclude\)\*\*\/\.env\*'/);
   const file = pathInfo(path.join(r.d, "src", "app.js"));
+  const requestFor = (p) => reviewRequest({ side: "claude", request: "Review.", paths: [p] }).text;
+  const heading = "New files (not in the diff; read them directly):";
+  assert.ok(requestFor(r.d).includes(heading + "\n```text\n?? src/new.js\n```"));
+  assert.ok(!requestFor(file.path).includes(heading), "no new files in scope, no heading");
   assert.equal(file.spec, "src/app.js");
   assert.equal(fs.realpathSync.native(file.top), fs.realpathSync.native(r.d));
   const shown = runPosix(reviewSummary(file, file.head).command);
@@ -114,7 +118,7 @@ const shown = (d, base, end) => runPosix(snapshotCommand(d, base, end));
   assert.doesNotMatch(shown, /new\.js|TOPSECRET/);
   assert.equal(fs.statSync(path.join(r.d, ".git", "index")).mtimeMs, indexBefore, "the summary doesn't rewrite the index");
   for (let i = 0; i < 120; i++) r.write(`many/f${i}.js`, "x\n");
-  for (let i = 0; i < 120; i++) r.git("add", `many/f${i}.js`);
+  r.git("add", "many");
   r.write("zz-new.js", "n\n");
   const big = reviewSummary(pathInfo(r.d), pathInfo(r.d).head);
   assert.match(big.untracked, /zz-new\.js/, "a new file isn't lost among many changed ones");

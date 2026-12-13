@@ -128,7 +128,7 @@ const turnPaths = (tracked, folder) => (Object.keys(tracked).length ? Object.key
 // One request, whoever asks: the request, the reviewer's role, the earlier
 // answer of a round, the turn's own changes (auto mode's review of a turn),
 // then where the changes are. It has to fit one message: pasted diffs go
-// first, then the file lists; scope lines, commands, roles and the earlier
+// first, then the lists of new files; scope lines, commands, roles and the earlier
 // answer are never cut. If it still doesn't fit, it is refused.
 // Removes a request's patch files; one that can't be removed now (in use, on
 // Windows) is left to the broker's sweep (see dropPatches), so a cleanup
@@ -197,7 +197,7 @@ function whereText(sections, { focus = [], lists, diffs, intro }) {
     "Where the changes are: read them yourself with the commands below, from these paths only. Run each command whole. " +
     "Don't open secret files (.env*, keys, certificates, credentials); they're left out on purpose. " +
     `${intro}\n\n` +
-    (focus.length ? `Focus on ${focus.join(", ")}; the rest of the folder's changes are listed too, since an approval covers them.\n\n` : "") +
+    (focus.length ? `Focus on ${focus.join(", ")}. Approval also covers the rest of the folder's changes.\n\n` : "") +
     (lists ? "" : "(The lists of new files are left out to fit one message; git status --short --untracked-files=all with the same paths shows them.)\n\n") +
     sections.map((x) => [x.head, lists && x.list, x.how, x.command, x.patch, diffs && x.diff].filter(Boolean).join("\n")).join("\n\n")
   );

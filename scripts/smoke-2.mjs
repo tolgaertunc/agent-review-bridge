@@ -12,7 +12,7 @@ import { smokeKit } from "./smoke-kit.mjs";
 
 const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, textOf, sleep, runHook, deliveredTo, receiveUntil, turnEnded, claude, openai, done, SESSION, THREAD, REVIEWER, asGpt } = await smokeKit(import.meta.filename);
 
-// 5f. one message per request: with many paths the file lists go first,
+// 5f. one message per request: with many paths the lists of new files can be dropped,
 // never a scope line or a command; past that the request is refused
 {
   const many = (n) =>

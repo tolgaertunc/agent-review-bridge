@@ -89,6 +89,7 @@ assert.match(revReq, /Run each command whole\./, "the reviewer is told not to na
 assert.match(revReq, /Don't open secret files/);
 assert.match(revReq, /\(git: uncommitted changes against HEAD\)/);
 assert.match(revReq, /git -C '.*' diff --no-ext-diff --no-textconv [0-9a-f]+ -- '\.'/);
+assert.doesNotMatch(revReq, /accept (?:it )?or hold|open blocking items/, "no later-round rules in round one");
 assert.doesNotMatch(revReq, /parser\.js/, "a changed file isn't listed: the command shows it");
 assert.doesNotMatch(revReq, /^[-+]export const parse/m, "the diff isn't pasted");
 assert.doesNotMatch(revReq, /super-secret/);
@@ -155,6 +156,8 @@ assert.match(r2req, /As the reviewer: read-only/);
 assert.match(r2req, new RegExp(`Your answer to the previous round \\(${planRev.id}\\):\\n\\[CHANGES REQUESTED\\]\\n\\nMust fix:\\n- Tests first\\.`), "the round carries the earlier findings");
 assert.match(r2req, new RegExp(`^CLAUDE: Plan review request m\\d+ \\(link ${round2.id}\\)\\n\\nRound 2 of review ${planRev.id}`));
 assert.match(r2req, /This is a plan, not finished work/);
+assert.equal(r2req.match(/accept (?:it )?or hold/g)?.length, 1, "the reviewer gets the disagreement rule once");
+assert.equal(r2req.match(/check that the open blocking items/gi)?.length, 1, "the later-round rule appears once");
 const again2 = await claude.callTool({ name: "bridge_review", arguments: { round_of: planRev.id, request: "twice" } });
 assert.ok(again2.isError && /already continued/.test(textOf(again2)), textOf(again2));
 await call(openai, "bridge_advise", { request_id: r2req.match(/Plan review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-thread-planner"));
@@ -416,7 +419,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   const r2 = (await call(autoClaude, "bridge_review", { reviewer: "openai", paths: [path.join(repo, "parser.js")], request: "Goal: trim fields. Step: one more case." })).structuredContent;
   assert.equal(r2.threadId, "gpt-auto-reviewer", "reviewer=openai still uses auto mode's chat");
   const q2 = await deliveredTo("gpt-auto-reviewer", /one more case/);
-  assert.match(q2, /Focus on .*parser\.js; the rest of the folder's changes are listed too/);
+  assert.match(q2, /Focus on .*parser\.js\. Approval also covers the rest of the folder's changes/);
   assert.match(q2, /diff --no-ext-diff --no-textconv [0-9a-f]+ -- '\.'/, "the folder is reviewed as a whole");
   await call(openai, "bridge_advise", { request_id: q2.match(/Review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-auto-reviewer"));
   assert.match(textOf(await call(autoClaude, "bridge_auto", { on: false })), /Auto mode is off/);
