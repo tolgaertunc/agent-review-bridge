@@ -22,8 +22,12 @@ export const POWERSHELL = path.join(process.env.SystemRoot || String.raw`C:\Wind
 const macAppSupport = path.join(home, "Library", "Application Support");
 
 // Broker state shared by both apps' servers (one per user, not per checkout)
-export function dataDir() {
-  if (process.env.AGENT_REVIEW_BRIDGE_DIR) return process.env.AGENT_REVIEW_BRIDGE_DIR;
+export const dataDir = () => process.env.AGENT_REVIEW_BRIDGE_DIR || defaultDataDir();
+// ... where it is when AGENT_REVIEW_BRIDGE_DIR isn't set: where a server an app
+// starts without the user's variables looks (tests:
+// AGENT_REVIEW_BRIDGE_TEST_DEFAULT_DIR, never the user's own)
+export function defaultDataDir() {
+  if (process.env.AGENT_REVIEW_BRIDGE_TEST_DEFAULT_DIR) return process.env.AGENT_REVIEW_BRIDGE_TEST_DEFAULT_DIR;
   if (IS_WIN) return path.join(winLocalAppData(), "agent-review-bridge");
   if (IS_MAC) return path.join(macAppSupport, "agent-review-bridge");
   return path.join(process.env.XDG_STATE_HOME || path.join(home, ".local", "state"), "agent-review-bridge");
@@ -36,6 +40,107 @@ export function configDir() {
   return path.join(process.env.XDG_CONFIG_HOME || path.join(home, ".config"), "agent-review-bridge");
 }
 export const rulesFile = () => path.join(configDir(), "rules.md");
+// The broker's port on 127.0.0.1
+export const bridgePort = () => Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
+
+// The variables a user may set for the bridge (docs/configuration.md lists
+// them): every app must start the bridge's server with them. ChatGPT Desktop
+// passes a server only what its entry names (env_vars), so install.mjs names
+// these there and doctor checks they are
+export const SERVER_ENV = [
+  "AGENT_REVIEW_BRIDGE_CONFIG_DIR",
+  "AGENT_REVIEW_BRIDGE_DIR",
+  "AGENT_REVIEW_BRIDGE_PORT",
+  "AGENT_REVIEW_BRIDGE_MAX_ROUNDS",
+  "AGENT_REVIEW_BRIDGE_LISTEN_MAX_S",
+  "AGENT_REVIEW_BRIDGE_CODEX_BIN",
+  "AGENT_REVIEW_BRIDGE_CLAUDE_BIN",
+  "AGENT_REVIEW_BRIDGE_AGY_BIN",
+  "AGENT_REVIEW_BRIDGE_AGENTAPI_BIN",
+  "AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR",
+  "AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR",
+  "CODEX_HOME",
+  "CLAUDE_CONFIG_DIR",
+  "CLAUDE_CODE_SKIP_PROMPT_HISTORY",
+  "ANTIGRAVITY_APP_DATA_DIR",
+  "XDG_CONFIG_HOME",
+  "XDG_STATE_HOME",
+];
+
+// A path as the OS compares it: slashes either way, no trailing one, and on
+// Windows case doesn't matter
+export const pathKey = (p, win = IS_WIN) => {
+  const s = String(p).replace(/[\\/]+/g, "/").replace(/\/$/, "");
+  return win ? s.toLowerCase() : s;
+};
+export const samePath = (a, b, win = IS_WIN) => pathKey(a, win) === pathKey(b, win);
+
+// ChatGPT Desktop from the Microsoft Store is a packaged app: a folder under
+// LOCALAPPDATA that its processes create may go to the package's private copy
+// (Packages\OpenAI.Codex_<id>\LocalCache\Local\...), which other apps don't
+// see, while inside the package it is still seen at its usual path. Measured
+// on Windows (November 2026) for the bridge's data folder when it didn't
+// exist yet; not every time. Where such a copy of `dir` would be, one per
+// package installed ([] elsewhere, or for a folder outside LOCALAPPDATA).
+// (tests: AGENT_REVIEW_BRIDGE_TEST_PACKAGES_DIR for the Packages folder)
+export function storePrivateCopies(dir) {
+  if (!IS_WIN) return [];
+  const rel = path.relative(winLocalAppData(), path.resolve(dir));
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return [];
+  const packages = process.env.AGENT_REVIEW_BRIDGE_TEST_PACKAGES_DIR || path.join(winLocalAppData(), "Packages");
+  return subdirs(packages)
+    .filter((p) => /^OpenAI\.Codex_/i.test(path.basename(p)))
+    .map((p) => path.join(p, "LocalCache", "Local", rel));
+}
+
+// Is a process running (one not ours to signal counts)
+export function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+
+// What each server resolved from its environment, in the data folder it
+// resolved: servers/<side>-<pid>.json, one per process (an app may run
+// several). Written before the server's first broker call: one that resolved
+// another data folder has another token, so its broker calls are refused
+// (403) and only this record says where it looks. Paths, a port and the names
+// of the variables it got: no token, no value of a variable.
+const serverRecordsDir = (dir) => path.join(dir, "servers");
+export function writeServerRecord(side) {
+  const dir = serverRecordsDir(dataDir());
+  fs.mkdirSync(dir, { recursive: true });
+  // (records of servers no longer running go)
+  for (const r of serverRecords(dataDir())) if (!pidAlive(r.pid)) fs.rmSync(r.file, { force: true });
+  const file = path.join(dir, `${side}-${process.pid}.json`);
+  const record = { pid: process.pid, startedAt: Date.now(), dataDir: path.resolve(dataDir()), configDir: path.resolve(configDir()), port: bridgePort(), envNames: SERVER_ENV.filter((k) => process.env[k] !== undefined) };
+  fs.writeFileSync(file, JSON.stringify(record));
+  return file;
+}
+// The records in a data folder (of one side, or all), each with its file;
+// one that can't be read is left out
+export function serverRecords(dir, side = null) {
+  let names = [];
+  try {
+    names = fs.readdirSync(serverRecordsDir(dir));
+  } catch {
+    // none yet
+  }
+  return names
+    .filter((n) => /^[a-z]+-\d+\.json$/.test(n) && (!side || n.startsWith(`${side}-`)))
+    .flatMap((n) => {
+      const file = path.join(serverRecordsDir(dir), n);
+      try {
+        const r = JSON.parse(fs.readFileSync(file, "utf8"));
+        return Number.isInteger(r?.pid) ? [{ ...r, file }] : [];
+      } catch {
+        return [];
+      }
+    });
+}
 
 export const codexHome = () => process.env.CODEX_HOME || path.join(home, ".codex");
 export const claudeConfigDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");

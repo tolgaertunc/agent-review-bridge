@@ -13,6 +13,7 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { call, keepOwner, HOST_ID, chatName, CLAUDE_WHERE, claudeDirectories, claudeProjectDir } from "./broker.mjs";
@@ -32,7 +33,7 @@ import { madeIn, isMade } from "./appchats.mjs";
 import { lastPrompt, isRecorded, CLEANUP_COMMAND } from "./made.mjs";
 import { listCleanup, runCleanup, KINDS_OF, LABEL } from "./cleanup.mjs";
 import { sameEndpoint, REVIEWER_BRIEF, EVERY_TURN_BRIEF } from "./common.mjs";
-import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, serverSurface } from "./platform.mjs";
+import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, serverSurface, writeServerRecord } from "./platform.mjs";
 import * as rc from "./readchat.mjs";
 import { lookupClaude, readClaudePage, findClaude, claudeStartFolder } from "./chats.mjs";
 import { resumeCommand, USER_TERMINAL } from "./shell.mjs";
@@ -1202,6 +1203,16 @@ const serverInfo = {
   session: Object.fromEntries(SESSION_VARS.filter((k) => process.env[k]).map((k) => [k, process.env[k]])),
   hostEnvNames: Object.keys(process.env).filter((k) => /^(CLAUDE|CODEX|OPENAI|MCP|AGENT_REVIEW_BRIDGE)/i.test(k)),
 };
+// Where this server looks, said before its first broker call: the report
+// below goes through the broker, so it is lost when the broker refuses this
+// server (another data folder, another token). doctor reads it. Gone with the
+// process when it ends on its own; the next server removes it otherwise.
+try {
+  const record = writeServerRecord(SIDE);
+  process.on("exit", () => fs.rmSync(record, { force: true }));
+} catch (e) {
+  console.error(`[agent-review-bridge] can't write this server's record: ${e.message}`);
+}
 call("report", { side: SIDE, event: "server-start", data: serverInfo }).catch(() => {});
 keepOwner();
 

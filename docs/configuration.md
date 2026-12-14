@@ -59,6 +59,19 @@ The installer writes it with the defaults if there is none, and never changes on
 
 Restart the apps after changing one.
 
+- **ChatGPT Desktop** gives the bridge only the variables its entry in `~/.codex/config.toml` names. The installer names every one in the tables below there (`env_vars`): by name, so their values come from ChatGPT Desktop's own environment and none is written into the file. An install from before this needs `node scripts/install.mjs` again.
+- **Restart ChatGPT Desktop** after setting or changing one: it passes on the environment it started with.
+- **On macOS,** an app opened from the Dock or Finder doesn't get the variables your shell profile sets. Set them with `launchctl setenv NAME value` (until the next login), then restart the app. Or give them values in an env table of the server's entry, in `~/.codex/config.toml` outside the installer's marked block:
+
+  ```toml
+  [mcp_servers.agent_review_bridge.env]
+  AGENT_REVIEW_BRIDGE_DIR = "/path/to/folder"
+  ```
+
+  The installer keeps that table. Uninstalling turns it into comments, values included (Codex refuses the file with it and no server), and a later install leaves it so.
+- **Then run `npm run doctor`.** Its "variables" line says whether ChatGPT Desktop passes each one set; "running server" compares the data folder, settings folder and port of the server ChatGPT Desktop started with your environment. If they differ, restart ChatGPT Desktop.
+- **On Windows,** ChatGPT Desktop is a Store app. If the bridge's data folder doesn't exist yet when its server first runs, Windows can put the folder in the app's private copy of AppData (`%LOCALAPPDATA%\Packages\OpenAI.Codex_...\LocalCache\Local\...`), where the other apps don't see it. So the installer makes the data folder first. Doctor's "running server" check reports that case too; the fix is in the [README's troubleshooting](../README.md#troubleshooting).
+
 | Variable | Value | Default |
 |---|---|---|
 | `AGENT_REVIEW_BRIDGE_CONFIG_DIR` | Folder of `config.json` and `rules.md` | [see above](#where-the-files-are) |
@@ -72,7 +85,6 @@ Restart the apps after changing one.
 | `AGENT_REVIEW_BRIDGE_AGENTAPI_BIN` | Path of the Antigravity App's `agentapi` | `agentapi` |
 | `AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR` | The Antigravity App's settings folder | `~/.gemini/config` |
 | `AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR` | Claude Desktop's session records | its standard folder |
-| `AGENT_REVIEW_BRIDGE_SIDE` | `claude`, `openai` or `antigravity`: the app a server started without `--side` works for | none; the installer passes `--side` |
 
 The bridge also follows the apps' and the system's own:
 
@@ -85,4 +97,4 @@ The bridge also follows the apps' and the system's own:
 | `XDG_CONFIG_HOME` (macOS, Linux) | Parent of the settings folder | `~/.config` |
 | `XDG_STATE_HOME` (Linux) | Parent of the data folder | `~/.local/state` |
 
-To log every hook run, for diagnosis, put an empty file named `debug-hooks` in the data folder; the log is `hooks.jsonl` there. Variables named `AGENT_REVIEW_BRIDGE_TEST_*` or `AGENT_REVIEW_BRIDGE_FAKE_*`, and `AGENT_REVIEW_BRIDGE_NO_SHORT_NAMES`, are for the project's tests only.
+To log every hook run, for diagnosis, put an empty file named `debug-hooks` in the data folder; the log is `hooks.jsonl` there. Each bridge server also writes `servers/<side>-<pid>.json` there when it starts (the folders and port it uses and the names of the variables it got, no values), which doctor reads. `AGENT_REVIEW_BRIDGE_SIDE` (`claude`, `openai` or `antigravity`) names the app a server started without `--side` works for; the installer passes `--side`, so it isn't needed. Variables named `AGENT_REVIEW_BRIDGE_TEST_*` or `AGENT_REVIEW_BRIDGE_FAKE_*`, and `AGENT_REVIEW_BRIDGE_NO_SHORT_NAMES`, are for the project's tests only.

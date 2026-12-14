@@ -67,7 +67,7 @@ To remove it: `node scripts/install.mjs --uninstall`, then restart the apps.
 At user level, so it covers every project:
 
 - Claude Code: adds the bridge's MCP server (`claude mcp add-json -s user`), adds its hooks to `~/.claude/settings.json`, and allows the bridge's own tools there without a permission prompt (a chat woken by the bridge can't wait for a click).
-- ChatGPT Desktop: adds the MCP server to `~/.codex/config.toml`, its tools approved by default for the same reason, and its hooks to `~/.codex/hooks.json`.
+- ChatGPT Desktop: adds the MCP server to `~/.codex/config.toml`, its tools approved by default for the same reason, with the names of the bridge's [environment variables](docs/configuration.md#environment-variables) for ChatGPT Desktop to pass on, and its hooks to `~/.codex/hooks.json`.
 - The Antigravity App, only with `--antigravity`: adds the bridge's plugin (its MCP server, hooks and a sidecar) under `~/.gemini/config/plugins/agent-review-bridge/` and enables it in the App's `config.json`. The headless Gemini reviewer needs no install.
 - The bridge's own settings: writes `config.json` with the defaults if there is none (see [Configuration](docs/configuration.md)). One that is there is left as it is, and uninstalling keeps it.
 - Before it edits `settings.json`, `config.toml` or `hooks.json`, it saves a copy next to each (`*.bak-<time>`). Your other settings and hooks stay as they are. The hooks point at this folder: re-run the installer if you move it.
@@ -276,6 +276,8 @@ Run `npm run doctor` first; it prints a fix for each problem it finds.
 - **Codex never reviews anything:** its hooks may be untrusted. Restart ChatGPT Desktop normally, with its window open, trust the hooks, and run `doctor`.
 - **"Claude session isn't listening":** open that Claude Code session in Claude Desktop, or resume it with the Claude Code CLI (`claude --resume <id>`, in the folder it started in); it picks up waiting messages when it starts.
 - **Nothing happens after an update:** re-run `node scripts/install.mjs` (with `--antigravity` if you use the App) and restart the apps. Then run `npm run doctor`. If it reports ChatGPT hooks as new or modified, review and trust the agent-review-bridge hooks in ChatGPT Desktop's hook settings, restart ChatGPT Desktop again, and re-run `doctor`.
+- **A variable you set for the bridge has no effect in ChatGPT Desktop:** restart ChatGPT Desktop and run `doctor`; its "variables" and "running server" lines say what that app's server gets (see [Environment variables](docs/configuration.md#environment-variables), with what to do on macOS).
+- **On Windows, ChatGPT Desktop keeps the bridge's data in its private copy of AppData:** `doctor`'s "running server" line says so. Quit ChatGPT Desktop, move that private folder aside, run `node scripts/install.mjs` (it makes the real folder), and open ChatGPT Desktop again.
 - **Gemini isn't found:** install the Antigravity CLI and sign in once, or set `AGENT_REVIEW_BRIDGE_AGY_BIN`; `doctor` shows which one is used.
 - **A Gemini chat in the App never answers:** run `node scripts/install.mjs --antigravity` and restart the App; `doctor` checks its plugin and sidecar.
 - **The installer can't find the Claude Code CLI:** it prints the `claude mcp add-json` command to run yourself, or set `AGENT_REVIEW_BRIDGE_CLAUDE_BIN` and run it again.
