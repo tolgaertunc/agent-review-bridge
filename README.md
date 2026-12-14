@@ -238,6 +238,8 @@ For a review the agent asks for, if the Claude reviewer hasn't picked up its req
 
 The same goes for the Antigravity App when a Gemini chat there should get a request; Gemini run through its CLI needs no app.
 
+When a review is sent, let the requesting turn end. ChatGPT Desktop queues permission notices and replies behind a running turn. The bridge marks permission notices with ❗❗❗ and tries to remove unchanged notices still queued when the answer arrives.
+
 Messages the bridge sends on its own don't ask. A message for a closed Claude session waits until you open it unless automatic reopening is enabled and Desktop can confirm the session. Auto mode's review of a turn waits while ChatGPT is closed and goes once it's open (or, with `"openClosedApps": "always"`, opens it). The bridge's other messages to Codex start ChatGPT Desktop with its wake link. With `"codexWake": "never"` (the Codex CLI), or `"auto"` where the bridge doesn't find ChatGPT Desktop (it then acts as `"never"`), none of this holds for Codex: ChatGPT Desktop is never asked about, opened or waited for (see [Compatibility](#compatibility)).
 
 ## Privacy and safety

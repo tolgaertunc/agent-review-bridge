@@ -874,6 +874,10 @@ class BrokerState {
     for (const m of this.s.messages)
       if (m.toEndpoint?.app === "openai" && (OPEN_SEND.has(m.dispatch?.state) || this.live.has(m.id))) busy.set(m.toEndpoint.id, [...(busy.get(m.toEndpoint.id) ?? []), m.id]);
     for (const m of this.s.messages) {
+      if (m.kind === "waiting" && m.obsolete) {
+        this.withdrawNotice(m);
+        continue;
+      }
       if (m.toEndpoint?.app !== "openai" || m.dropped) continue;
       const d = m.dispatch;
       // a send left behind by an owner that died mid-send (one this owner is
@@ -962,6 +966,9 @@ class BrokerState {
       deliverOnce(m.toEndpoint.id, inlineText(m), m.dispatch, { current, permissions, queueing: (set) => this.queueing(m, attempt, permissions, set) })
         .then(
           () => {
+            // If the answer raced queue/add, the original attempt is already
+            // dropped locally, but its notice may just have reached the queue.
+            if (m.obsolete && !this.retired && m.dispatch.attempt === attempt) return this.withdrawNotice(m, true);
             if (!current()) return;
             this.delivered(m);
             this.save();
@@ -3252,11 +3259,25 @@ class BrokerState {
     this.s.notes = this.s.notes.filter((n) => n.deliveredAt || n.key !== `${linkId}:waiting`);
   }
 
+  withdrawNotice(m, justQueued = false) {
+    if (m.kind !== "waiting" || (!justQueued && m.dispatch?.state !== "sent") || !m.dispatch.clientId || process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) return;
+    this.withdrawn ??= new WeakSet();
+    if (this.withdrawn.has(m)) return;
+    this.withdrawn.add(m);
+    import("./codex.mjs")
+      .then(({ removeQueuedNotice }) => removeQueuedNotice(m.toEndpoint.id, m.dispatch.clientId, inlineText(m)))
+      .catch((e) => logEvent({ op: "withdraw-notice", id: m.id, error: e.message }));
+  }
+
   // The answer to `id` is here: a notice that it waits for an approval, not
   // delivered yet, would only contradict it
   answered(id) {
     // (taken out of delivery too: one held for its chat's settings isn't tried again)
-    for (const w of this.s.messages) if (w.kind === "waiting" && w.about === id && !w.readAt) this.dropUndelivered(w, "answered");
+    for (const w of this.s.messages) {
+      if (w.kind !== "waiting" || w.about !== id) continue;
+      if (w.toEndpoint?.app === "openai") w.obsolete = true;
+      if (!w.readAt) this.dropUndelivered(w, "answered");
+    }
     this.dropUnheard((w) => w.about === id, "answered");
     this.dropWaitingNote(id); // the note form, for a plain message (keyed by its id)
   }

@@ -739,6 +739,22 @@ export function listQueue(threadId, opts) {
   return withServer(async (s) => (await s.rpc("thread/queue/list", { threadId })).data, opts);
 }
 
+// A queued approval notice can outlive the approval itself. Never touch a
+// different submission or a notice the user has edited in the queue.
+export async function removeNoticeOn(s, threadId, clientId, prompt) {
+  if (!clientId || !prompt) return;
+  const { data } = await s.rpc("thread/queue/list", { threadId });
+  const matches = data.filter((q) => q.clientUserMessageId === clientId);
+  if (matches.length !== 1) return;
+  const [{ id, input }] = matches;
+  if (!id || input?.length !== 1 || input[0].type !== "text" || input[0].text !== prompt || input[0].text_elements?.length) return;
+  await s.rpc("thread/queue/delete", { threadId, queuedSubmissionId: id });
+}
+
+export function removeQueuedNotice(threadId, clientId, prompt) {
+  return withServer((s) => removeNoticeOn(s, threadId, clientId, prompt), { deadlineMs: 5000 });
+}
+
 export function clearQueue(threadId, opts) {
   return withServer(async (s) => {
     const items = (await s.rpc("thread/queue/list", { threadId })).data;

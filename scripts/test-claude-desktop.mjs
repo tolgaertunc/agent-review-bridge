@@ -145,6 +145,7 @@ try {
     await tool("bridge_auto", { on: false });
     const one = await tool("bridge_review", review);
     assert.deepEqual(one.structuredContent.reviewer, endpoint);
+    assert.match(one.content[0].text, /End this turn now/);
     const mixed = await tool("bridge_review", { reviewer: "join", request: "Plan", kind: "plan", also: [named] });
     assert.deepEqual(mixed.structuredContent.group[1].advisor, endpoint);
   } finally {

@@ -134,7 +134,8 @@ export function inlineText(m) {
     unheard: `${m.about} hasn't reached its reviewer: ${m.id}`,
   }[m.kind] ?? `Message ${m.id}`;
   // a message through auto mode's pairing has no link
-  return [`${LABEL[m.from] ?? m.from.toUpperCase()}: ${title} (${m.linkId ? `link ${m.linkId}` : "auto mode"})`, m.text, `${AGENT_LINE} ${nextStep(m)}`].join("\n\n");
+  const alert = m.kind === "waiting" && m.toEndpoint?.app === "openai" ? "❗❗❗ " : "";
+  return [`${alert}${LABEL[m.from] ?? m.from.toUpperCase()}: ${title} (${m.linkId ? `link ${m.linkId}` : "auto mode"})`, m.text, `${AGENT_LINE} ${nextStep(m)}`].join("\n\n");
 }
 
 // What wakes a Claude session: the whole message too, plus where to read it

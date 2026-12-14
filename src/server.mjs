@@ -359,7 +359,7 @@ async function autoOf(endpoint) {
   return st.auto?.on ? st.auto : null;
 }
 
-const WAIT = "Wait for the answer, and don't change the files under the review's paths until it arrives.";
+const WAIT = "End this turn now after telling the user the review was sent. Do not poll or sleep: permission notices and results need a new turn. Leave the reviewed files unchanged until the answer arrives.";
 
 const OTHER_REVIEWERS =
   "For visible Claude Code use reviewer='claude' on macOS. It creates a Desktop chat (model e.g. haiku, effort for the seed only), or takes a Claude Code session UUID in thread_id. Desktop controls permissions. " +
