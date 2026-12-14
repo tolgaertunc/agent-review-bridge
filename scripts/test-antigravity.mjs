@@ -11,11 +11,14 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ports, sleep, until as untilKit } from "./testkit.mjs";
+
+const port = ports(import.meta.filename);
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-antigravity-"));
 Object.assign(process.env, {
   AGENT_REVIEW_BRIDGE_DIR: dir,
-  AGENT_REVIEW_BRIDGE_PORT: "7485",
+  AGENT_REVIEW_BRIDGE_PORT: port(0),
   AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"),
   AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1",
   AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1",
@@ -35,15 +38,8 @@ fs.writeFileSync(path.join(dir, "config", "rules.md"), "RULE-FROM-THE-USER\n");
 const { call, writeOutbox } = await import("../src/broker.mjs");
 const { bridgeMessages, mark, messageKey, transcriptOf, MCP_NAME, SIDECAR } = await import("../src/antigravity.mjs");
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const state = () => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
-async function until(fn, ms = 10_000, what = "") {
-  for (const end = Date.now() + ms; ; await sleep(50)) {
-    const v = fn();
-    if (v) return v;
-    if (Date.now() > end) throw new Error(`timed out waiting ${what}`);
-  }
-}
+const until = (fn, ms = 10_000, what = "") => untilKit(fn, ms, what);
 const about = (linkId, kinds = ["review-result", "failed"]) => state().messages.find((m) => m.linkId === linkId && kinds.includes(m.kind));
 const answerTo = (linkId) => until(() => about(linkId), 10_000, `for the answer to ${linkId}`);
 const request = (linkId) => state().messages.find((m) => m.linkId === linkId && m.kind === "review-request");
@@ -271,7 +267,7 @@ for (const several of [false, true]) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-antigravity-old-"));
   const run = (body) =>
     spawnSync(process.execPath, ["--input-type=module", "-e", `const b = await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)}); const fs = await import("node:fs"); ${body}; process.exit(0);`], {
-      env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: "7486", AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.02" },
+      env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(1), AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.02" },
       encoding: "utf8",
       timeout: 30_000,
     });

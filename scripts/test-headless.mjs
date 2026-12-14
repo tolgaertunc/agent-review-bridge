@@ -10,11 +10,14 @@ import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { ports, sleep, until as untilKit } from "./testkit.mjs";
+
+const port = ports(import.meta.filename);
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-headless-"));
 Object.assign(process.env, {
   AGENT_REVIEW_BRIDGE_DIR: dir,
-  AGENT_REVIEW_BRIDGE_PORT: "7483",
+  AGENT_REVIEW_BRIDGE_PORT: port(0),
   AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"),
   AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1",
   AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1",
@@ -29,20 +32,11 @@ fs.writeFileSync(path.join(dir, "config", "rules.md"), "RULE-FROM-THE-USER\n");
 const { call, nextStep } = await import("../src/broker.mjs");
 const { HEADLESS, pickModel } = await import("../src/headless.mjs");
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const state = () => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
 const runs = () => (fs.existsSync(path.join(dir, "fake-agy.log")) ? fs.readFileSync(path.join(dir, "fake-agy.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
 const will = (mode, more = {}) => fs.writeFileSync(path.join(dir, "fake-agy.json"), JSON.stringify(typeof mode === "string" ? { mode, ...more } : mode));
 const runDirs = () => fs.readdirSync(path.join(dir, "runs")).filter((n) => n !== "work");
-async function until(fn, ms = 15_000, what = "") {
-  const end = Date.now() + ms;
-  for (;;) {
-    const v = fn();
-    if (v) return v;
-    if (Date.now() > end) throw new Error(`timed out waiting ${what}`);
-    await sleep(50);
-  }
-}
+const until = (fn, ms = 15_000, what = "") => untilKit(fn, ms, what);
 const about = (linkId, kinds = ["review-result", "failed"]) => state().messages.find((m) => m.linkId === linkId && kinds.includes(m.kind));
 const answerTo = (linkId) => until(() => about(linkId), 15_000, `for the answer to ${linkId}`);
 let n = 0;
@@ -287,7 +281,7 @@ console.log("1c the cleanup: the headless reviewer's conversations are on record
 {
   const owner = (d, body, more = {}) =>
     spawnSync(process.execPath, ["--input-type=module", "-e", `const b = await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)}); const fs = await import("node:fs"); const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); ${body}; process.exit(0);`], {
-      env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: "7484", AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.02", ...more },
+      env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(1), AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.02", ...more },
       encoding: "utf8",
       timeout: 30_000,
     });

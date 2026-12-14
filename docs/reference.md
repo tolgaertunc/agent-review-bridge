@@ -133,7 +133,7 @@ The `autoReviews` setting is read when auto mode is turned on; a chat can switch
 npm test
 ```
 
-CI runs the same suite in two steps. Run `npm run test:core` for policy and adapter checks, or `npm run test:integration` for broker, hook and installation scenarios. Both use local fixtures and stand-ins for external apps.
+`scripts/run-tests.mjs` runs the test scripts at the same time, as many at once as the machine has cores, each with its own throwaway folders and broker ports (`scripts/testkit.mjs`), and prints each one's output when it ends. Run `npm run test:core` for policy and adapter checks, or `npm run test:integration` for broker, hook and installation scenarios. Both use local fixtures and stand-ins for external apps. `node scripts/run-tests.mjs smoke` runs one script with its parts; `--list` shows what would run. CI runs the suite on each OS in three shards (`--shard 1/3` and so on).
 
 | Test | Covers |
 |---|---|
@@ -143,9 +143,9 @@ CI runs the same suite in two steps. Run `npm run test:core` for policy and adap
 | `scripts/test-chats.mjs` | Reading chats: titles anywhere in a session, finding every chat by name, lists and their memory, paging, huge records, what is left out, attempts vs results, errors that aren't "nothing found". |
 | `scripts/test-chat-graph.mjs` | What a Claude session shows, against an oracle sharing no code with it: seeded random transcripts (rewinds, parallel calls, compactions, including ones whose history goes round or breaks, repeats, broken links) over many ways of cutting the pages, plus named cases, changes between pages, the tokenizer and the resource limits. |
 | `scripts/test-platform.mjs` | Finding the apps' bundled CLIs. |
-| `scripts/smoke.mjs` | End to end over MCP: two real server processes, the hooks, a throwaway git repo. |
-| `scripts/test-link.mjs` | Links, reviews and rounds, several reviewers and combined results, busy Claude sessions, hooks, rules, auto mode's approvals and end-of-turn check, auto mode reviewing every turn and its fix loop, advisor links from an earlier version, pruning, broker handover. |
-| `scripts/test-failure.mjs` | When no answer is coming: failed ChatGPT turns and the 6-hour watch, Claude's `StopFailure`, usage limits, time-limited app-server calls, auto mode's fresh start. |
+| `scripts/smoke.mjs`, `-2`, `-3` | End to end over MCP: two real server processes, the hooks, a throwaway git repo. |
+| `scripts/test-link.mjs`, `-2`, `-3` | Links, reviews and rounds, several reviewers and combined results, busy Claude sessions, hooks, rules, auto mode's approvals and end-of-turn check, auto mode reviewing every turn and its fix loop, advisor links from an earlier version, pruning, broker handover. |
+| `scripts/test-failure.mjs`, `-2` to `-6` | When no answer is coming: failed ChatGPT turns and the 6-hour watch, Claude's `StopFailure`, usage limits, time-limited app-server calls, auto mode's fresh start. |
 | `scripts/test-install.mjs` | Install, reinstall and uninstall against throwaway config folders. |
 | `scripts/test-doctor.mjs` | `doctor` on a missing install, untrusted Codex hooks, the rules file, the settings. |
 | `scripts/test-headless.mjs` | Gemini, Codex and Claude reviewers with CLI stand-ins: rounds in one conversation, no answer taken for an approval, with other reviewers, one run at a time, the broker's owner gone at any point, the MCP tools of both sides. |
