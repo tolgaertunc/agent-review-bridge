@@ -1,0 +1,63 @@
+// Preload only in the isolated test server. Keep real broker, hooks and lockf.
+import assert from "node:assert/strict";
+import child from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { syncBuiltinESMExports } from "node:module";
+import { promisify } from "node:util";
+
+const dir = process.env.AGENT_REVIEW_BRIDGE_DIR;
+const file = (...parts) => path.join(dir, ...parts);
+assert.ok(path.basename(dir).startsWith("agent-review-bridge-desktop-"));
+const log = (event) => fs.appendFileSync(file("events"), event + "\n");
+const write = (name, value) => fs.writeFileSync(name, JSON.stringify(value));
+const record = file("claude", "sessions", process.pid + ".json");
+const sync = child.execFileSync;
+child.execFileSync = (bin, args, opts) => {
+  if (bin === "/usr/bin/xcode-select") return dir;
+  if (bin !== "open") return sync(bin, args, opts);
+  const url = new URL(args.at(-1));
+  assert.equal(url.protocol, "claude:");
+  if (url.hostname === "resume") {
+    const sessionId = url.searchParams.get("session");
+    const hostSessionId = "local_" + crypto.randomUUID();
+    write(file("desktop", "account", "org", hostSessionId + ".json"), { sessionId: hostSessionId, cliSessionId: sessionId });
+    write(record, { pid: process.pid, entrypoint: "claude-desktop", sessionId, hostSessionId, status: "idle" });
+    fs.rmSync(file("closed"), { force: true });
+  }
+};
+const run = promisify(child.execFile);
+child.execFile = child.execFile.bind(child);
+child.execFile[promisify.custom] = async (bin, args, opts) => {
+  if (bin === "fixture-claude") {
+    log("seed");
+    assert.ok(args.includes("--safe-mode"));
+    if (fs.existsSync(file("timeout"))) throw Object.assign(new Error("timeout"), { killed: true });
+    assert.equal(opts.env.CLAUDE_CODE_MESSAGING_TOKEN, undefined);
+    assert.equal(opts.env.CLAUDE_CODE_CHILD_SESSION, undefined);
+    assert.equal(opts.env.CLAUDE_PROJECT_DIR, undefined);
+    const session_id = args[args.indexOf("--session-id") + 1];
+    return { stdout: "warning\n" + JSON.stringify({ type: "result", session_id }) };
+  }
+  if (bin !== "/usr/bin/swift") return run(bin, args, opts);
+  const [, action, prompt, mode] = args;
+  if (action === "--check") return { stdout: fs.existsSync(file("closed")) ? "closed" : "running" };
+  if (action === "--check-idle") {
+    if (fs.existsSync(file("typing"))) {
+      log("deferred");
+      throw Object.assign(new Error("typing"), { code: 75 });
+    }
+    return { stdout: "running" };
+  }
+  const { sessionId, hostSessionId } = JSON.parse(fs.readFileSync(record));
+  assert.equal(action, hostSessionId);
+  assert.match(prompt, /^Agent review bridge connection check /);
+  if (fs.existsSync(file("reject-draft"))) {
+    log("draft-" + mode);
+    throw new Error("draft present");
+  }
+  write(file("listeners", "claude-" + sessionId + ".json"), { pid: process.pid, beat: Date.now(), hostId: action });
+  log(mode);
+  return { stdout: "" };
+};
+syncBuiltinESMExports();

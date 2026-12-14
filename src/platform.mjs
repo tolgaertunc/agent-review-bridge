@@ -420,7 +420,7 @@ export function desktopHostState(sessionId, hostId) {
     }
     if (rec?.sessionId !== hostId) continue; // not a record of that id
     const moved = rec.enteredWorktree?.cliSessionId;
-    if (rec.cliSessionId === sessionId && (!moved || moved === sessionId)) return "match";
+    if (!rec.isArchived && rec.cliSessionId === sessionId && (!moved || moved === sessionId)) return "match";
     found = true;
   }
   return found ? "other" : "none";

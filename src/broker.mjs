@@ -19,6 +19,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { activateClaude, canCreateClaude, desktopProcess, SESSION } from "./claude-desktop.mjs";
 import { openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf } from "./platform.mjs";
 import { claudeTurnPaths, autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { chatHost, namedEndpoint, CLAUDE_WHERE } from "./client-capabilities.mjs";
@@ -146,7 +147,8 @@ const noTurnReviews = (e) => {
   if (refusal) throw new Error(refusal);
 };
 const onlyReviews = (e) => `the ${HEADLESS[e.app].name} reviewer only answers review requests, not messages: put it in the next round (bridge_review)`;
-function pidAlive(pid) {
+export function pidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -280,7 +282,10 @@ function logEvent(event) {
 function listenerAlive(endpoint) {
   try {
     const l = JSON.parse(fs.readFileSync(listenerFile(endpoint), "utf8"));
-    return Date.now() - l.beat < 30_000 ? l : null;
+    if (!Number.isFinite(l.beat) || Date.now() - l.beat >= 30_000) return null;
+    if (endpoint.app === "claude" && (l.hostId || l.parent) && !pidAlive(l.pid)) return null;
+    if (l.parent !== undefined && !pidAlive(l.parent)) return null;
+    return l;
   } catch {
     return null;
   }
@@ -1330,6 +1335,60 @@ class BrokerState {
   }
 
   // ----------------------------------------------------- no answer coming
+  // Includes replies and every-turn reviews, which have no foreground
+  // reach check. Never start a turn for a settled or withdrawn request.
+  recoverClaude(now) {
+    if (this.activatingClaude || now < this.nextClaudeAttempt) return;
+    for (const m of this.s.messages) {
+      const e = m.toEndpoint;
+      if (e?.app !== "claude" || m.readAt || m.wokenAt || m.dropped || m.settledAt || m.answeredAt || m.desktopAttempt || !SESSION.test(e.id) || now - m.ts < 5000) continue;
+      if (!["review-request", "review-result", "message", "failed"].includes(m.kind) || advisorLeftover(this.s, m)) continue;
+      if (m.kind === "review-request" && !this.s.links[m.linkId]?.active) continue;
+      if (m.kind === "message" && m.linkId && !this.s.links[m.linkId]?.active) continue;
+      if (m.channel && !this.paired(m.fromEndpoint, e)) continue;
+      if (listenerAlive(e) || this.busy(e)) continue;
+      const hostId = this.hostOf(e);
+      if (!hostId || !this.s.reviewerChats?.[`claude:${e.id}`] || !canCreateClaude()) continue;
+      const live = desktopProcess(e.id, hostId);
+      if (live ? live.status !== "idle" : readConfig().openClosedApps !== "always") continue;
+      // One probe per pending batch, even across broker takeovers.
+      const batch = pendingFor(this.s, e).filter((item) => !item.desktopAttempt);
+      if (!batch.includes(m)) continue;
+      this.activatingClaude = true;
+      const done = () => this.retired || !!listenerAlive(e) || !pendingFor(this.s, e).some((item) => batch.includes(item));
+      // Do not rewrite state while the keyboard or locked screen prevents a wake.
+      const claim = () => {
+        if (done()) return false;
+        for (const item of batch) item.desktopAttempt = now;
+        if (this.save() === true) return true;
+        for (const item of batch) delete item.desktopAttempt;
+        return false;
+      };
+      activateClaude(e.id, hostId, done, { background: true, claim, allowOpen: readConfig().openClosedApps === "always" })
+        .then(() => { this.claudeDelay = 0; })
+        .catch((err) => {
+          if (this.retired) return;
+          if (err.deferred) {
+            this.claudeDelay = Math.min(60_000, (this.claudeDelay || 2000) * 2);
+            this.nextClaudeAttempt = Date.now() + this.claudeDelay;
+            if (batch.some((item) => item.desktopAttempt === now)) {
+              for (const item of batch) if (item.desktopAttempt === now) delete item.desktopAttempt;
+              this.save();
+            }
+          } else if (!done() && (m.desktopAttempt === now || claim())) {
+            logEvent({ op: "claude-wake-failed", id: m.id, error: err.message });
+            const sender = m.fromEndpoint ?? this.s.links[m.linkId]?.primary;
+            if (sender && !sameEndpoint(sender, e)) {
+              this.note(sender, `${m.id}:desktop`, `Claude Desktop could not start delivery of ${m.id}. Open the chat and check its draft and permissions. The message is still pending.`);
+              this.save();
+            }
+          }
+        })
+        .finally(() => { this.activatingClaude = false; });
+      return;
+    }
+  }
+
   // A watched prompt's turn in its ChatGPT thread: checked early, then less
   // often, until it is settled or the deadline passes. The record lives in
   // state.json, so a new owner picks it up; a read never blocks the deadline,
@@ -1372,6 +1431,7 @@ class BrokerState {
       );
     }
     if (this.recoverGroups()) changed = true;
+    if (!this.retired && !this.unsaved && !this.pendingLeft) this.recoverClaude(now);
     for (const m of this.s.messages) {
       const link = this.s.links[m.linkId];
       const app = chatHost(m.toEndpoint?.app)?.listener;
@@ -2232,7 +2292,7 @@ class BrokerState {
       // if the bridge knows its Desktop id
       const hostId = this.hostOf(reviewer);
       try {
-        if (hostId) openUrl(claudeSessionUrl(hostId));
+        if (hostId && !(SESSION.test(reviewer.id) && canCreateClaude())) openUrl(claudeSessionUrl(hostId));
       } catch {
         // it gets the request when it is opened
       }
@@ -2917,6 +2977,8 @@ class BrokerState {
       for (const [key, e] of Object.entries(this.s.auto ?? {})) {
         const r = e?.on && reviewerOf(e);
         if (r && sameEndpoint(r, endpoint)) {
+          // A released Claude slot must never silently become a Codex thread.
+          if (r.app === "claude") e.joinReviewer = true;
           e.reviewer = null;
           this.bumpAuto(key);
           this.unpark(e); // set-aside turns wait for the next reviewer
@@ -2925,6 +2987,7 @@ class BrokerState {
         // one of its extra reviewers: the next review gets a new one in its place
         for (const x of (e?.on && e.extra) || [])
           if (sameEndpoint(x.endpoint, endpoint)) {
+            if (x.endpoint.app === "claude") x.joinReviewer = true;
             x.endpoint = null;
             this.bumpAuto(key);
             if (!released.includes(key)) released.push(key);
@@ -3475,7 +3538,7 @@ class BrokerState {
     // one from before an update: the App still runs the old version
     if (l && endpoint?.app === "antigravity" && (l.protocol ?? 0) < PROTOCOL) return { listening, old: true };
     // (in Antigravity the listener is there whenever the App is, busy or not)
-    return { listening, busy: !listening && endpoint?.app === "claude" && this.busy(endpoint), hostId: this.hostOf(endpoint), seen: endpoint ? (this.s.endpoints?.[autoKey(endpoint)]?.seen ?? null) : null };
+    return { listening, ...(endpoint?.app === "claude" && this.s.reviewerChats?.[`claude:${endpoint.id}`] && { created: true }), busy: !listening && endpoint?.app === "claude" && this.busy(endpoint), hostId: this.hostOf(endpoint), seen: endpoint ? (this.s.endpoints?.[autoKey(endpoint)]?.seen ?? null) : null };
   }
 
   // Still in a turn the bridge handed a message to (see BUSY_MS)

@@ -12,7 +12,8 @@ import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerFile, C
 import { readRules, MAX_RULES } from "../src/rules.mjs";
 import { readConfig, wakeHere, configFile, SETTINGS, valuesOf } from "../src/config.mjs";
 import { autoKey } from "../src/auto.mjs";
-import { IS_WIN, POWERSHELL, rulesFile, claudeConfigDir, codexHome, findClaudeCli, locateCodexCli, onPath, antigravityConfigDir, antigravityPlugin, desktopHostOf } from "../src/platform.mjs";
+import { checkDesktop } from "../src/claude-desktop.mjs";
+import { IS_MAC, IS_WIN, POWERSHELL, rulesFile, claudeConfigDir, codexHome, findClaudeCli, locateCodexCli, onPath, antigravityConfigDir, antigravityPlugin, desktopHostOf } from "../src/platform.mjs";
 import { PLUGIN, SIDECAR } from "../src/antigravity.mjs";
 import { HEADLESS, commandOf } from "../src/headless.mjs";
 
@@ -187,6 +188,13 @@ function runs(cmd, shell) {
 // ------------------------------------------------------------- Claude Code
 {
   const A = "Claude Code";
+  if (IS_MAC) {
+    try {
+      ok(A, "Desktop automation", "Swift and Accessibility available, Claude " + await checkDesktop());
+    } catch (e) {
+      warn(A, "Desktop automation", e.message, "Check Swift and macOS Accessibility for the host app or use reviewer='join'.");
+    }
+  }
   const cli = findClaudeCli();
   if (!cli) warn(A, "CLI", "not found; registration can't be checked", "Install Claude Code or set AGENT_REVIEW_BRIDGE_CLAUDE_BIN.");
   else {
@@ -235,6 +243,7 @@ function runs(cmd, shell) {
       fail(A, label, `matcher is ${JSON.stringify(group.matcher ?? "")}, not "${matcher}"`, REINSTALL);
       continue;
     }
+    if (rewake && !(h.timeout > 43200 && h.timeout * 1000 <= 2147483647)) warn(A, label + " timeout", "Listener timeout is outdated or invalid.", REINSTALL);
     if (rewake && !h.asyncRewake) {
       fail(A, label, "not asyncRewake, so it can't wake the session", REINSTALL);
       continue;

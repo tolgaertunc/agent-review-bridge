@@ -18,7 +18,7 @@
     "test:codex": "node scripts/test-codex.mjs",
     "test:chats": "node scripts/test-chats.mjs && node scripts/test-chat-graph.mjs",
     "test:core": "node scripts/test-review-policy.mjs && node scripts/test-git.mjs && node scripts/test-platform.mjs && node scripts/test-reviewers.mjs && node scripts/test-codex.mjs && node scripts/test-chats.mjs && node scripts/test-chat-graph.mjs",
-    "test:integration": "node scripts/test-config.mjs && node scripts/smoke.mjs && node scripts/test-link.mjs && node scripts/test-failure.mjs && node scripts/test-headless.mjs && node scripts/test-antigravity.mjs && node scripts/test-install.mjs && node scripts/test-doctor.mjs"
+    "test:integration": "node scripts/test-claude-desktop.mjs && node scripts/test-config.mjs && node scripts/smoke.mjs && node scripts/test-link.mjs && node scripts/test-failure.mjs && node scripts/test-headless.mjs && node scripts/test-antigravity.mjs && node scripts/test-install.mjs && node scripts/test-doctor.mjs"
   },
   "keywords": [
     "mcp",
