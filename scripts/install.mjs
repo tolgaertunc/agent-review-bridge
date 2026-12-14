@@ -91,7 +91,9 @@ const quick = (app, event) => ({
 });
 // Claude's listener: background, wakes the session (exit 2) when a message
 // for it arrives; re-armed on every Stop and SessionStart
-const claudeListener = { type: "command", command: hookCmd("claude", "listen"), asyncRewake: true, timeout: 12 * 3600 };
+// Largest whole seconds below the signed 32-bit millisecond timer limit.
+// A lost Desktop listener can also be restarted on demand.
+const claudeListener = { type: "command", command: hookCmd("claude", "listen"), asyncRewake: true, timeout: 2_147_483 };
 const CLAUDE_HOOKS = {
   Stop: [quick("claude", "stop"), claudeListener],
   // an API error (a usage limit) ended the turn: whoever waits is told

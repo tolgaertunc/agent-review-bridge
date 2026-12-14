@@ -110,7 +110,7 @@ function taken(conversation, answer, answerId, why) {
 }
 
 // The lines of a JSON-lines output that are JSON
-const jsonLines = (out) =>
+export const jsonLines = (out) =>
   out.split("\n").flatMap((line) => {
     try {
       return [JSON.parse(line)];
@@ -232,7 +232,7 @@ const CLAUDE_TOOLS = "Read,Grep,Glob";
 // 2.1.337), the output and thinking limits, its temp folder, and on Windows
 // Git Bash. (Names outside CLAUDE_CODE_*, TMPDIR and MAX_THINKING_TOKENS
 // among them, aren't left out at all.)
-const CLAUDE_USER_ENV = [
+export const CLAUDE_USER_ENV = [
   ...["CLAUDE_CODE_USE_", "CLAUDE_CODE_AWS_CHAIN_RESOLVE_TIMEOUT_MS", "CLAUDE_CODE_SKIP_AWS_CRED_CACHE"],
   ...["CLAUDE_CODE_SKIP_BEDROCK_AUTH", "CLAUDE_CODE_SKIP_VERTEX_AUTH", "CLAUDE_CODE_SKIP_FOUNDRY_AUTH", "CLAUDE_CODE_SKIP_MANTLE_AUTH"],
   ...["CLAUDE_CODE_SKIP_ANTHROPIC_AWS_AUTH", "CLAUDE_CODE_SKIP_ANTHROPIC_GOOGLE_CLOUD_AUTH"],
@@ -250,7 +250,7 @@ const CLAUDE_USER_ENV = [
 // is the same as off.
 const CLAUDE_NO_HISTORY = "CLAUDE_CODE_SKIP_PROMPT_HISTORY";
 const switchedOn = (v) => ["1", "true", "yes", "on"].includes(String(v ?? "").trim().toLowerCase());
-const historyOff = (name) =>
+export const historyOff = (name) =>
   switchedOn(process.env[CLAUDE_NO_HISTORY]) ? `${name} reviews need sessions they can resume, and ${CLAUDE_NO_HISTORY} (set in the bridge's environment) turns that off: Claude Code doesn't save the session then. The user has to unset it for the bridge (or set it to 0) to use Claude reviews.` : null;
 const CLAUDE_FLAGS = ["--safe-mode", "--strict-mcp-config", "--json-schema", "--permission-prompts", "--tools", "--allowedTools"];
 

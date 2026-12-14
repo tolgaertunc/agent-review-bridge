@@ -2,6 +2,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { withActivationLock, activateClaude, canCreateClaude, desktopChat, seedDirectory, seedClaude, SESSION } from "./claude-desktop.mjs";
 import { call } from "./broker.mjs";
 import { HEADLESS, headlessBin, pickModel } from "./headless.mjs";
 import { chatReviewers, namedEndpoint } from "./client-capabilities.mjs";
@@ -91,14 +92,55 @@ async function modelOf(h, bin, { model, effort }) {
   return picked.refused ? { refused: `${h.name}: ${picked.refused}` } : { slug: picked.slug };
 }
 
-// A new Gemini chat in the Antigravity App, read-only (see appchats.mjs), by
-// the App's sidecar: { endpoint } or { refused }. `slug` as makeNamed found it.
-export async function newAppChat({ slug, name, everyTurn }) {
+// Keep an imported or partially started session available for a retry by
+// the same requester and reviewer slot. Only hashes go into filenames.
+async function provisionClaude(options, owner, slot) {
+  const hash = crypto.createHash("sha256").update(JSON.stringify([owner.app, owner.id, slot, { ...options, allowOpen: undefined }])).digest("hex");
+  const pending = path.join(dataDir(), "pending-claude-" + hash);
+  return withActivationLock(async () => {
+    let endpoint;
+    if (fs.existsSync(pending)) {
+      const saved = JSON.parse(fs.readFileSync(pending, "utf8"));
+      if (Date.now() - saved.at < 30 * 60_000 && SESSION.test(saved.id)) {
+        endpoint = { app: "claude", id: saved.id, desktopCreated: true, model: options.model, effort: options.effort };
+      }
+    }
+    if (!endpoint) {
+      endpoint = await seedClaude(options, (id) => {
+        if (!id) return fs.rmSync(pending, { force: true });
+        const tmp = pending + ".tmp";
+        fs.writeFileSync(tmp, JSON.stringify({ id, at: Date.now() }), { mode: 0o600 });
+        fs.renameSync(tmp, pending);
+      });
+    }
+    try {
+      await call("reviewer_chat", { endpoint });
+      const host = desktopChat(endpoint.id);
+      const hostId = await activateClaude(endpoint.id, host, async () => (await call("reach", { endpoint })).listening, { importing: !host, allowOpen: options.allowOpen });
+      if (!(await call("host", { endpoint, hostId })).ok) throw new Error("Claude Desktop did not confirm its session.");
+      fs.unlinkSync(pending);
+      return { endpoint };
+    } catch (e) {
+      return { refused: `${e.message} Session ${endpoint.id} is reserved for a retry. Repeat the same request within 30 minutes.` };
+    }
+  }, "claude-creation.lock");
+}
+
+// A visible chat. Claude imports a CLI seed and keeps Desktop permissions.
+// Antigravity provisions its own read-only chat through the sidecar.
+export async function newAppChat({ owner, slot, reviewer, slug, name, everyTurn, cwd, model, effort, firstPath, allowOpen }) {
+  if (reviewer === "claude") {
+    try {
+      return await provisionClaude({ model, effort, name: threadName(name).replace(/\s+/g, " "), everyTurn, cwd: seedDirectory(cwd, firstPath), allowOpen }, owner, slot);
+    } catch (e) {
+      return { refused: e.message };
+    }
+  }
   const r = await askForChat({ model: slug, title: threadName(name).replace(/\s+/g, " "), everyTurn });
   return r.refused ? { refused: `No chat was made in the Antigravity App: ${r.refused}` } : { endpoint: { app: "antigravity", id: r.id, model: r.model ?? slug } };
 }
 
-// Where a reviewer can run (openai, antigravity and join: a chat; the others:
+// Where a reviewer can run (openai, claude, antigravity and join: a chat; the others:
 // run by the bridge)
 export const REVIEWERS = [...chatReviewers, ...Object.keys(HEADLESS)];
 
@@ -111,6 +153,23 @@ const THREAD_AND_RUN = "thread_id names a chat in an app; leave it out for a rev
 export async function makeNamed(named) {
   for (const x of named) {
     if (x.reviewer === "join" && x.thread_id) return { refused: "reviewer='join' takes the chat that joins with a code, thread_id names one; pass only one of them." };
+    if (x.reviewer === "claude") {
+      if (x.thread_id !== undefined) {
+        const endpoint = namedEndpoint("claude", x.thread_id);
+        if (!SESSION.test(endpoint?.id)) return { refused: "Use the Claude Code session UUID as thread_id." };
+        if (x.model || x.effort) return { refused: "An existing Claude chat keeps its own model and effort." };
+        const hostId = desktopChat(endpoint.id);
+        if (!hostId || !(await call("host", { endpoint, hostId })).ok) return { refused: "No matching local Claude Desktop chat." };
+        x.made = endpoint;
+      } else {
+        if (!canCreateClaude()) return { refused: "Creating a visible Claude reviewer requires Claude Desktop, Claude Code and Swift on macOS. Use reviewer='join' elsewhere." };
+        if (x.model != null && !/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(x.model)) return { refused: "Use a Claude model id or alias." };
+        const choice = HEADLESS["claude-code"].pick(x);
+        if (choice.refused) return choice;
+        x.slug = choice.model;
+      }
+      continue;
+    }
     if (x.reviewer === "antigravity") {
       if (!antigravityPlugin()) return { refused: NO_PLUGIN };
       if (!x.thread_id) {

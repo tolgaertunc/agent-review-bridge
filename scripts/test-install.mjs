@@ -49,6 +49,10 @@ assert.deepEqual(read(path.join(claudeDir, "settings.json")).permissions.allow, 
 assert.equal(claude.Stop.filter(ours).length, 2);
 assert.ok(claude.Stop.some((h) => h.command === "echo other"));
 assert.ok(claude.Stop.find((h) => h.command.includes("--event listen")).asyncRewake);
+for (const event of ["SessionStart", "Stop"]) {
+  const listener = claude[event].find((h) => h.command.includes("--event listen"));
+  assert.ok(listener.timeout > 43200 && listener.timeout * 1000 <= 2 ** 31 - 1);
+}
 assert.equal(claude.SessionStart.filter(ours).length, 2, "the listener and the auto mode rules");
 assert.ok(claude.SessionStart.some((h) => h.command.includes("--event start") && !h.asyncRewake));
 assert.ok(claude.CwdChanged.some((h) => h.command.includes("--event cwd")));
