@@ -6,9 +6,9 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { codexInMacApps, surfaceFrom, desktopHostState, desktopHostOf, commandOf, runnable, foundAbove } from "../src/platform.mjs";
+import { codexInMacApps, surfaceFrom, desktopHostState, desktopHostOf, commandOf, runnable, foundAbove, processInfo } from "../src/platform.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-platform-"));
 const touch = (...parts) => {
@@ -239,6 +239,24 @@ try {
       assert.throws(() => foundAbove(path.join(link, "data", "runs"), ["AGENTS.md"]), /link whose target isn't there/);
       console.log("platform 6 found upward from the nearest folder there; a link whose target is gone throws");
     } else console.log("platform 6 found upward from the nearest folder there (links can't be made here: that part skipped)");
+  }
+
+  // 7 a process's start (see processInfo): the same each time it's looked up,
+  // another for a process started later (ps's lstart: over a second later),
+  // none for a process that's gone
+  {
+    await new Promise((r) => setTimeout(r, 1100));
+    const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60000)"], { stdio: "ignore" });
+    try {
+      const [a, b, mine] = await Promise.all([processInfo(child.pid), processInfo(child.pid), processInfo(process.pid)]);
+      assert.ok(typeof a?.start === "string" && a.start, JSON.stringify(a));
+      assert.equal(a.start, b.start);
+      assert.ok(mine.start && mine.start !== a.start, `${mine.start} / ${a.start}`);
+    } finally {
+      child.kill();
+    }
+    assert.equal(await processInfo(spawnSync(process.execPath, ["-e", ""]).pid), null);
+    console.log("platform 7 a process's start: the same each time, another for a later process, none once gone");
   }
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

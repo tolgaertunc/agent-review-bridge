@@ -22,6 +22,7 @@ import {
   SERVER_ENV,
   samePath,
   pidAlive,
+  processInfo,
   serverRecords,
   storePrivateCopies,
   claudeConfigDir,
@@ -316,61 +317,93 @@ function runs(cmd, shell) {
     }
   }
 
-  // The bridge's variables ChatGPT Desktop passes to the server it starts
-  // (with nothing of its own user's environment otherwise): by name
-  // (env_vars, which install.mjs writes) or set in the server's env table.
-  // One set here and not passed makes the two apps' servers disagree.
+  // Where ChatGPT Desktop gets the bridge's variables from, for its servers
+  // and its hooks alike
+  const APP_ENV = "`launchctl setenv` on macOS, as an app opened from the Dock gets no shell variables; your user environment variables on Windows";
+  // The bridge's variables config.toml has ChatGPT Desktop forward to the
+  // server it starts (with nothing of its own user's environment otherwise):
+  // by name (env_vars, which install.mjs writes). What a running server got
+  // is checked below, from its record. One set in the server's env table
+  // reaches that server only: Codex runs the bridge's hooks with its own
+  // environment, so they would use another data folder, say.
   if (entry) {
     const t = entry.transport ?? {};
     const byName = (t.env_vars ?? []).map((v) => (typeof v === "string" ? v : v?.name));
-    const passed = new Set([...byName, ...Object.keys(t.env ?? {})]);
+    const inTable = SERVER_ENV.filter((k) => Object.hasOwn(t.env ?? {}, k));
+    const passed = new Set([...byName, ...inTable]);
     const missing = SERVER_ENV.filter((k) => !passed.has(k));
     const setHere = missing.filter((k) => process.env[k] !== undefined);
-    if (setHere.length)
+    const V = "variables configured";
+    if (inTable.length)
       fail(
         A,
-        "variables",
-        `${setHere.join(", ")} set here, but ChatGPT Desktop doesn't pass ${setHere.length > 1 ? "them" : "it"} to the bridge`,
-        "Run `node scripts/install.mjs` from this checkout (Codex then passes the bridge's variables by name), or add them to the server's env table in config.toml; then restart ChatGPT Desktop.",
+        V,
+        `${inTable.join(", ")} set only for the bridge's server in config.toml: ChatGPT Desktop doesn't pass that table to the bridge's hooks`,
+        `Set ${inTable.length > 1 ? "them" : "it"} in ChatGPT Desktop's environment instead (${APP_ENV}), remove the table from config.toml, then restart ChatGPT Desktop.`,
       );
-    else if (missing.length) warn(A, "variables", `none of them set here, but the install is out of date: ChatGPT Desktop wouldn't pass ${missing.join(", ")}`, REINSTALL);
-    else ok(A, "variables", `all ${SERVER_ENV.length} passed to the bridge`);
+    else if (setHere.length)
+      fail(
+        A,
+        V,
+        `${setHere.join(", ")} set here, but config.toml doesn't forward ${setHere.length > 1 ? "them" : "it"} to the bridge`,
+        "Run `node scripts/install.mjs` from this checkout (Codex then passes the bridge's variables by name), then restart ChatGPT Desktop.",
+      );
+    else if (missing.length) warn(A, V, `none of them set here, but the install is out of date: config.toml wouldn't forward ${missing.join(", ")}`, REINSTALL);
+    else ok(A, V, `all ${SERVER_ENV.length} forwarded by config.toml`);
   }
 
   // What the running ChatGPT Desktop server resolved, from its own record
   // (see writeServerRecord): the broker can't tell, since it refuses a server
   // with another data folder. Looked for in this data folder, in the one a
-  // server started without the user's variables uses, and in the Store
-  // app's private copies of both: a record found there says the usual path
-  // (as the server sees it), so where it was found decides. Only the newest
-  // live record counts, wherever it is; and a copy that is this data folder
-  // itself (the variable names it) is no other folder.
+  // server started without the user's variables uses, in the one the
+  // server's env table names (absolute only), and in the Store app's private
+  // copies of them: a record found there says the usual path (as the server
+  // sees it), so where it was found decides; and a copy that is one of those
+  // folders itself (the variable names it) is no other folder.
+  // A record counts while its process runs and is the one that wrote it (the
+  // same start: a pid can be reused). The newest one ChatGPT Desktop started
+  // is checked, wherever it is; a Codex CLI's isn't looked at; one whose
+  // process or app isn't known (still being looked up, or a server before
+  // this version) is only said, never taken for ChatGPT Desktop's.
   if (block) {
     const here = { dataDir: path.resolve(DATA_DIR), configDir: path.resolve(configDir()), port: PORT };
-    const dirs = samePath(here.dataDir, path.resolve(defaultDataDir())) ? [DATA_DIR] : [DATA_DIR, defaultDataDir()];
+    const named = entry?.transport?.env?.AGENT_REVIEW_BRIDGE_DIR;
+    const dirs = [DATA_DIR, defaultDataDir(), ...(typeof named === "string" && path.isAbsolute(named) ? [named] : [])].filter((d, i, all) => all.findIndex((e) => samePath(path.resolve(e), path.resolve(d))) === i);
     const copies = dirs.flatMap(storePrivateCopies).filter((c) => !dirs.some((d) => samePath(path.resolve(d), c)));
-    const live = [...dirs.map((dir) => ({ dir })), ...copies.map((dir) => ({ dir, copy: true }))]
+    const records = [...dirs.map((dir) => ({ dir })), ...copies.map((dir) => ({ dir, copy: true }))]
       .flatMap(({ dir, copy }) => serverRecords(dir, "openai").map((r) => ({ ...r, copy: copy && dir })))
-      .filter((r) => pidAlive(r.pid))
-      .sort((a, b) => b.startedAt - a.startedAt)[0];
+      .filter((r) => pidAlive(r.pid));
+    // each one's process now: the one that wrote it (true), another one with
+    // its pid (false), or not known (null)
+    const starts = await Promise.all(records.map((r) => (r.processStart ? processInfo(r.pid).then((p) => p?.start ?? null) : null)));
+    records.forEach((r, i) => (r.same = starts[i] ? starts[i] === r.processStart : null));
+    const live = records.filter((r) => r.same !== false).sort((a, b) => b.startedAt - a.startedAt);
+    const app = live.find((r) => r.same && r.surface === "app");
+    const unsure = live.filter((r) => !r.same || !["app", "cli"].includes(r.surface));
+    const unsureDetail = `${unsure.length > 1 ? "servers were" : "a server was"} found (pid ${unsure.map((r) => r.pid).join(", ")}), but whether ChatGPT Desktop started ${unsure.length > 1 ? "them" : "it"} isn't known`;
+    const UNSURE_FIX = "A server that just started is still being looked up: check again in a few seconds. If this stays, restart ChatGPT Desktop.";
     const FIELDS = { dataDir: "data folder", configDir: "settings folder", port: "port" };
-    const differ = live ? Object.keys(FIELDS).filter((k) => (k === "port" ? live.port !== here.port : !samePath(live[k], here[k]))) : [];
-    if (!live) warn(A, "running server", "no running ChatGPT Desktop bridge server could be checked (none running, or started before this version)", "Open or restart ChatGPT Desktop, then check again.");
-    else if (live.copy)
+    const differ = app ? Object.keys(FIELDS).filter((k) => (k === "port" ? app.port !== here.port : !samePath(app[k], here[k]))) : [];
+    // (names only: a record holds no value)
+    const lacking = app ? SERVER_ENV.filter((k) => process.env[k] !== undefined && !app.envNames?.includes(k)) : [];
+    if (!app && unsure.length) warn(A, "running server", unsureDetail, UNSURE_FIX);
+    else if (!app) warn(A, "running server", "no running ChatGPT Desktop bridge server could be checked (none running, or started before this version)", "Open or restart ChatGPT Desktop, then check again.");
+    else if (app.copy)
       fail(
         A,
         "running server",
-        `pid ${live.pid} keeps the bridge's data in ${live.copy}: ChatGPT Desktop (a Windows Store app) keeps it in its private copy of AppData, separate from the bridge's data folder ${here.dataDir}, so the apps don't share state`,
+        `pid ${app.pid} keeps the bridge's data in ${app.copy}: ChatGPT Desktop (a Windows Store app) keeps it in its private copy of AppData, separate from the bridge's data folder ${here.dataDir}, so the apps don't share state`,
         "Quit ChatGPT Desktop, move that private folder aside, run `node scripts/install.mjs` (it creates the real data folder), then open ChatGPT Desktop again.",
       );
-    else if (differ.length)
+    else if (differ.length || lacking.length)
       fail(
         A,
         "running server",
-        `pid ${live.pid} uses ${differ.map((k) => `${FIELDS[k]} ${live[k]}, here ${here[k]}`).join("; ")}`,
-        "Restart ChatGPT Desktop after changing the bridge's variables. If it still differs, they aren't in its environment: run `node scripts/install.mjs` (Codex then passes them by name), or set them in the server's env table in config.toml (on macOS an app opened from the Dock gets no shell variables: `launchctl setenv`).",
+        `pid ${app.pid} ${[...(differ.length ? [`uses ${differ.map((k) => `${FIELDS[k]} ${app[k]}, here ${here[k]}`).join("; ")}`] : []), ...(lacking.length ? [`didn't get ${lacking.join(", ")} (set here)`] : [])].join("; ")}`,
+        `Restart ChatGPT Desktop after changing the bridge's variables. If it still differs, they aren't in its environment: run \`node scripts/install.mjs\` (Codex then passes them by name), and set them where ChatGPT Desktop gets them (${APP_ENV}); then restart it.`,
       );
-    else ok(A, "running server", `pid ${live.pid}: same data folder, settings folder and port`);
+    else ok(A, "running server", `pid ${app.pid}: same data folder, settings folder, port and variables`);
+    if (app && unsure.length) warn(A, "other servers", unsureDetail, UNSURE_FIX);
   }
 
   // hooks: as Codex sees them, including trust (a changed or new hook is

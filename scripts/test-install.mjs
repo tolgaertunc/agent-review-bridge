@@ -39,7 +39,7 @@ const configDir = path.join(root, "config", "agent-review-bridge");
 // the bridge's data folder: not there yet, so the install has to make it
 const bridgeData = path.join(root, "bridge-data", "agent-review-bridge");
 const env = { ...process.env, CLAUDE_CONFIG_DIR: claudeDir, CODEX_HOME: codexDir, AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR: appDir, AGENT_REVIEW_BRIDGE_CONFIG_DIR: configDir, AGENT_REVIEW_BRIDGE_DIR: bridgeData };
-const install = (...a) => execFileSync(process.execPath, [path.resolve(import.meta.dirname, "install.mjs"), ...a], { env, encoding: "utf8" });
+const install = (...a) => execFileSync(process.execPath, [path.resolve(import.meta.dirname, "install.mjs"), ...a], { env, encoding: "utf8", stdio: "pipe" });
 const read = (f) => JSON.parse(fs.readFileSync(f, "utf8"));
 const ours = (h) => h.command.includes("hook.mjs");
 const flat = (cfg) => Object.fromEntries(Object.entries(cfg.hooks ?? {}).map(([e, gs]) => [e, gs.flatMap((g) => g.hooks)]));
@@ -229,7 +229,7 @@ console.log("old unmarked Codex registration replaced without a duplicate table"
   const got = uninstalled.split("\n");
   const notes = got.flatMap((l, i) => (/^# \[\s*mcp_servers/.test(got[i + 1]) ? [i] : []));
   assert.equal(notes.length, 2, "one note per table");
-  assert.ok(notes.every((i) => got[i].startsWith("# agent-review-bridge ")), got[notes[0]]);
+  assert.ok(notes.every((i) => got[i].startsWith("# Disabled while agent-review-bridge is uninstalled.")), got[notes[0]]);
   assert.deepEqual(
     got.filter((_, i) => !notes.includes(i)),
     mine.map((l, i) => (theirs(i) ? `#${l ? " " : ""}${l}` : l)),
@@ -248,6 +248,74 @@ console.log("old unmarked Codex registration replaced without a duplicate table"
   assert.equal(now(), uninstalled);
   if (codex) assert.deepEqual(servers(), others);
   console.log(`the user's own tables of the server: kept on install, commented out on uninstall${codex ? "; Codex loads every step" : ""}`);
+
+  // A key spelled with a TOML escape (the file has agent\u005freview_bridge)
+  // is the server's all the same. An env table is kept, with a warning: its
+  // variables reach the server only, not the hooks.
+  fs.writeFileSync(file, 'model = "x"\n\n[mcp_servers."agent\\u005freview_bridge".env]\nAGENT_REVIEW_BRIDGE_PORT = "7458"\n');
+  assert.match(install(), /^Warning: .*env table of the bridge's server.*not its hooks/m);
+  if (codex) assert.deepEqual(codexSees("get", "agent_review_bridge").transport.env, { AGENT_REVIEW_BRIDGE_PORT: "7458" });
+  install("--uninstall");
+  assert.match(now(), /^# \[mcp_servers\."agent\\u005freview_bridge"\.env\]$/m);
+  if (codex) assert.deepEqual(servers(), [], "Codex loads the file after an uninstall");
+  assert.doesNotMatch(install(), /Warning/, "not for a table left as comments");
+  if (codex) assert.deepEqual(servers(), ["agent_review_bridge"]);
+  console.log(`a key with a TOML escape: kept, warned about, commented out on uninstall${codex ? "; Codex loads every step" : ""}`);
+
+  // An older install's table of the server with variables in it, which the
+  // install would drop with the table: install, reinstall and uninstall each
+  // stop, change nothing in any app, and name the line
+  fs.writeFileSync(file, 'model = "x"\n');
+  install();
+  const block = now().slice(now().indexOf("# >>> agent-review-bridge"));
+  const claudeSettings = path.join(claudeDir, "settings.json");
+  // install (a reinstall where the file has the block) and uninstall stop on
+  // the env setting at the line given, changing nothing
+  const stops = (text, line) => {
+    for (const args of [[], ["--uninstall"]]) {
+      fs.writeFileSync(file, text);
+      const claudeBefore = fs.readFileSync(claudeSettings, "utf8");
+      const err = (() => {
+        try {
+          install(...args);
+        } catch (e) {
+          return e;
+        }
+      })();
+      assert.ok(err?.status, `install ${args} must stop for:\n${text}`);
+      assert.match(err.stderr, new RegExp(`^Stopped, nothing changed: .* on line ${line}, `, "m"));
+      assert.equal(now(), text, "config.toml is left byte for byte");
+      assert.equal(fs.readFileSync(claudeSettings, "utf8"), claudeBefore, "and no other app is changed");
+    }
+  };
+  for (const setting of ['env = { AGENT_REVIEW_BRIDGE_PORT = "7458" }', 'env.AGENT_REVIEW_BRIDGE_PORT = "7458"']) {
+    const legacy = `model = "x"\n\n[mcp_servers.agent_review_bridge]\ncommand = "old-node"\n${setting}\n`;
+    // before the first install, then installed
+    for (const text of [legacy, `${legacy}\n${block}`]) stops(text, 5);
+  }
+
+  // The block's begin marker as text in another server's multi-line string:
+  // no block starts there, so an older table after it still stops the
+  // install, and with a real block a reinstall keeps the string as it is
+  const marked = `model = "x"\n\n[mcp_servers.other]\ncommand = "keep"\n\n[mcp_servers.other.env]\nNOTE = """\n${block.split("\n")[0]}\n"""\n`;
+  const note = () => (codex ? codexSees("get", "other").transport.env.NOTE : null);
+  const legacy = `${marked}\n[mcp_servers.agent_review_bridge]\ncommand = "old-node"\nenv.AGENT_REVIEW_BRIDGE_PORT = "7458"\n`;
+  fs.writeFileSync(file, legacy);
+  const noted = note();
+  if (codex) assert.deepEqual(servers(), ["agent_review_bridge", "other"], "Codex loads the starting file");
+  for (const text of [legacy, `${legacy}\n${block}`]) stops(text, 13);
+  fs.writeFileSync(file, `${marked}\n${block}`);
+  const blocks = () => now().match(/^\[mcp_servers\.agent_review_bridge\]$/gm)?.length ?? 0;
+  install();
+  install();
+  assert.ok(now().startsWith(marked), "the string with the marker is kept");
+  assert.equal(blocks(), 1, "one managed block");
+  if (codex) assert.equal(note(), noted);
+  install("--uninstall");
+  assert.equal(now(), marked);
+  if (codex) assert.deepEqual(servers(), ["other"]);
+  fs.writeFileSync(file, 'model = "x"\n');
+  console.log("an older install's table with env = {...} or env.NAME = ...: install, reinstall and uninstall stop, nothing changed, a marker in a string included");
 }
 
 // Windows volume without 8.3 names: the PowerShell call-operator form is

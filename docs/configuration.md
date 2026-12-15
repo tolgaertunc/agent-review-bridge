@@ -61,15 +61,9 @@ Restart the apps after changing one.
 
 - **ChatGPT Desktop** gives the bridge only the variables its entry in `~/.codex/config.toml` names. The installer names every one in the tables below there (`env_vars`): by name, so their values come from ChatGPT Desktop's own environment and none is written into the file. An install from before this needs `node scripts/install.mjs` again.
 - **Restart ChatGPT Desktop** after setting or changing one: it passes on the environment it started with.
-- **On macOS,** an app opened from the Dock or Finder doesn't get the variables your shell profile sets. Set them with `launchctl setenv NAME value` (until the next login), then restart the app. Or give them values in an env table of the server's entry, in `~/.codex/config.toml` outside the installer's marked block:
-
-  ```toml
-  [mcp_servers.agent_review_bridge.env]
-  AGENT_REVIEW_BRIDGE_DIR = "/path/to/folder"
-  ```
-
-  The installer keeps that table. Uninstalling turns it into comments, values included (Codex refuses the file with it and no server), and a later install leaves it so.
-- **Then run `npm run doctor`.** Its "variables" line says whether ChatGPT Desktop passes each one set; "running server" compares the data folder, settings folder and port of the server ChatGPT Desktop started with your environment. If they differ, restart ChatGPT Desktop.
+- **On macOS,** an app opened from the Dock or Finder doesn't get the variables your shell profile sets. Set them with `launchctl setenv NAME value` (until the next login), then restart the app.
+- **Not in an env table of `config.toml`** (`[mcp_servers.agent_review_bridge.env]`): ChatGPT Desktop passes that table to the bridge's server only, not to its hooks, so the two would use different settings (a different data folder, say). The installer warns about one, and stops on an older install's `env = {...}` or `env.NAME = ...` lines in the server's table, naming them.
+- **Then run `npm run doctor`.** Its "variables configured" line says whether `config.toml` forwards each one; "running server" compares the data folder, settings folder, port and variable names of the server ChatGPT Desktop started with your environment. If they differ, restart ChatGPT Desktop.
 - **On Windows,** ChatGPT Desktop is a Store app. If the bridge's data folder doesn't exist yet when its server first runs, Windows can put the folder in the app's private copy of AppData (`%LOCALAPPDATA%\Packages\OpenAI.Codex_...\LocalCache\Local\...`), where the other apps don't see it. So the installer makes the data folder first. Doctor's "running server" check reports that case too; the fix is in the [README's troubleshooting](../README.md#troubleshooting).
 
 | Variable | Value | Default |
