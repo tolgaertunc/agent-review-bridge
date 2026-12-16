@@ -129,23 +129,28 @@ export function updateServerRecord(file, fields) {
 }
 // The records in a data folder (of one side, or all), each with its file.
 // Only a server's own: named <side>-<pid>.json for a side a server takes,
-// holding that pid, a start time and a data folder. Anything else there is
-// neither read nor removed.
+// holding that pid, a start time, absolute folders, port and variable names.
+// Leave incomplete records, links and unrelated files alone.
 const RECORD_NAME = new RegExp(`^(${hostNames.join("|")})-(\\d+)\\.json$`);
 export function serverRecords(dir, side = null) {
   let names = [];
   try {
-    names = fs.readdirSync(serverRecordsDir(dir));
+    names = fs.readdirSync(serverRecordsDir(dir), { withFileTypes: true });
   } catch {
     // none yet
   }
-  return names.flatMap((n) => {
+  return names.flatMap((entry) => {
+    if (!entry.isFile()) return [];
+    const n = entry.name;
     const m = RECORD_NAME.exec(n);
     if (!m || (side && m[1] !== side)) return [];
     const file = path.join(serverRecordsDir(dir), n);
     try {
       const r = JSON.parse(fs.readFileSync(file, "utf8"));
-      return Number.isInteger(r?.pid) && String(r.pid) === m[2] && Number.isFinite(r.startedAt) && typeof r.dataDir === "string" ? [{ ...r, file }] : [];
+      if (!Number.isSafeInteger(r?.pid) || r.pid <= 0 || String(r.pid) !== m[2] || !Number.isFinite(r.startedAt) || r.startedAt <= 0) return [];
+      if (![r.dataDir, r.configDir].every((p) => typeof p === "string" && path.isAbsolute(p))) return [];
+      if (!Number.isInteger(r.port) || r.port < 1 || r.port > 65535 || !Array.isArray(r.envNames) || !r.envNames.every((k) => typeof k === "string")) return [];
+      return [{ ...r, file }];
     } catch {
       return [];
     }

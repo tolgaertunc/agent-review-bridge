@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
-import { findCodexCli, findClaudeCli, SERVER_ENV, samePath, processInfo } from "../src/platform.mjs";
+import { findCodexCli, findClaudeCli, commandOf, SERVER_ENV, samePath, processInfo } from "../src/platform.mjs";
 import { SETTINGS, DEFAULTS } from "../src/config.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-doctor-"));
@@ -139,7 +139,18 @@ console.log(`doctor 1 nothing installed: ${d.report.fails} problems reported, ex
 // present but untrusted in this fresh CODEX_HOME, which doctor must flag
 execFileSync(process.execPath, [path.resolve(import.meta.dirname, "install.mjs")], { env, stdio: "ignore" });
 d = doctor();
-for (const n of [...(claudeCli ? ["MCP server"] : []), "tool permission", "Stop hook (stop)", "Stop hook (listen)", "StopFailure hook (stopfail)", "SessionStart hook (listen)", "SessionStart hook (start)", "UserPromptSubmit hook (prompt)", "CwdChanged hook (cwd)", "PostToolUse hook (cwd)", "Notification hook (permission)"])
+if (claudeCli) {
+  const row = d.get("Claude Code", "MCP server");
+  const out = execFileSync(...commandOf(claudeCli, ["mcp", "get", "agent-review-bridge"]), { env, encoding: "utf8", timeout: 60_000 });
+  if (/Not checked \(folder not trusted/i.test(out)) {
+    assert.equal(row.status, "warn", row.detail);
+    assert.match(row.detail, /skipped the connection check/);
+  } else {
+    assert.match(out, /Connected/i);
+    assert.equal(row.status, "ok", row.detail);
+  }
+}
+for (const n of ["tool permission", "Stop hook (stop)", "Stop hook (listen)", "StopFailure hook (stopfail)", "SessionStart hook (listen)", "SessionStart hook (start)", "UserPromptSubmit hook (prompt)", "CwdChanged hook (cwd)", "PostToolUse hook (cwd)", "Notification hook (permission)"])
   assert.equal(d.get("Claude Code", n).status, "ok", `Claude Code ${n}: ${d.get("Claude Code", n).detail}`);
 assert.equal(d.get("ChatGPT Desktop", "MCP server").status, "ok");
 assert.equal(d.get("ChatGPT Desktop", "tool approval").status, "ok");
@@ -283,7 +294,7 @@ const answerAs = (transport) => fs.writeFileSync(standIn, `process.stdout.write(
     assert.ok(!fs.readFileSync(recordOf(dataDir, "openai", same.pid), "utf8").includes(fs.readFileSync(path.join(dataDir, "token"), "utf8").trim()), "no token");
     row = running();
     assert.equal(row.status, "ok", row.detail);
-    assert.equal(row.detail, `pid ${same.pid}: same data folder, settings folder, port and variables`);
+    assert.equal(row.detail, `pid ${same.pid}: same data folder, settings folder, port and expected variable names`);
     // a newer one started without AGENT_REVIEW_BRIDGE_DIR (as ChatGPT Desktop
     // does without env_vars): another data folder, so another token, and the
     // broker refuses its calls (403), its server-start report too. Its record
@@ -310,6 +321,13 @@ const answerAs = (transport) => fs.writeFileSync(standIn, `process.stdout.write(
     assert.match(both.row.detail, new RegExp(`^pid ${wrong.pid} uses data folder`));
     assert.equal(both.others, undefined, "a CLI's server isn't reported");
     await kill(cli);
+    // A new healthy Desktop process must not mask the broken one either.
+    const newer = startServer("openai");
+    await settled(dataDir, "openai", newer.pid);
+    row = running();
+    assert.equal(row.status, "fail", row.detail);
+    assert.match(row.detail, new RegExp(`^pid ${wrong.pid} uses data folder`));
+    await kill(newer);
     // a record whose process is gone, newer still (and another port): not checked
     const dead = spawnSync(process.execPath, ["-e", ""]).pid;
     fs.writeFileSync(recordOf(otherDir, "openai", dead), JSON.stringify({ pid: dead, startedAt: Date.now() + 60_000, dataDir: otherDir, configDir: otherDir, port: 1, envNames: [] }));
@@ -345,7 +363,8 @@ const answerAs = (transport) => fs.writeFileSync(standIn, `process.stdout.write(
       "worker-1.json": { pid: dead, startedAt: 1, dataDir: otherDir },
       [`claude-${gone2}.json`]: { pid: dead, startedAt: 1, dataDir: otherDir },
       [`openai-${gone2}.json`]: { pid: gone2, startedAt: "1", dataDir: otherDir },
-      [`antigravity-${gone2}.json`]: { pid: gone2, startedAt: 1 },
+      [`antigravity-${gone2}.json`]: { pid: gone2, startedAt: 1, dataDir: otherDir },
+      [`claude-${dead}.json`]: { ...rec, pid: dead, envNames: {} },
     };
     for (const [n, r] of Object.entries(foreign)) fs.writeFileSync(path.join(otherDir, "servers", n), JSON.stringify(r));
     const next = startServer("claude", ["AGENT_REVIEW_BRIDGE_DIR"]);

@@ -229,7 +229,7 @@ console.log("old unmarked Codex registration replaced without a duplicate table"
   const got = uninstalled.split("\n");
   const notes = got.flatMap((l, i) => (/^# \[\s*mcp_servers/.test(got[i + 1]) ? [i] : []));
   assert.equal(notes.length, 2, "one note per table");
-  assert.ok(notes.every((i) => got[i].startsWith("# Disabled while agent-review-bridge is uninstalled.")), got[notes[0]]);
+  assert.ok(notes.every((i) => got[i].startsWith("# Disabled during agent-review-bridge uninstall.")), got[notes[0]]);
   assert.deepEqual(
     got.filter((_, i) => !notes.includes(i)),
     mine.map((l, i) => (theirs(i) ? `#${l ? " " : ""}${l}` : l)),
@@ -292,7 +292,20 @@ console.log("old unmarked Codex registration replaced without a duplicate table"
     const legacy = `model = "x"\n\n[mcp_servers.agent_review_bridge]\ncommand = "old-node"\n${setting}\n`;
     // before the first install, then installed
     for (const text of [legacy, `${legacy}\n${block}`]) stops(text, 5);
+    const managed = block.replace("# <<<", `${setting}\n# <<<`);
+    stops(managed, managed.split("\n").indexOf(setting) + 1);
+    if (codex) assert.equal(codexSees("get", "agent_review_bridge").transport.env.AGENT_REVIEW_BRIDGE_PORT, "7458");
   }
+
+  // A subtable added before the closing marker survives replacement too.
+  const inside = '[mcp_servers.agent_review_bridge.env]\nAGENT_REVIEW_BRIDGE_PORT = "7458"';
+  fs.writeFileSync(file, block.replace("# <<<", `${inside}\n# <<<`));
+  assert.match(install(), /Warning: .*env table/);
+  assert.ok(now().includes(inside));
+  if (codex) assert.equal(codexSees("get", "agent_review_bridge").transport.env.AGENT_REVIEW_BRIDGE_PORT, "7458");
+  install("--uninstall");
+  assert.match(now(), /^# AGENT_REVIEW_BRIDGE_PORT = "7458"$/m);
+  if (codex) assert.deepEqual(servers(), []);
 
   // The block's begin marker as text in another server's multi-line string:
   // no block starts there, so an older table after it still stops the

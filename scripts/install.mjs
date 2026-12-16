@@ -188,10 +188,9 @@ const below = (t) => (codexToml.table.every((k, i) => t.keys[i] === k) ? t.keys.
 const serverOnly = "reach only the bridge's server, not its hooks. Set them in ChatGPT Desktop's environment instead (macOS: `launchctl setenv NAME value`; Windows: your user environment variables)";
 // The managed block's lines, with the blank lines before it: from a begin
 // marker to an end marker, each outside any value (in a multi-line string
-// a marker is text). Then an older install's table of the server, outside
-// the block, with variables in it (env = {...} or env.NAME = ...): its
-// section replaces the table, and they would go with it. Stop, nothing
-// changed, and say which lines they are.
+// a marker is text). Keep user tables even if added inside the
+// markers. Inline and dotted env settings in the server table would be
+// lost when replacing it, so stop before changing either app.
 {
   const { file, begin, end, table, lines: all } = codexToml;
   const { tables, clean } = tomlTables(all);
@@ -205,12 +204,19 @@ const serverOnly = "reach only the bridge's server, not its hooks. Set them in C
       from = -1;
     }
   });
+  for (const t of tables) {
+    if (!managed[t.start] || below(t) === 0) continue;
+    for (let i = t.start; i < t.end && managed[i]; i++) {
+      if (clean[i] && all[i].trim() === end) break;
+      managed[i] = false;
+    }
+  }
   const KEY = new RegExp(String.raw`^\s*(${TOML_KEY})\s*[.=]`);
   const env = tables
-    .filter((t) => below(t) === 0 && !managed[t.start])
+    .filter((t) => below(t) === 0)
     .flatMap((t) => all.slice(t.start + 1, t.end).flatMap((l, k) => (clean[t.start + 1 + k] && tomlKey(KEY.exec(l)?.[1] ?? "") === "env" ? [t.start + 2 + k] : [])));
   if (env.length) {
-    console.error(`Stopped, nothing changed: ${file} sets variables of the bridge's server on line${env.length > 1 ? "s" : ""} ${env.join(", ")}, in a [${table.join(".")}] table of an older install, which the installer replaces. Variables there ${serverOnly}. Delete those lines, then run this again.`);
+    console.error(`Stopped, nothing changed: ${file} sets variables of the bridge's server on line${env.length > 1 ? "s" : ""} ${env.join(", ")}, in a [${table.join(".")}] table that the installer replaces. Variables there ${serverOnly}. Delete those lines, then run this again.`);
     process.exit(1);
   }
 }
@@ -304,7 +310,7 @@ console.log(`${uninstall ? "removed" : "set"} the /${CLEANUP} command (Claude Co
       let last = t.end;
       while (last > t.start + 1 && clean[last - 1] && /^(#.*)?$/.test(lines[last - 1].trim())) last--;
       for (let i = t.start; i < last; i++) lines[i] = `#${lines[i].trim() ? " " : ""}${lines[i]}`;
-      lines.splice(t.start, 0, "# Disabled while agent-review-bridge is uninstalled. Uncomment after reinstalling to restore these overrides.");
+      lines.splice(t.start, 0, "# Disabled during agent-review-bridge uninstall. Uncomment after reinstalling to restore these overrides.");
     }
   let text = lines.join("\n");
   if (!uninstall) {
