@@ -71,11 +71,14 @@ const ordinal = (n) => ["first", "second", "third", "fourth", "fifth"][n - 1] ??
 export const NO_GROUP_EVERY_TURN = "several reviewers work with the reviews you ask for at the moments that matter, not in auto mode reviewing every turn";
 
 // What a later round checks, in its heading
+const DISAGREEMENT = "Answer each point the requester disagrees with: accept it or hold, and say why. ";
 export const LATER_ROUND =
-  "Answer each point the requester disagrees with: accept it or hold, and say why. Check that the open blocking items are fixed and what the fixes touched; judge new or substantially changed parts as usual, and reopen parts you accepted only on serious new evidence. " +
+  DISAGREEMENT +
+  "Check that the open blocking items are fixed and what the fixes touched; judge new or substantially changed parts as usual, and reopen parts you accepted only on serious new evidence. " +
   "Once the blocking items are closed, approve, listing what's left in should_fix and nits.";
 export const LATER_ROUND_GROUP =
-  "Answer each point the requester disagrees with: accept it or hold, and say why. Check that the earlier blocking items (yours and the other reviewers') are fixed and that the fixes broke nothing; judge new or substantially changed parts as usual, " +
+  DISAGREEMENT +
+  "Check that the earlier blocking items (yours and the other reviewers') are fixed and that the fixes broke nothing; judge new or substantially changed parts as usual, " +
   "and reopen parts accepted earlier only on serious new evidence. Once they are closed, approve, listing what's left in should_fix and nits.";
 
 // Heads an approval that answers an earlier [CHANGES REQUESTED] (auto mode

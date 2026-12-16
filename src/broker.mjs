@@ -2843,7 +2843,7 @@ class BrokerState {
       const id = "L" + ++this.s.linkSeq;
       l.continuedBy = id;
       const heading = retry
-        ? `Retry of round ${round} of review ${this.firstRound(l).id}: your previous attempt (${l.id}) got no answer.${round > 1 ? ` ${LATER_ROUND_GROUP}` : ""}`
+        ? `Retry of round ${round} of review ${this.firstRound(l).id}: your previous attempt (${l.id}) got no answer.${round > 1 || prev.groupDecision === "changes_requested" ? ` ${LATER_ROUND_GROUP}` : ""}`
         : `Round ${round} of review ${l.id} (it has ${n} reviewers, and is approved only once all approve; the requester changed the work since the last round). ${LATER_ROUND_GROUP}`;
       const link = { id, mode: "review", name: l.name ?? null, active: true, createdAt: Date.now(), primary, advisor: l.advisor, advisories: [], round, roundOf: l.id };
       if (prev.plan) link.plan = true;

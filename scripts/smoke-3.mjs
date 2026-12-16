@@ -113,7 +113,7 @@ const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, 
     assert.deepEqual(again.paths, [repo]);
     assert.match(again.body, /This turn's own changes, from its start to its end/);
     const overview = again.body.split("Where the changes are:")[1];
-    assert.doesNotMatch(overview, /^\?\?.*\.claude[\\/]worktrees/m, "the nested worktree is not a new file in the parent diff");
+    assert.doesNotMatch(overview.split("Show the changes:")[0], /\.claude[\\/]worktrees/m, "the nested worktree is not a new file in the parent diff");
     const command = overview.match(/```sh\n(.+)\n```/)[1];
     const full = runPosix(command);
     assert.match(full, /approved dirty edit in A/);

@@ -779,8 +779,8 @@ let r;
   assert.match(nextStep(resultOf(d.id)), /third round in a row: don't ask for another round/);
   // A failed turn keeps that reviewer's round, even if the other reviewer answered.
   const R3 = { app: "claude", id: "claude-group-retry" };
-  const retryAfterFailure = async (group) => {
-    await say(R1, group.id, "approved");
+  const retryAfterFailure = async (group, decision = "approved") => {
+    await say(R1, group.id, decision);
     await call("receive", { side: "claude", endpoint: R3 });
     await call("turn_failed", { endpoint: R3, at: Date.now(), error: "overloaded" });
     assert.equal(state().links[group.group[1].id].decision, "failed");
@@ -799,6 +799,14 @@ let r;
   assert.match(secondText, /Check that the earlier blocking items \(yours and the other reviewers'\) are fixed/);
   await say(R1, second.id, "approved");
   await say(R3, second.group[1].id, "approved");
+  const mixed = await call("link_create", { primary: P, advisor: R1, request: "Review.", also: [{ advisor: R3 }] });
+  const again = await retryAfterFailure(mixed, "changes_requested");
+  const mixedText = requestOf(again.group[1].id).text;
+  assert.match(mixedText, /^Retry of round 1 /);
+  assert.equal(mixedText.match(/Answer each point/g)?.length, 1);
+  assert.match(mixedText, /Check that the earlier blocking items \(yours and the other reviewers'\) are fixed/);
+  await say(R1, again.id, "approved");
+  await say(R3, again.group[1].id, "approved");
   console.log("50 several reviewers: the group's rejections count; no answer and its retry don't stop it early");
 }
 
