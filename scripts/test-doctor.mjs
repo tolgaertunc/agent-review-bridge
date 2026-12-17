@@ -11,8 +11,12 @@ import { findCodexCli, findClaudeCli, commandOf, SERVER_ENV, samePath, processIn
 import { SETTINGS, DEFAULTS } from "../src/config.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-doctor-"));
+// None of the bridge's variables from this shell (one set here would change
+// what the checks below expect), but where its CLIs are: doctor must find the
+// same ones as this test. Windows names are case-insensitive.
+const fromShell = new Set(SERVER_ENV.filter((k) => !k.endsWith("_BIN")).map((k) => k.toLowerCase()));
 const env = {
-  ...process.env,
+  ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !fromShell.has(k.toLowerCase()))),
   CLAUDE_CONFIG_DIR: path.join(root, "claude"),
   CODEX_HOME: path.join(root, "codex"),
   AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR: path.join(root, "antigravity"),

@@ -13,7 +13,6 @@
 import { z } from "zod";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { call, keepOwner, HOST_ID, chatName, CLAUDE_WHERE, claudeDirectories, claudeProjectDir } from "./broker.mjs";
@@ -33,7 +32,7 @@ import { madeIn, isMade } from "./appchats.mjs";
 import { lastPrompt, isRecorded, CLEANUP_COMMAND } from "./made.mjs";
 import { listCleanup, runCleanup, KINDS_OF, LABEL } from "./cleanup.mjs";
 import { sameEndpoint, REVIEWER_BRIEF, EVERY_TURN_BRIEF } from "./common.mjs";
-import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, serverIdentity, writeServerRecord, updateServerRecord } from "./platform.mjs";
+import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, serverIdentity, writeServerRecord, updateServerRecord, removeServerRecord } from "./platform.mjs";
 import * as rc from "./readchat.mjs";
 import { lookupClaude, readClaudePage, findClaude, claudeStartFolder } from "./chats.mjs";
 import { resumeCommand, USER_TERMINAL } from "./shell.mjs";
@@ -1211,7 +1210,7 @@ const serverInfo = {
 // process when it ends on its own; the next server removes it otherwise.
 try {
   const record = writeServerRecord(SIDE, IDENTITY ? "pending" : "unknown");
-  process.on("exit", () => fs.rmSync(record, { force: true }));
+  process.on("exit", () => removeServerRecord(record));
   IDENTITY?.then(({ surface, start }) => updateServerRecord(record, { surface, processStart: start })).catch((e) => console.error(`[agent-review-bridge] can't update this server's record: ${e.message}`));
 } catch (e) {
   console.error(`[agent-review-bridge] can't write this server's record: ${e.message}`);

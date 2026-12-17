@@ -117,11 +117,21 @@ export function writeServerRecord(side, surface) {
   const dir = serverRecordsDir(dataDir());
   fs.mkdirSync(dir, { recursive: true });
   // (records of servers no longer running go)
-  for (const r of serverRecords(dataDir())) if (!pidAlive(r.pid)) fs.rmSync(r.file, { force: true });
+  for (const r of serverRecords(dataDir())) if (!pidAlive(r.pid)) removeServerRecord(r.file);
   const file = path.join(dir, `${side}-${process.pid}.json`);
   const record = { pid: process.pid, startedAt: Date.now(), surface, dataDir: path.resolve(dataDir()), configDir: path.resolve(configDir()), port: bridgePort(), envNames: SERVER_ENV.filter((k) => process.env[k] !== undefined) };
   fs.writeFileSync(file, JSON.stringify(record));
   return file;
+}
+// Removes a server's record if it can: one that can't go now (on Windows,
+// another process has it open) is left for the next server, and never stops
+// this one from writing its own or from exiting.
+export function removeServerRecord(file) {
+  try {
+    fs.rmSync(file, { force: true });
+  } catch {
+    // left for the next server
+  }
 }
 // Adds fields to a server's record (throws if it is gone)
 export function updateServerRecord(file, fields) {
