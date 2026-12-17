@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { MAX_DIFF, MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
 import { AUTO_REVIEWER, EVERY_TURN_ROLE } from "./auto.mjs";
-import { pathInfo, usableBase, reviewSummary, pathCommand, pathDiff, fullChanges, fingerprint, REVIEW_SHELLS } from "./git.mjs";
+import { pathInfo, usableBase, reviewSummary, pathCommand, pathDiff, fullChanges, fingerprint, REVIEW_STATUS, REVIEW_SHELLS } from "./git.mjs";
 
 // A command as the request shows it: one sh block, or on Windows one block
 // per shell the reviewer may run it in (labeled), from build(shell)
@@ -28,8 +28,8 @@ export const PLAN_GUIDE =
 
 // A review asked for with bridge_review: the requester's text, and where the
 // reviewer finds the changes itself. Nothing is pasted unless asked
-// (include_diff): per path, a short status and stat and the command that
-// shows the changes. In auto mode a path is compared from the commit it was
+// (include_diff): per path, its new files and the command that shows the
+// changes. In auto mode a path is compared from the commit it was
 // last approved on (or entered on), and its content at this moment is
 // recorded, so an approval covers exactly what was asked about.
 // (`each`: the next round of a review with several reviewers: one text per
@@ -128,7 +128,7 @@ const turnPaths = (tracked, folder) => (Object.keys(tracked).length ? Object.key
 // One request, whoever asks: the request, the reviewer's role, the earlier
 // answer of a round, the turn's own changes (auto mode's review of a turn),
 // then where the changes are. It has to fit one message: pasted diffs go
-// first, then the file lists; scope lines, commands, roles and the earlier
+// first, then the lists of new files; scope lines, commands, roles and the earlier
 // answer are never cut. If it still doesn't fit, it is refused.
 // Removes a request's patch files; one that can't be removed now (in use, on
 // Windows) is left to the broker's sweep (see dropPatches), so a cleanup
@@ -189,16 +189,19 @@ function turnChanges({ summary, command, gone }) {
   );
 }
 
-// Where the reviewer finds the changes: per path, its scope, file list and
+// Where the reviewer finds the changes: per path, its scope, new files and
 // command (and pasted diff, if asked for)
 function whereText(sections, { focus = [], lists, diffs, intro }) {
   if (!sections.length) return null;
   return (
-    "Where the changes are: read them yourself with the commands below, from these paths only. Run each command whole (the file lists can be cut short). " +
+    "Where the changes are: read them yourself with the commands below, from these paths only. Run each command whole. " +
     "Don't open secret files (.env*, keys, certificates, credentials); they're left out on purpose. " +
     `${intro}\n\n` +
-    (focus.length ? `Focus on ${focus.join(", ")}; the rest of the folder's changes are listed too, since an approval covers them.\n\n` : "") +
-    (lists ? "" : "(The file lists are left out to fit one message; the commands show everything.)\n\n") +
+    (focus.length ? `Focus on ${focus.join(", ")}. Approval also covers the rest of the folder's changes.\n\n` : "") +
+    (lists ? "" : "(The lists of new files are left out to fit one message.)\n\n") +
+    (sections.some((x) => x.command)
+      ? `Check the current new files too, even if none are listed: before each diff below, run it with diff, its options and the commit replaced by ${REVIEW_STATUS} (same git -C folder, everything from -- on). Read any new file the diff doesn't show directly.\n\n`
+      : "") +
     sections.map((x) => [x.head, lists && x.list, x.how, x.command, x.patch, diffs && x.diff].filter(Boolean).join("\n")).join("\n\n")
   );
 }
@@ -292,8 +295,8 @@ export function describePath(p, { auto, includeDiff, diffRoom, afterRead, patch,
   return {
     section: {
       head: `${info.path} (git: ${scope})`,
-      list: "```text\n" + (summary.status || "(no uncommitted changes)") + (summary.stat ? `\n\n${summary.stat}` : "") + "\n```",
-      how: "Show the changes (new files, marked ?? in the status, aren't in it: read them directly; run git status --short with the same paths to list them):",
+      list: summary.newFiles && "```text\n" + summary.newFiles + "\n```",
+      how: "Show the changes:",
       command: commandBlocks((sh) => pathCommand(info, base, sh, summary.spec)),
       patch: patch && `A reviewer that can't run git reads the same changes, whole, in this file (every changed or new file at its top, then the patch): ${patch}`,
       diff: includeDiff && "The changes as text:\n```diff\n" + pathDiff(info, base, diffRoom, summary.spec) + "\n```",

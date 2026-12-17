@@ -12,7 +12,7 @@ import { smokeKit } from "./smoke-kit.mjs";
 
 const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, textOf, sleep, runHook, deliveredTo, receiveUntil, turnEnded, claude, openai, done, SESSION, THREAD, REVIEWER, asGpt } = await smokeKit(import.meta.filename);
 
-// 5f. one message per request: with many paths the file lists go first,
+// 5f. one message per request: with many paths the lists of new files can be dropped,
 // never a scope line or a command; past that the request is refused
 {
   const many = (n) =>
@@ -27,7 +27,8 @@ const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, 
   await call(claude, "bridge_review", { reviewer: "openai", thread_id: "gpt-many", paths: nine, request: "Nine folders." });
   const big = await deliveredTo("gpt-many", /Nine folders\./);
   assert.ok(big.length < 40_000, `fits one message (${big.length})`);
-  assert.match(big, /The file lists are left out to fit one message/);
+  assert.match(big, /The lists of new files are left out to fit one message/);
+  assert.match(big, /status --porcelain=v1 --untracked-files=all \(same git -C folder, everything from -- on\)/);
   // git gives the real path (long names on Windows), with forward slashes there too
   const gitPath = (d) => fs.realpathSync.native(d).split(path.sep).join("/");
   for (const d of nine) assert.ok(big.includes(`-C '${gitPath(d)}' diff`), `command for ${d}`);

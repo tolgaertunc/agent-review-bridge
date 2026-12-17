@@ -12,8 +12,7 @@ export const MAX_DIFF = 20_000;
 export const REVIEWER_ROLE =
   "As the reviewer: read-only, don't change the project. Answer once with bridge_advise: changes_requested only for must-fix items in blocking (if this were approved as it is, " +
   "what concrete harm would follow, or which explicit requirement would be unmet?); real problems not worth another round go in should_fix, minor points in nits, and neither blocks approval. " +
-  "Unsure between blocking and should_fix? should_fix, unless the harm would be serious. If the requester disagrees with a finding, accept or hold it and say why. " +
-  "In a later round, check that the open blocking items are fixed and what the fixes touched, judge new or substantially changed parts as usual, and reopen parts you accepted only on serious new evidence. " +
+  "Unsure between blocking and should_fix? should_fix, unless the harm would be serious. " +
   "If you can't see your earlier findings or the request, say so instead of guessing. Then write the text bridge_advise returns as your reply.";
 
 // How reviewers decide, so fix loops end
