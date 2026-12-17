@@ -12,7 +12,28 @@ import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerFile, C
 import { readRules, MAX_RULES } from "../src/rules.mjs";
 import { readConfig, wakeHere, configFile, SETTINGS, valuesOf } from "../src/config.mjs";
 import { autoKey } from "../src/auto.mjs";
-import { IS_WIN, POWERSHELL, rulesFile, claudeConfigDir, codexHome, findClaudeCli, locateCodexCli, onPath, antigravityConfigDir, antigravityPlugin, desktopHostOf } from "../src/platform.mjs";
+import {
+  IS_WIN,
+  POWERSHELL,
+  rulesFile,
+  configDir,
+  defaultDataDir,
+  bridgePort,
+  SERVER_ENV,
+  samePath,
+  pidAlive,
+  processInfo,
+  serverRecords,
+  storePrivateCopies,
+  claudeConfigDir,
+  codexHome,
+  findClaudeCli,
+  locateCodexCli,
+  onPath,
+  antigravityConfigDir,
+  antigravityPlugin,
+  desktopHostOf,
+} from "../src/platform.mjs";
 import { PLUGIN, SIDECAR } from "../src/antigravity.mjs";
 import { HEADLESS, commandOf } from "../src/headless.mjs";
 
@@ -20,7 +41,7 @@ const asJson = process.argv.includes("--json");
 const root = path.resolve(import.meta.dirname, "..");
 const SERVER = path.join(root, "src", "server.mjs");
 const HOOK = path.join(root, "src", "hook.mjs");
-const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
+const PORT = bridgePort();
 
 const results = [];
 const add = (area, name, status, detail, fix) => results.push({ area, name, status, detail, ...(fix && { fix }) });
@@ -198,6 +219,8 @@ function runs(cmd, shell) {
     }
     if (!/Scope: User/i.test(out)) fail(A, "MCP server", "not registered in user scope", REINSTALL);
     else if (!out.includes(SERVER)) fail(A, "MCP server", "registered, but for another checkout", REINSTALL);
+    else if (/^\s*Status:.*Not checked \(folder not trusted/im.test(out))
+      warn(A, "MCP server", "registered, but Claude skipped the connection check because this folder is not trusted", "Run doctor from a folder you trust in Claude Code.");
     else if (!/Connected/i.test(out)) fail(A, "MCP server", "registered, but doesn't start", "Run `node src/server.mjs --side claude` to see the error.");
     else ok(A, "MCP server", "user scope, connected");
   }
@@ -279,14 +302,112 @@ function runs(cmd, shell) {
       ? ok(A, "tool approval", "approve")
       : warn(A, "tool approval", "bridge tools will ask for approval", "A woken thread can't wait for a click. " + REINSTALL);
   }
+  // the server's entry as codex reads it
+  let entry = null;
   if (cli && block) {
     try {
       const [cmd, args] = commandOf(cli, ["mcp", "get", "agent_review_bridge", "--json"]);
-      execFileSync(cmd, args, { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] });
+      const out = execFileSync(cmd, args, { encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] });
       ok(A, "config", "codex accepts config.toml");
+      try {
+        entry = JSON.parse(out);
+      } catch {
+        // a codex that doesn't answer in JSON: what it passes isn't checked
+      }
     } catch (e) {
       fail(A, "config", String(e.stderr || e.message).trim().split("\n").slice(-2).join(" "), "Fix the error in config.toml (a backup sits next to it).");
     }
+  }
+
+  // Where ChatGPT Desktop gets the bridge's variables from, for its servers
+  // and its hooks alike
+  const APP_ENV = "`launchctl setenv` on macOS, as an app opened from the Dock gets no shell variables; your user environment variables on Windows";
+  // The bridge's variables config.toml has ChatGPT Desktop forward to the
+  // server it starts (with nothing of its own user's environment otherwise):
+  // by name (env_vars, which install.mjs writes). What a running server got
+  // is checked below, from its record. One set in the server's env table
+  // reaches that server only: Codex runs the bridge's hooks with its own
+  // environment, so they would use another data folder, say.
+  if (entry) {
+    const t = entry.transport ?? {};
+    const byName = (t.env_vars ?? []).map((v) => (typeof v === "string" ? v : v?.name));
+    const inTable = SERVER_ENV.filter((k) => Object.hasOwn(t.env ?? {}, k));
+    const passed = new Set([...byName, ...inTable]);
+    const missing = SERVER_ENV.filter((k) => !passed.has(k));
+    const setHere = missing.filter((k) => process.env[k] !== undefined);
+    const V = "variables configured";
+    if (inTable.length)
+      fail(
+        A,
+        V,
+        `${inTable.join(", ")} set only for the bridge's server in config.toml: ChatGPT Desktop doesn't pass that table to the bridge's hooks`,
+        `Set ${inTable.length > 1 ? "them" : "it"} in ChatGPT Desktop's environment instead (${APP_ENV}), remove the table from config.toml, then restart ChatGPT Desktop.`,
+      );
+    else if (setHere.length)
+      fail(
+        A,
+        V,
+        `${setHere.join(", ")} set here, but config.toml doesn't forward ${setHere.length > 1 ? "them" : "it"} to the bridge`,
+        "Run `node scripts/install.mjs` from this checkout (Codex then passes the bridge's variables by name), then restart ChatGPT Desktop.",
+      );
+    else if (missing.length) warn(A, V, `none of them set here, but the install is out of date: config.toml wouldn't forward ${missing.join(", ")}`, REINSTALL);
+    else ok(A, V, `all ${SERVER_ENV.length} forwarded by config.toml`);
+  }
+
+  // What the running ChatGPT Desktop server resolved, from its own record
+  // (see writeServerRecord): the broker can't tell, since it refuses a server
+  // with another data folder. Looked for in this data folder, in the one a
+  // server started without the user's variables uses, in the one the
+  // server's env table names (absolute only), and in the Store app's private
+  // copies of them: a record found there says the usual path (as the server
+  // sees it), so where it was found decides; and a copy that is one of those
+  // folders itself (the variable names it) is no other folder.
+  // A record counts while its process runs and is the one that wrote it (the
+  // same start: a pid can be reused). Check every Desktop process, using
+  // its newest record when copies exist. Ignore CLI processes. One whose
+  // process or app isn't known (still being looked up, or a server before
+  // this version) is only said, never taken for ChatGPT Desktop's.
+  if (block) {
+    const here = { dataDir: path.resolve(DATA_DIR), configDir: path.resolve(configDir()), port: PORT };
+    const named = entry?.transport?.env?.AGENT_REVIEW_BRIDGE_DIR;
+    const dirs = [DATA_DIR, defaultDataDir(), ...(typeof named === "string" && path.isAbsolute(named) ? [named] : [])].filter((d, i, all) => all.findIndex((e) => samePath(path.resolve(e), path.resolve(d))) === i);
+    const copies = dirs.flatMap(storePrivateCopies).filter((c) => !dirs.some((d) => samePath(path.resolve(d), c)));
+    const records = [...dirs.map((dir) => ({ dir })), ...copies.map((dir) => ({ dir, copy: true }))]
+      .flatMap(({ dir, copy }) => serverRecords(dir, "openai").map((r) => ({ ...r, copy: copy && dir })))
+      .filter((r) => pidAlive(r.pid));
+    // each one's process now: the one that wrote it (true), another one with
+    // its pid (false), or not known (null)
+    const starts = await Promise.all(records.map((r) => (r.processStart ? processInfo(r.pid).then((p) => p?.start ?? null) : null)));
+    records.forEach((r, i) => (r.same = starts[i] ? starts[i] === r.processStart : null));
+    const live = records.filter((r) => r.same !== false).sort((a, b) => b.startedAt - a.startedAt);
+    const verified = new Map();
+    for (const r of live) if (r.same && !verified.has(r.pid)) verified.set(r.pid, r);
+    const apps = [...verified.values()].filter((r) => r.surface === "app");
+    const unsure = live.filter((r) => !r.same || !["app", "cli"].includes(r.surface));
+    const unsureDetail = `${unsure.length > 1 ? "servers were" : "a server was"} found (pid ${unsure.map((r) => r.pid).join(", ")}), but whether ChatGPT Desktop started ${unsure.length > 1 ? "them" : "it"} isn't known`;
+    const UNSURE_FIX = "A server that just started is still being looked up: check again in a few seconds. If this stays, restart ChatGPT Desktop.";
+    const FIELDS = { dataDir: "data folder", configDir: "settings folder", port: "port" };
+    const problems = [];
+    const fixes = new Set();
+    for (const app of apps) {
+      if (app.copy) {
+        problems.push(`pid ${app.pid} keeps the bridge's data in ${app.copy}: ChatGPT Desktop (a Windows Store app) keeps it in its private copy of AppData, separate from the bridge's data folder ${here.dataDir}, so the apps don't share state`);
+        fixes.add("Quit ChatGPT Desktop, move that private folder aside, run `node scripts/install.mjs` (it creates the real data folder), then open ChatGPT Desktop again.");
+        continue;
+      }
+      const differ = Object.keys(FIELDS).filter((k) => (k === "port" ? app.port !== here.port : !samePath(app[k], here[k])));
+      const lacking = SERVER_ENV.filter((k) => process.env[k] !== undefined && !app.envNames.includes(k));
+      const issues = [];
+      if (differ.length) issues.push(`uses ${differ.map((k) => `${FIELDS[k]} ${app[k]}, here ${here[k]}`).join("; ")}`);
+      if (lacking.length) issues.push(`didn't get ${lacking.join(", ")} (set here)`);
+      if (!issues.length) continue;
+      problems.push(`pid ${app.pid} ${issues.join("; ")}`);
+      fixes.add(`Restart ChatGPT Desktop after changing the bridge's variables. If it still differs, they aren't in its environment: run \`node scripts/install.mjs\` (Codex then passes them by name), and set them where ChatGPT Desktop gets them (${APP_ENV}); then restart it.`);
+    }
+    if (problems.length) fail(A, "running server", problems.join("; "), [...fixes].join(" "));
+    else if (apps.length) ok(A, "running server", `pid ${apps.map((r) => r.pid).join(", ")}: same data folder, settings folder, port and expected variable names`);
+    else if (!unsure.length) warn(A, "running server", "no running ChatGPT Desktop bridge server could be checked (none running, or started before this version)", "Open or restart ChatGPT Desktop, then check again.");
+    if (unsure.length) warn(A, apps.length ? "other servers" : "running server", unsureDetail, UNSURE_FIX);
   }
 
   // hooks: as Codex sees them, including trust (a changed or new hook is

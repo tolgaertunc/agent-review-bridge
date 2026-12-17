@@ -32,7 +32,7 @@ import { madeIn, isMade } from "./appchats.mjs";
 import { lastPrompt, isRecorded, CLEANUP_COMMAND } from "./made.mjs";
 import { listCleanup, runCleanup, KINDS_OF, LABEL } from "./cleanup.mjs";
 import { sameEndpoint, REVIEWER_BRIEF, EVERY_TURN_BRIEF } from "./common.mjs";
-import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, serverSurface } from "./platform.mjs";
+import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, serverIdentity, writeServerRecord, updateServerRecord, removeServerRecord } from "./platform.mjs";
 import * as rc from "./readchat.mjs";
 import { lookupClaude, readClaudePage, findClaude, claudeStartFolder } from "./chats.mjs";
 import { resumeCommand, USER_TERMINAL } from "./shell.mjs";
@@ -92,8 +92,10 @@ async function self(extra) {
 // background), told to the broker as where each was last seen calling from:
 // again after SEEN_AGAIN_MS, so a chat moved between the app and the CLI
 // shows it without a write per call. (Antigravity's server reports none: it
-// doesn't look up its process at all.)
-const SURFACE = host.hasCliSessions ? serverSurface(SIDE).catch(() => "unknown") : null;
+// doesn't look up its process at all.) Its record gets the surface, and the
+// server's own start with it (see below).
+const IDENTITY = host.hasCliSessions ? serverIdentity(SIDE).catch(() => ({ surface: "unknown", start: null })) : null;
+const SURFACE = IDENTITY?.then((i) => i.surface);
 const SEEN_AGAIN_MS = 10 * 60_000;
 const seenAt = new Map();
 function seen(endpoint) {
@@ -1202,6 +1204,17 @@ const serverInfo = {
   session: Object.fromEntries(SESSION_VARS.filter((k) => process.env[k]).map((k) => [k, process.env[k]])),
   hostEnvNames: Object.keys(process.env).filter((k) => /^(CLAUDE|CODEX|OPENAI|MCP|AGENT_REVIEW_BRIDGE)/i.test(k)),
 };
+// Where this server looks, said before its first broker call: the report
+// below goes through the broker, so it is lost when the broker refuses this
+// server (another data folder, another token). doctor reads it. Gone with the
+// process when it ends on its own; the next server removes it otherwise.
+try {
+  const record = writeServerRecord(SIDE, IDENTITY ? "pending" : "unknown");
+  process.on("exit", () => removeServerRecord(record));
+  IDENTITY?.then(({ surface, start }) => updateServerRecord(record, { surface, processStart: start })).catch((e) => console.error(`[agent-review-bridge] can't update this server's record: ${e.message}`));
+} catch (e) {
+  console.error(`[agent-review-bridge] can't write this server's record: ${e.message}`);
+}
 call("report", { side: SIDE, event: "server-start", data: serverInfo }).catch(() => {});
 keepOwner();
 

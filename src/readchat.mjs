@@ -12,6 +12,7 @@
 // "drop:<what>" for things never shown (thinking, the host's own notices…).
 
 import { MAX_RECORD } from "./chatindex.mjs";
+import { pathKey } from "./platform.mjs";
 
 export const PAGE_LIMIT = 20;
 export const MAX_LIMIT = 60;
@@ -42,13 +43,8 @@ export const normalizeName = (s) =>
 // Is `dir` the folder or below it (paths compared as the OS does)
 export function inFolder(dir, folder) {
   if (!dir) return false;
-  const norm = (p) => {
-    let s = String(p).replace(/[\\/]+/g, "/").replace(/\/$/, "");
-    if (process.platform === "win32") s = s.toLowerCase();
-    return s;
-  };
-  const d = norm(dir);
-  const f = norm(folder);
+  const d = pathKey(dir);
+  const f = pathKey(folder);
   return d === f || d.startsWith(f + "/");
 }
 

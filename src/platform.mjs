@@ -5,6 +5,7 @@
 // for odd installs.
 
 import { PLUGIN } from "./antigravity.mjs";
+import { hostNames } from "./client-capabilities.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,8 +23,12 @@ export const POWERSHELL = path.join(process.env.SystemRoot || String.raw`C:\Wind
 const macAppSupport = path.join(home, "Library", "Application Support");
 
 // Broker state shared by both apps' servers (one per user, not per checkout)
-export function dataDir() {
-  if (process.env.AGENT_REVIEW_BRIDGE_DIR) return process.env.AGENT_REVIEW_BRIDGE_DIR;
+export const dataDir = () => process.env.AGENT_REVIEW_BRIDGE_DIR || defaultDataDir();
+// ... where it is when AGENT_REVIEW_BRIDGE_DIR isn't set: where a server an app
+// starts without the user's variables looks (tests:
+// AGENT_REVIEW_BRIDGE_TEST_DEFAULT_DIR, never the user's own)
+export function defaultDataDir() {
+  if (process.env.AGENT_REVIEW_BRIDGE_TEST_DEFAULT_DIR) return process.env.AGENT_REVIEW_BRIDGE_TEST_DEFAULT_DIR;
   if (IS_WIN) return path.join(winLocalAppData(), "agent-review-bridge");
   if (IS_MAC) return path.join(macAppSupport, "agent-review-bridge");
   return path.join(process.env.XDG_STATE_HOME || path.join(home, ".local", "state"), "agent-review-bridge");
@@ -36,6 +41,131 @@ export function configDir() {
   return path.join(process.env.XDG_CONFIG_HOME || path.join(home, ".config"), "agent-review-bridge");
 }
 export const rulesFile = () => path.join(configDir(), "rules.md");
+// The broker's port on 127.0.0.1
+export const bridgePort = () => Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
+
+// The variables a user may set for the bridge (docs/configuration.md lists
+// them): every app must start the bridge's server with them. ChatGPT Desktop
+// passes a server only what its entry names (env_vars), so install.mjs names
+// these there and doctor checks they are
+export const SERVER_ENV = [
+  "AGENT_REVIEW_BRIDGE_CONFIG_DIR",
+  "AGENT_REVIEW_BRIDGE_DIR",
+  "AGENT_REVIEW_BRIDGE_PORT",
+  "AGENT_REVIEW_BRIDGE_MAX_ROUNDS",
+  "AGENT_REVIEW_BRIDGE_LISTEN_MAX_S",
+  "AGENT_REVIEW_BRIDGE_CODEX_BIN",
+  "AGENT_REVIEW_BRIDGE_CLAUDE_BIN",
+  "AGENT_REVIEW_BRIDGE_AGY_BIN",
+  "AGENT_REVIEW_BRIDGE_AGENTAPI_BIN",
+  "AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR",
+  "AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR",
+  "CODEX_HOME",
+  "CLAUDE_CONFIG_DIR",
+  "CLAUDE_CODE_SKIP_PROMPT_HISTORY",
+  "ANTIGRAVITY_APP_DATA_DIR",
+  "XDG_CONFIG_HOME",
+  "XDG_STATE_HOME",
+];
+
+// A path as the OS compares it: slashes either way, no trailing one, and on
+// Windows case doesn't matter
+export const pathKey = (p, win = IS_WIN) => {
+  const s = String(p).replace(/[\\/]+/g, "/").replace(/\/$/, "");
+  return win ? s.toLowerCase() : s;
+};
+export const samePath = (a, b, win = IS_WIN) => pathKey(a, win) === pathKey(b, win);
+
+// ChatGPT Desktop from the Microsoft Store is a packaged app: a folder under
+// LOCALAPPDATA that its processes create may go to the package's private copy
+// (Packages\OpenAI.Codex_<id>\LocalCache\Local\...), which other apps don't
+// see, while inside the package it is still seen at its usual path. Measured
+// on Windows (November 2026) for the bridge's data folder when it didn't
+// exist yet; not every time. Where such a copy of `dir` would be, one per
+// package installed ([] elsewhere, or for a folder outside LOCALAPPDATA).
+// (tests: AGENT_REVIEW_BRIDGE_TEST_PACKAGES_DIR for the Packages folder)
+export function storePrivateCopies(dir) {
+  if (!IS_WIN) return [];
+  const rel = path.relative(winLocalAppData(), path.resolve(dir));
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return [];
+  const packages = process.env.AGENT_REVIEW_BRIDGE_TEST_PACKAGES_DIR || path.join(winLocalAppData(), "Packages");
+  return subdirs(packages)
+    .filter((p) => /^OpenAI\.Codex_/i.test(path.basename(p)))
+    .map((p) => path.join(p, "LocalCache", "Local", rel));
+}
+
+// Is a process running (one not ours to signal counts)
+export function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+}
+
+// What each server resolved from its environment, in the data folder it
+// resolved: servers/<side>-<pid>.json, one per process (an app may run
+// several). Written before the server's first broker call: one that resolved
+// another data folder has another token, so its broker calls are refused
+// (403) and only this record says where it looks. Paths, a port and the names
+// of the variables it got: no token, no value of a variable. Its surface
+// (see surfaceFrom) is "pending" until looked up; then the server adds it, and
+// its own start (processStart, see processInfo) with it.
+const serverRecordsDir = (dir) => path.join(dir, "servers");
+export function writeServerRecord(side, surface) {
+  const dir = serverRecordsDir(dataDir());
+  fs.mkdirSync(dir, { recursive: true });
+  // (records of servers no longer running go)
+  for (const r of serverRecords(dataDir())) if (!pidAlive(r.pid)) removeServerRecord(r.file);
+  const file = path.join(dir, `${side}-${process.pid}.json`);
+  const record = { pid: process.pid, startedAt: Date.now(), surface, dataDir: path.resolve(dataDir()), configDir: path.resolve(configDir()), port: bridgePort(), envNames: SERVER_ENV.filter((k) => process.env[k] !== undefined) };
+  fs.writeFileSync(file, JSON.stringify(record));
+  return file;
+}
+// Removes a server's record if it can: one that can't go now (on Windows,
+// another process has it open) is left for the next server, and never stops
+// this one from writing its own or from exiting.
+export function removeServerRecord(file) {
+  try {
+    fs.rmSync(file, { force: true });
+  } catch {
+    // left for the next server
+  }
+}
+// Adds fields to a server's record (throws if it is gone)
+export function updateServerRecord(file, fields) {
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, "utf8")), ...fields }));
+}
+// The records in a data folder (of one side, or all), each with its file.
+// Only a server's own: named <side>-<pid>.json for a side a server takes,
+// holding that pid, a start time, absolute folders, port and variable names.
+// Leave incomplete records, links and unrelated files alone.
+const RECORD_NAME = new RegExp(`^(${hostNames.join("|")})-(\\d+)\\.json$`);
+export function serverRecords(dir, side = null) {
+  let names = [];
+  try {
+    names = fs.readdirSync(serverRecordsDir(dir), { withFileTypes: true });
+  } catch {
+    // none yet
+  }
+  return names.flatMap((entry) => {
+    if (!entry.isFile()) return [];
+    const n = entry.name;
+    const m = RECORD_NAME.exec(n);
+    if (!m || (side && m[1] !== side)) return [];
+    const file = path.join(serverRecordsDir(dir), n);
+    try {
+      const r = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!Number.isSafeInteger(r?.pid) || r.pid <= 0 || String(r.pid) !== m[2] || !Number.isFinite(r.startedAt) || r.startedAt <= 0) return [];
+      if (![r.dataDir, r.configDir].every((p) => typeof p === "string" && path.isAbsolute(p))) return [];
+      if (!Number.isInteger(r.port) || r.port < 1 || r.port > 65535 || !Array.isArray(r.envNames) || !r.envNames.every((k) => typeof k === "string")) return [];
+      return [{ ...r, file }];
+    } catch {
+      return [];
+    }
+  });
+}
 
 export const codexHome = () => process.env.CODEX_HOME || path.join(home, ".codex");
 export const claudeConfigDir = () => process.env.CLAUDE_CONFIG_DIR || path.join(home, ".claude");
@@ -275,26 +405,46 @@ const RUNNING = IS_WIN
 const PROC_OPTS = { encoding: "utf8", timeout: 10_000, windowsHide: true, maxBuffer: 16 * 1024 * 1024 };
 if (RUNNING) RUNNING.opts = PROC_OPTS;
 
-// A process's parent, executable ("" if not given) and command line,
-// { ppid, exe, command }, or null. Without blocking: on Windows the query
-// takes about half a second.
-function processInfo(pid) {
-  const run = (cmd, args) => new Promise((resolve) => execFile(cmd, args, PROC_OPTS, (err, out) => resolve(err ? null : String(out ?? ""))));
-  if (IS_WIN)
-    return run(POWERSHELL, [
+// A process's parent, executable ("" if not given), command line and start,
+// { ppid, exe, command, start }, or null. Without blocking: on Windows the
+// query takes about half a second. The start tells a process from a later one
+// given the same pid: an opaque string, compared only for equality (null if
+// not given). Windows's CreationDate as a UTC file time (100 ns); ps's lstart
+// (1 s: a pid reused within the same second isn't told apart), in the same
+// form whatever the caller's locale and time zone.
+export const processInfo = (pid) => processChain(pid, 1).then((chain) => chain[0] ?? null);
+// The same for a process and up to n - 1 processes above it, nearest first
+// (fewer where the chain ends). On Windows one query for all of them: each
+// PowerShell start costs about half a second.
+async function processChain(pid, n) {
+  const run = (cmd, args, opts = PROC_OPTS) => new Promise((resolve) => execFile(cmd, args, opts, (err, out) => resolve(err ? null : String(out ?? ""))));
+  if (IS_WIN) {
+    // four lines a process: parent, start, executable, command line (its own
+    // line breaks made spaces)
+    const out = await run(POWERSHELL, [
       "-NoProfile",
       "-Command",
-      `Get-CimInstance Win32_Process -Filter 'ProcessId=${Number(pid)}' | ForEach-Object { $_.ParentProcessId; "$($_.ExecutablePath)"; if ($_.CommandLine) { $_.CommandLine } else { $_.ExecutablePath } }`,
-    ]).then((out) => {
-      const [ppid, exe, ...command] = (out ?? "").trim().split(/\r?\n/);
-      return ppid ? { ppid: Number(ppid), exe: exe ?? "", command: command.join(" ") } : null;
-    });
+      `$p = ${Number(pid)}; for ($i = 0; $i -lt ${Number(n)} -and $p; $i++) { $c = Get-CimInstance Win32_Process -Filter "ProcessId=$p"; if (-not $c) { break }; $c.ParentProcessId; if ($c.CreationDate) { $c.CreationDate.ToFileTimeUtc() } else { "" }; "$($c.ExecutablePath)"; $(if ($c.CommandLine) { $c.CommandLine } else { "$($c.ExecutablePath)" }) -replace '\\r?\\n', ' '; $p = $c.ParentProcessId }`,
+    ]);
+    const lines = (out ?? "").split(/\r?\n/);
+    const chain = [];
+    for (let i = 0; i + 4 <= lines.length && /^\d+$/.test(lines[i]); i += 4) chain.push({ ppid: Number(lines[i]), exe: lines[i + 2], command: lines[i + 3], start: lines[i + 1] || null });
+    return chain;
+  }
   // (Windows's executable is the OS's own full path; ps's comm is not: on
   // macOS it's argv[0], whatever the starter passed, on Linux only a name)
-  return Promise.all([run("ps", ["-o", "ppid=,command=", "-p", String(Number(pid))]), run("ps", ["-o", "comm=", "-p", String(Number(pid))])]).then(([out, comm]) => {
+  const chain = [];
+  for (let p = String(Number(pid)); chain.length < n && Number(p) > 0; p = String(chain.at(-1).ppid)) {
+    const [out, comm, start] = await Promise.all([
+      run("ps", ["-o", "ppid=,command=", "-p", p]),
+      run("ps", ["-o", "comm=", "-p", p]),
+      run("ps", ["-o", "lstart=", "-p", p], { ...PROC_OPTS, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } }),
+    ]);
     const m = /^\s*(\d+)\s+(.*)$/s.exec((out ?? "").trim());
-    return m ? { ppid: Number(m[1]), exe: (comm ?? "").trim(), command: m[2] } : null;
-  });
+    if (!m) break;
+    chain.push({ ppid: Number(m[1]), exe: (comm ?? "").trim(), command: m[2], start: (start ?? "").trim() || null });
+  }
+  return chain;
 }
 
 // Where the chat a server serves runs, told from the processes above it:
@@ -331,13 +481,13 @@ export function surfaceFrom(side, parent, grandparent) {
   return "unknown";
 }
 
-// This server's surface (see surfaceFrom), looked up once: a parent doesn't
-// change for as long as its child runs
-export async function serverSurface(side) {
-  if (process.env.AGENT_REVIEW_BRIDGE_TEST_SURFACE) return process.env.AGENT_REVIEW_BRIDGE_TEST_SURFACE;
-  const parent = await processInfo(process.ppid);
-  const grandparent = side === "openai" && parent?.ppid ? await processInfo(parent.ppid) : null;
-  return surfaceFrom(side, parent, grandparent);
+// This server's surface (see surfaceFrom) and its own start (see
+// processInfo), { surface, start }, looked up once: a parent doesn't change
+// for as long as its child runs
+export async function serverIdentity(side) {
+  const fake = process.env.AGENT_REVIEW_BRIDGE_TEST_SURFACE;
+  const [self, parent, grandparent] = await processChain(process.pid, fake ? 1 : side === "openai" ? 3 : 2);
+  return { surface: fake || surfaceFrom(side, parent, grandparent), start: self?.start ?? null };
 }
 
 // tests: AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING=1 running, =0 closed, other: unknown

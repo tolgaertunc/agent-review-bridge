@@ -19,7 +19,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf } from "./platform.mjs";
+import { openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf, pidAlive, bridgePort } from "./platform.mjs";
 import { claudeTurnPaths, autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { chatHost, namedEndpoint, CLAUDE_WHERE } from "./client-capabilities.mjs";
 import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET, openElsewhere } from "./config.mjs";
@@ -58,7 +58,7 @@ const listed = (dir) => {
   }
 };
 const TOKEN_FILE = path.join(DATA_DIR, "token");
-const PORT = Number(process.env.AGENT_REVIEW_BRIDGE_PORT || 7457);
+const PORT = bridgePort();
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
 export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 40);
@@ -146,14 +146,6 @@ const noTurnReviews = (e) => {
   if (refusal) throw new Error(refusal);
 };
 const onlyReviews = (e) => `the ${HEADLESS[e.app].name} reviewer only answers review requests, not messages: put it in the next round (bridge_review)`;
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return e.code === "EPERM"; // there, but not ours to signal
-  }
-}
 // what only reads the state: answered whether or not it can be saved
 const READ_OPS = new Set(["status", "ping", "report", "read_chat_allowed", "reach", "round_info", "send_target"]);
 // marks what an op that may change the state returns when it changed

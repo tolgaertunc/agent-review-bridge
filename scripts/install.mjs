@@ -8,7 +8,8 @@
 //   Code session spawns its own server with its own environment.
 //   Its tools are allowed in ~/.claude/settings.json (no permission prompt).
 // - ChatGPT Desktop: ~/.codex/config.toml → [mcp_servers.agent_review_bridge] with
-//   default_tools_approval_mode = "approve".
+//   default_tools_approval_mode = "approve", and env_vars naming the bridge's
+//   variables (SERVER_ENV): ChatGPT Desktop passes its server only those.
 // - Hooks in both apps (src/hook.mjs): a Stop hook that queues each turn for
 //   review without blocking (auto mode reviewing every turn) or checks it (at
 //   key moments), a UserPromptSubmit hook that hands over the reviewer's
@@ -23,12 +24,13 @@
 //   config.json. Only when asked for; once there, every install updates it.
 // - The bridge's own settings, config.json: written with the defaults when
 //   there is none; one that is there is left as it is, uninstall included.
+// - The bridge's data folder: made when there is none, never removed.
 // - Cleans up the blocking Codex Stop hook that older versions registered.
 
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { IS_WIN, claudeConfigDir, codexHome, findClaudeCli, commandOf, antigravityConfigDir, antigravityPlugin } from "../src/platform.mjs";
+import { IS_WIN, SERVER_ENV, dataDir, claudeConfigDir, codexHome, findClaudeCli, commandOf, antigravityConfigDir, antigravityPlugin } from "../src/platform.mjs";
 import { PLUGIN, MCP_SERVER, SIDECAR } from "../src/antigravity.mjs";
 import { createConfig, configFile } from "../src/config.mjs";
 
@@ -112,6 +114,113 @@ const CODEX_HOOKS = {
   SessionStart: [quick("openai", "start")],
 };
 
+// A TOML key part: bare, "basic" (with \ escapes) or 'literal', where [ ] . #
+// are text; a table header is [parts] or [[parts]], parts joined by dots
+const TOML_KEY = String.raw`[\w-]+|"(?:[^"\\]|\\.)*"|'[^']*'`;
+const TOML_KEYS = String.raw`\s*(?:${TOML_KEY})\s*(?:\.\s*(?:${TOML_KEY})\s*)*`;
+const TOML_HEAD = new RegExp(String.raw`^(?:\[\[(${TOML_KEYS})\]\]|\[(${TOML_KEYS})\])\s*(?:#.*)?$`);
+const TOML_ESC = { b: "\b", t: "\t", n: "\n", f: "\f", r: "\r", '"': '"', "\\": "\\" };
+// A key part as the text it stands for: a "basic" one with its escapes
+// decoded ("agent\u005freview_bridge" is agent_review_bridge), a 'literal'
+// one as it is
+const tomlKey = (k) =>
+  k[0] === '"'
+    ? k.slice(1, -1).replace(/\\(?:u([\da-fA-F]{4})|U([\da-fA-F]{8})|(.))/g, (s, u, U, c) => (u || U ? String.fromCodePoint(parseInt(u ?? U, 16)) : (TOML_ESC[c] ?? s)))
+    : k[0] === "'"
+      ? k.slice(1, -1)
+      : k;
+
+// The tables of a TOML file, given as its lines: for each header its key
+// parts (a dot in a quoted one is its own) and its lines [start, end), up to
+// the next header. A line inside a multi-line string or array is never taken
+// for a header; clean[i] says line i starts outside any value.
+function tomlTables(lines) {
+  const tables = [];
+  const clean = [];
+  let open = null; // the multi-line string being read: """ or '''
+  let depth = 0; // [ and { a value has open
+  lines.forEach((line, i) => {
+    clean[i] = !open && !depth;
+    const head = clean[i] && TOML_HEAD.exec(line.trim());
+    if (head) {
+      if (tables.length) tables.at(-1).end = i;
+      // quoted keys ("a".b) count as bare ones
+      const keys = (head[1] ?? head[2]).match(new RegExp(TOML_KEY, "g"));
+      tables.push({ keys: keys.map(tomlKey), start: i });
+      return;
+    }
+    for (let j = 0; j < line.length; j++) {
+      const c = line[j];
+      if (open) {
+        if (open === '"""' && c === "\\") j++;
+        else if (line.startsWith(open, j)) {
+          open = null;
+          j += 2;
+        }
+      } else if (c === "#") break;
+      else if (c === '"' || c === "'") {
+        if (line.startsWith(c.repeat(3), j)) {
+          open = c.repeat(3);
+          j += 2;
+        }
+        // a one-line string, to its closing quote (\" escaped in a basic one)
+        else for (j++; j < line.length && line[j] !== c; j++) if (c === '"' && line[j] === "\\") j++;
+      } else if (c === "[" || c === "{") depth++;
+      else if ((c === "]" || c === "}") && depth) depth--;
+    }
+  });
+  if (tables.length) tables.at(-1).end = lines.length;
+  return { tables, clean };
+}
+
+// ChatGPT Desktop's config.toml: its section is further down, but it is read
+// here, before any app is changed
+const codexToml = {
+  file: path.join(codexHome(), "config.toml"),
+  begin: "# >>> agent-review-bridge (managed by agent-review-bridge/scripts/install.mjs)",
+  end: "# <<< agent-review-bridge",
+  table: ["mcp_servers", "agent_review_bridge"],
+};
+codexToml.lines = (fs.existsSync(codexToml.file) ? fs.readFileSync(codexToml.file, "utf8") : "").split("\n");
+// how far below the server's own table a table is: 0 for it, -1 for none of its
+const below = (t) => (codexToml.table.every((k, i) => t.keys[i] === k) ? t.keys.length - codexToml.table.length : -1);
+// Codex runs the hooks with its own environment: variables set in config.toml miss them
+const serverOnly = "reach only the bridge's server, not its hooks. Set them in ChatGPT Desktop's environment instead (macOS: `launchctl setenv NAME value`; Windows: your user environment variables)";
+// The managed block's lines, with the blank lines before it: from a begin
+// marker to an end marker, each outside any value (in a multi-line string
+// a marker is text). Keep user tables even if added inside the
+// markers. Inline and dotted env settings in the server table would be
+// lost when replacing it, so stop before changing either app.
+{
+  const { file, begin, end, table, lines: all } = codexToml;
+  const { tables, clean } = tomlTables(all);
+  const managed = (codexToml.managed = all.map(() => false));
+  let from = -1;
+  all.forEach((l, i) => {
+    if (clean[i] && l.trim() === begin) from = i;
+    else if (clean[i] && l.trim() === end && from >= 0) {
+      while (from > 0 && all[from - 1] === "") from--;
+      managed.fill(true, from, i + 1);
+      from = -1;
+    }
+  });
+  for (const t of tables) {
+    if (!managed[t.start] || below(t) === 0) continue;
+    for (let i = t.start; i < t.end && managed[i]; i++) {
+      if (clean[i] && all[i].trim() === end) break;
+      managed[i] = false;
+    }
+  }
+  const KEY = new RegExp(String.raw`^\s*(${TOML_KEY})\s*[.=]`);
+  const env = tables
+    .filter((t) => below(t) === 0)
+    .flatMap((t) => all.slice(t.start + 1, t.end).flatMap((l, k) => (clean[t.start + 1 + k] && tomlKey(KEY.exec(l)?.[1] ?? "") === "env" ? [t.start + 2 + k] : [])));
+  if (env.length) {
+    console.error(`Stopped, nothing changed: ${file} sets variables of the bridge's server on line${env.length > 1 ? "s" : ""} ${env.join(", ")}, in a [${table.join(".")}] table that the installer replaces. Variables there ${serverOnly}. Delete those lines, then run this again.`);
+    process.exit(1);
+  }
+}
+
 // Claude Code: user scope via its own CLI (it owns ~/.claude.json)
 {
   const claude = findClaudeCli();
@@ -181,34 +290,44 @@ console.log(`${uninstall ? "removed" : "set"} the /${CLEANUP} command (Claude Co
 
 // ChatGPT Desktop (Codex-based): config.toml → [mcp_servers.agent_review_bridge]
 {
-  const file = path.join(codexHome(), "config.toml");
-  const begin = "# >>> agent-review-bridge (managed by agent-review-bridge/scripts/install.mjs)";
-  const end = "# <<< agent-review-bridge";
+  const { file, begin, end, table } = codexToml;
   const toml = (s) => `'${s}'`; // literal strings: no escaping of backslashes
-  let text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
   backup(file);
-  const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  text = text.replace(new RegExp(`\\n*${esc(begin)}[\\s\\S]*?${esc(end)}\\n?`, "g"), "\n");
+  // the file without the managed block, as found above
+  const lines = codexToml.lines.filter((_, i) => !codexToml.managed[i]);
   // Older installs could leave the server outside the managed block. Remove
   // that table before writing ours, or Codex rejects the duplicate TOML key.
-  const lines = text.split("\n");
-  for (let i = lines.length - 1; i >= 0; i--) {
-    if (!/^\s*\[mcp_servers\.agent_review_bridge\]\s*(?:#.*)?$/.test(lines[i])) continue;
-    let end = i + 1;
-    while (end < lines.length && !/^\s*\[/.test(lines[end])) end++;
-    lines.splice(i, end - i);
-  }
-  text = lines.join("\n");
+  for (const t of tomlTables(lines).tables.reverse()) if (below(t) === 0) lines.splice(t.start, t.end - t.start);
+  // The user's own tables of the server ([...tools.x], say) stay: Codex reads
+  // them with the managed block (an env table with a warning, below). Without
+  // the server Codex refuses the whole file ("invalid transport"), so uninstall
+  // comments them out in place, under a note, values kept for the user. Each
+  // one's trailing blank lines and comments are left to whatever follows.
+  const { tables, clean } = tomlTables(lines);
+  const envTable = tables.some((t) => below(t) > 0 && t.keys[2] === "env");
+  if (uninstall)
+    for (const t of tables.reverse().filter((t) => below(t) > 0)) {
+      let last = t.end;
+      while (last > t.start + 1 && clean[last - 1] && /^(#.*)?$/.test(lines[last - 1].trim())) last--;
+      for (let i = t.start; i < last; i++) lines[i] = `#${lines[i].trim() ? " " : ""}${lines[i]}`;
+      lines.splice(t.start, 0, "# Disabled during agent-review-bridge uninstall. Uncomment after reinstalling to restore these overrides.");
+    }
+  let text = lines.join("\n");
   if (!uninstall) {
     text =
       text.trimEnd() +
-      `\n\n${begin}\n[mcp_servers.agent_review_bridge]\ncommand = ${toml(process.execPath)}\nargs = [${toml(server)}, "--side", "openai"]\n` +
+      `\n\n${begin}\n[${table.join(".")}]\ncommand = ${toml(process.execPath)}\nargs = [${toml(server)}, "--side", "openai"]\n` +
+      // passed by name, from ChatGPT Desktop's own environment: no value is
+      // written here, and a changed one needs no reinstall
+      `env_vars = ${JSON.stringify(SERVER_ENV)}\n` +
       // a reviewer answering every turn can't stop for an approval click on every call
       `default_tools_approval_mode = "approve"\n${end}\n`;
   }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, text);
   console.log(`${uninstall ? "removed from" : "added to"} ${file}`);
+  // its variables would differ between the server and the hooks
+  if (envTable && !uninstall) console.log(`Warning: ${file} has an env table of the bridge's server ([${table.join(".")}.env]), kept as it is. Its variables ${serverOnly}, and remove the table.`);
 }
 
 // Codex hooks: the non-blocking review trigger and the nits injector (the
@@ -282,6 +401,12 @@ console.log(`${uninstall ? "removed" : "set"} the /${CLEANUP} command (Claude Co
     console.log(had ? `updated in the Antigravity App (${plugin}): quit the App and open it again to load the change` : `set up in the Antigravity App (${plugin}); it loads by itself, no restart needed`);
   }
 }
+
+// The bridge's data folder, made here, outside any app: on Windows ChatGPT
+// Desktop is a Store app, and a folder its processes make first can land in
+// its private copy of AppData, where the other apps don't see it. Uninstall
+// leaves it (and what the bridge keeps there) alone.
+if (!uninstall) fs.mkdirSync(dataDir(), { recursive: true });
 
 // The bridge's own settings: the user's, so never removed or written over
 if (uninstall) {
