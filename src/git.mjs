@@ -240,13 +240,8 @@ function commitOf(cwd) {
   }
 }
 
-function capList(title, items, hint = "") {
-  if (!items.length) return null;
-  const lines = items.slice(0, MAX_LIST);
-  if (items.length > MAX_LIST) lines.push(`… ${items.length - MAX_LIST} more${hint}`);
-  if (title) lines.unshift(`${title}:`);
-  return lines.join("\n");
-}
+const capList = (title, items) =>
+  items.length ? `${title}:\n${items.slice(0, MAX_LIST).join("\n")}${items.length > MAX_LIST ? `\n… ${items.length - MAX_LIST} more` : ""}` : null;
 
 // A turn's own changes between two snapshots (baseline() at its start and at
 // its end), as a summary: the stat (a long one cut to its first lines plus the
@@ -377,13 +372,16 @@ export function usableBase(info, ref) {
   }
 }
 
-// List additions against HEAD even when the review starts at an older commit.
-// Staging can change without changing the content covered by an approval.
+// What a reviewer needs under one git path: its new files, named when the
+// request is made (staging can change before the reviewer runs the diff,
+// without changing the content an approval covers), and the diff command.
 export function reviewSummary(info, base) {
   const spec = gitPathspec(info.top, info.spec);
-  const staged = git(info.top, ["diff", "--cached", "--name-only", "--diff-filter=A", "--no-renames", info.head, "--", ...spec]).split("\n").filter(Boolean);
-  const files = [...new Set([...untracked(info.top, spec), ...staged])];
-  const newFiles = capList(null, files, " new files (check status for the rest)");
+  // against the review's own base (files committed since it count) and the
+  // work tree (intent-to-add too); untracked first, so many added files can't
+  // push them past the cut; --no-renames, so a file moved in counts as new
+  const added = git(info.top, ["diff", "--name-only", "--no-renames", "--diff-filter=A", base, "--", ...spec]).split("\n").filter(Boolean);
+  const newFiles = capList("New files", [...new Set([...untracked(info.top, spec), ...added])]);
   return { newFiles, spec, command: diffCommand(info.top, [base], spec) };
 }
 

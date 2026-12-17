@@ -102,16 +102,16 @@ const shown = (d, base, end) => runPosix(snapshotCommand(d, base, end));
   r.git("config", "color.status", "always");
   const info = pathInfo(r.d);
   const sum = reviewSummary(info, info.head);
-  assert.equal(sum.newFiles, "src/new.js", "only new files are listed: the command shows the changed ones");
+  assert.equal(sum.newFiles, "New files:\nsrc/new.js", "only new files are listed: the command shows the changed ones");
   assert.doesNotMatch(sum.newFiles, /\.env/);
   assert.match(sum.command, /--no-ext-diff --no-textconv/);
   assert.match(sum.command, /':\(glob,exclude\)\*\*\/\.env\*'/);
   const file = pathInfo(path.join(r.d, "src", "app.js"));
   const requestFor = (p) => reviewRequest({ side: "claude", request: "Review.", paths: [p] }).text;
-  const heading = "New files (staged or untracked):";
-  assert.ok(requestFor(r.d).includes(heading + "\n```text\nsrc/new.js\n```"));
-  assert.ok(!requestFor(file.path).includes(heading), "no new files in scope, no heading");
-  const check = /status --porcelain=v1 --untracked-files=all.*same git -C directory.*from -- onward, including exclusions.*Read \?\? files directly/;
+  const listed = "```text\nNew files:\nsrc/new.js\n```";
+  assert.ok(requestFor(r.d).includes(listed));
+  assert.ok(!requestFor(file.path).includes("New files:"), "no new files in scope, no list");
+  const check = /status --porcelain=v1 --untracked-files=all \(same git -C folder, everything from -- on\)\. Read any new file the diff doesn't show directly/;
   assert.match(requestFor(file.path), check, "check even an empty list");
   assert.equal(file.spec, "src/app.js");
   assert.equal(fs.realpathSync.native(file.top), fs.realpathSync.native(r.d));
@@ -123,7 +123,7 @@ const shown = (d, base, end) => runPosix(snapshotCommand(d, base, end));
   r.write("outside.js", "outside\n");
   const sub = path.join(r.d, "src");
   const staged = requestFor(sub);
-  assert.ok(staged.includes(heading + "\n```text\nsrc/new.js\n```"));
+  assert.ok(staged.includes(listed));
   assert.match(staged, check);
   const diff = staged.match(/```sh\n(.+)\n```/)[1];
   assert.match(runPosix(diff), /src\/new\.js/);
@@ -143,10 +143,37 @@ const shown = (d, base, end) => runPosix(snapshotCommand(d, base, end));
   assert.match(big.newFiles, /zz-new\.js/, "a new file isn't lost among many changed ones");
   for (let i = 120; i < 240; i++) r.write(`many/f${i}.js`, "x\n");
   const bigger = reviewSummary(pathInfo(r.d), pathInfo(r.d).head);
-  assert.match(bigger.newFiles, /… \d+ more new files \(check status for the rest\)$/, "a long list is cut, and says how to see the rest");
+  assert.match(bigger.newFiles, /\n… \d+ more$/, "a long list is cut");
   assert.match(requestFor(r.d), check);
-  assert.ok(bigger.newFiles.split("\n").length <= 51);
+  assert.ok(bigger.newFiles.split("\n").length <= 52);
+  assert.doesNotMatch(reviewRequest({ side: "claude", request: "Review.", paths: [fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-plain-"))] }).text, /porcelain/, "no git check for a path outside git");
   console.log("git 5 review summary and command: secrets left out, a single file in a subfolder works, long lists cut, the index untouched");
+}
+
+// new files named against the review's own base: committed since an older
+// base, intent-to-add, moved in, and still named once unstaged or staged again
+{
+  const r = repo();
+  const old = execFileSync("git", ["-C", r.d, "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+  r.write("b.js", "b\n");
+  r.write("done.js", "d\n");
+  r.git("add", ".");
+  r.git("commit", "-qm", "after the base");
+  r.write("a.js", "2\n");
+  r.write("fresh.js", "f\n");
+  r.git("add", "fresh.js");
+  r.write("later.js", "l\n");
+  r.git("add", "-N", "later.js");
+  r.git("mv", "b.js", "moved.js");
+  const info = pathInfo(r.d);
+  const { newFiles, command } = reviewSummary(info, old);
+  assert.equal(newFiles, "New files:\ndone.js\nfresh.js\nlater.js\nmoved.js", "committed since the base, staged, intent-to-add, moved in");
+  assert.equal(reviewSummary(info, info.head).newFiles, "New files:\nfresh.js\nlater.js\nmoved.js", "against HEAD: the committed one is old");
+  r.git("rm", "-q", "--cached", "done.js");
+  assert.doesNotMatch(runPosix(command), /done\.js/, "unstaged: out of the diff, still named in the request");
+  r.git("add", "done.js");
+  assert.match(runPosix(command), /done\.js/, "staged again");
+  console.log("git 5b new files against the review's base: committed since it, intent-to-add, moved in; named whatever the index does after");
 }
 
 // fingerprint: commits don't change it, edits, new files, deletes, the
@@ -507,7 +534,7 @@ const shown = (d, base, end) => runPosix(snapshotCommand(d, base, end));
   r.write("s.js", "staged\n");
   r.git("add", "s.js");
   const info = pathInfo(r.d);
-  assert.equal(reviewSummary(info, info.head).newFiles, "x.js\ns.js", "untracked and staged additions before the first commit");
+  assert.equal(reviewSummary(info, info.head).newFiles, "New files:\nx.js\ns.js", "untracked and staged additions before the first commit");
   assert.match(turnSummary(r.d, base), /New staged files \(no commit yet\):\ns\.js/, "a turn that only staged a file isn't 'none'");
   const before = baseline(r.d);
   r.write("s.js", "staged, then edited\n");

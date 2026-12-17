@@ -200,7 +200,7 @@ function whereText(sections, { focus = [], lists, diffs, intro }) {
     (focus.length ? `Focus on ${focus.join(", ")}. Approval also covers the rest of the folder's changes.\n\n` : "") +
     (lists ? "" : "(The lists of new files are left out to fit one message.)\n\n") +
     (sections.some((x) => x.command)
-      ? `After each diff below, check for new files even if none are listed. Replace diff, its options and the commit with ${REVIEW_STATUS}. Keep the same git -C directory and everything from -- onward, including exclusions. Read ?? files directly.\n\n`
+      ? `Check the current new files too, even if none are listed: before each diff below, run it with diff, its options and the commit replaced by ${REVIEW_STATUS} (same git -C folder, everything from -- on). Read any new file the diff doesn't show directly.\n\n`
       : "") +
     sections.map((x) => [x.head, lists && x.list, x.how, x.command, x.patch, diffs && x.diff].filter(Boolean).join("\n")).join("\n\n")
   );
@@ -295,7 +295,7 @@ export function describePath(p, { auto, includeDiff, diffRoom, afterRead, patch,
   return {
     section: {
       head: `${info.path} (git: ${scope})`,
-      list: summary.newFiles && "New files (staged or untracked):\n```text\n" + summary.newFiles + "\n```",
+      list: summary.newFiles && "```text\n" + summary.newFiles + "\n```",
       how: "Show the changes:",
       command: commandBlocks((sh) => pathCommand(info, base, sh, summary.spec)),
       patch: patch && `A reviewer that can't run git reads the same changes, whole, in this file (every changed or new file at its top, then the patch): ${patch}`,
