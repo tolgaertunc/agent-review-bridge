@@ -449,7 +449,7 @@ function compactionSaid(c, { comps, withSummary }) {
 
 const seeds = Number(process.argv[2] ?? 300);
 let totals = { units: 0, rewound: 0, broken: 0, parallel: 0, compactions: 0, chained: 0 };
-for (let seed = 1; seed <= seeds; seed++) {
+async function checkSeed(seed) {
   const lines = generate(seed);
   const w = write(lines);
   const o = oracle(lines);
@@ -468,7 +468,18 @@ for (let seed = 1; seed <= seeds; seed++) {
   }
   if (o.compaction) totals.compactions++;
   if (o.chained) totals.chained++;
-  if (seed % 50 === 0) clearIndexMemo();
+}
+// the reads mostly wait on the disk: a few seeds at a time, each with its own
+// file; the index memo is cleared after every 50, as one at a time did
+const MEMO_BATCH = 50;
+const AT_ONCE = 8;
+for (let from = 1; from <= seeds; from += MEMO_BATCH) {
+  const to = Math.min(seeds, from + MEMO_BATCH - 1);
+  let next = from;
+  await Promise.all(Array.from({ length: AT_ONCE }, async () => {
+    for (let seed; (seed = next++) <= to; ) await checkSeed(seed);
+  }));
+  if (to % MEMO_BATCH === 0) clearIndexMemo();
 }
 console.log(`graph ${seeds} random transcripts, ${totals.units} messages, ${totals.rewound} with rewound branches, ${totals.broken} with broken links, ${totals.compactions} with history before a compaction that can't be reconstructed (${totals.chained} with its summary under records that aren't messages): each page size and budget tried gives exactly the oracle's messages, outcomes and counts`);
 

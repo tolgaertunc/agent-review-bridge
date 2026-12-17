@@ -16,21 +16,28 @@ concurrency:
 
 jobs:
   test:
-    name: npm test (${{ matrix.os }})
+    # each OS runs the scripts in three shards, balanced by run-tests.mjs; a
+    # shard runs its scripts a few at once
+    name: npm test (${{ matrix.os }}, ${{ matrix.shard }}/3)
     strategy:
       fail-fast: false
       matrix:
         os: [macos-latest, windows-latest, ubuntu-latest]
+        shard: [1, 2, 3]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
+      # the tests start thousands of short processes and write as many
+      # throwaway files; Defender scanning each one is most of a Windows run
+      - name: Keep Defender off the test folders and processes
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, $env:RUNNER_TEMP, $env:TEMP -ExclusionProcess node.exe, git.exe, bash.exe, powershell.exe, pwsh.exe
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
       - run: npm ci
-      - name: Core behavior and adapters
-        run: npm run test:core
-      - name: Broker, hooks and installation
-        run: npm run test:integration
+      - name: Test scripts, shard ${{ matrix.shard }} of 3
+        run: node scripts/run-tests.mjs --shard ${{ matrix.shard }}/3

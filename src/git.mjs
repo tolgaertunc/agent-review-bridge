@@ -372,22 +372,24 @@ export function usableBase(info, ref) {
   }
 }
 
-// What a reviewer needs to find the changes under one git path itself: the
-// short status and stat (secret paths left out) and the command to show them
+// What a reviewer needs under one git path: its new files, named when the
+// request is made (staging can change before the reviewer runs the diff,
+// without changing the content an approval covers), and the diff command.
 export function reviewSummary(info, base) {
   const spec = gitPathspec(info.top, info.spec);
-  // long lists are cut; the command below always shows everything
-  const cap = (out, what) => {
-    const lines = out.trimEnd().split("\n").filter(Boolean);
-    return lines.length > MAX_LIST ? [...lines.slice(0, MAX_LIST), `… ${lines.length - MAX_LIST} more ${what}`].join("\n") : lines.join("\n");
-  };
-  const status = cap(statusOf(info, spec), "changed or new files");
-  const stat = cap(git(info.top, ["diff", "--stat", base, "--", ...spec]), "lines of the stat");
-  return { status, stat, spec, command: diffCommand(info.top, [base], spec) };
+  // against the review's own base (files committed since it count) and the
+  // work tree (intent-to-add too); untracked first, so many added files can't
+  // push them past the cut; --no-renames, so a file moved in counts as new
+  const added = git(info.top, ["diff", "--name-only", "--no-renames", "--diff-filter=A", base, "--", ...spec]).split("\n").filter(Boolean);
+  const newFiles = capList("New files", [...new Set([...untracked(info.top, spec), ...added])]);
+  return { newFiles, spec, command: diffCommand(info.top, [base], spec) };
 }
 
 // every changed or new file under one git path (secret paths left out)
-const statusOf = (info, spec) => git(info.top, ["status", "--short", "--untracked-files=all", "--", ...spec]);
+// (porcelain: the short format with no color, whatever color.status says)
+const STATUS = ["status", "--porcelain=v1", "--untracked-files=all"];
+export const REVIEW_STATUS = STATUS.join(" ");
+const statusOf = (info, spec) => git(info.top, [...STATUS, "--", ...spec]);
 // the changes under one git path as a patch, whole (secret paths left out)
 const patchOf = (info, base, spec) => git(info.top, ["diff", "--no-ext-diff", "--no-textconv", base, "--", ...spec]);
 
@@ -396,7 +398,7 @@ const patchOf = (info, base, spec) => git(info.top, ["diff", "--no-ext-diff", "-
 // give them (none is better than a part taken for the whole).
 export function fullChanges(info, base, spec = gitPathspec(info.top, info.spec)) {
   return (
-    `# Changed and new files under ${info.path} (git status --short). New files, marked ??, aren't in the patch: read them directly.\n${statusOf(info, spec).trimEnd() || "(none)"}\n\n` +
+    `# Changed and new files under ${info.path} (git ${REVIEW_STATUS}). Untracked files, marked ??, aren't in the patch: read them directly.\n${statusOf(info, spec).trimEnd() || "(none)"}\n\n` +
     `# The patch: ${diffCommand(info.top, [base], spec)}\n${patchOf(info, base, spec)}`
   );
 }

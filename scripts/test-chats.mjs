@@ -342,9 +342,10 @@ async function readAll(pageFn) {
   const seen = [];
   let after = null;
   let worstPeak = 0;
+  const all = many(6_100); // the same chats for every page (add only reads them)
   for (let n = 0; n < 500; n++) {
     const k = rc.collector({ name: "chat", after });
-    for (const x of many(6_100)) k.add(x);
+    for (const x of all) k.add(x);
     const res = k.result();
     worstPeak = Math.max(worstPeak, res.peak);
     assert.equal(res.total, 6_100);

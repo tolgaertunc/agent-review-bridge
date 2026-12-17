@@ -2,6 +2,7 @@
 // id in its env, ChatGPT side identified by _meta.threadId per call), the
 // hooks as subprocesses, a throwaway git repo for diffs, a throwaway broker.
 // Codex delivery is faked (AGENT_REVIEW_BRIDGE_FAKE_CODEX).
+// Tests 1 to 5e6, 5i and 5k (they act as the reviewer that 2 to 4 linked) and 6; shared set-up and helpers in smoke-kit.mjs.
 
 import os from "node:os";
 import fs from "node:fs";
@@ -10,90 +11,9 @@ import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { runPosix } from "./reviewer-shell.mjs";
 import { USER_TERMINAL } from "../src/shell.mjs";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { smokeKit } from "./smoke-kit.mjs";
 
-const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-smoke-"));
-const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-repo-"));
-// ChatGPT counts as running and nothing is really opened, unless a step says otherwise
-const env = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir, AGENT_REVIEW_BRIDGE_PORT: "7496", AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1", AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"), AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1", AGENT_REVIEW_BRIDGE_FAKE_OPEN: "1" };
-delete env.CLAUDE_CODE_HOST_SESSION_ID; // a server run from inside Claude Desktop would inherit its own
-env.CLAUDE_CONFIG_DIR = path.join(dir, "claude"); // throwaway Claude sessions, never the real ones
-env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR = path.join(dir, "desktop-sessions"); // Claude Desktop's records of its sessions, made up here
-// A session of Claude Desktop's Code tab: Desktop's own record of it, and the
-// environment its server gets
-function desktopSession(id, hostId) {
-  const org = path.join(env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR, "account", "org");
-  fs.mkdirSync(org, { recursive: true });
-  fs.writeFileSync(path.join(org, `${hostId}.json`), JSON.stringify({ sessionId: hostId, cliSessionId: id }));
-  return { CLAUDE_CODE_SESSION_ID: id, CLAUDE_CODE_HOST_SESSION_ID: hostId };
-}
-fs.mkdirSync(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR);
-fs.writeFileSync(path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "rules.md"), "Never commit without asking me.\n");
-const server = path.resolve(import.meta.dirname, "../src/server.mjs");
-const hook = path.resolve(import.meta.dirname, "../src/hook.mjs");
-const SESSION = "claude-session-smoke";
-const THREAD = "gpt-thread-smoke";
-const REVIEWER = "gpt-thread-reviewer";
-
-const git = (...a) => execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { stdio: "ignore" });
-git("init", "-q");
-fs.writeFileSync(path.join(repo, "parser.js"), "export const parse = (s) => s.split(',');\n");
-git("add", ".");
-git("commit", "-q", "-m", "init");
-
-async function connect(side, extraEnv = {}) {
-  const client = new Client({ name: `smoke-${side}`, version: "0" });
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: [server, "--side", side], env: { ...env, ...extraEnv }, stderr: "ignore" }));
-  return client;
-}
-const call = async (c, name, args = {}, meta) => {
-  const r = await c.callTool({ name, arguments: args, ...(meta && { _meta: meta }) });
-  assert.ok(!r.isError, `${name} failed: ${r.content?.[0]?.text}`);
-  return r;
-};
-const textOf = (r) => r.content.map((c) => c.text).join("\n");
-const asGpt = (threadId) => ({ threadId, sessionId: threadId });
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-function runHook(app, event, input, extraEnv = {}) {
-  return new Promise((resolve) => {
-    const p = spawn(process.execPath, [hook, "--app", app, "--event", event], { env: { ...env, ...extraEnv } });
-    let out = "";
-    p.stdout.on("data", (d) => (out += d));
-    p.on("close", (code) => resolve({ code, out }));
-    p.stdin.end(JSON.stringify({ hook_event_name: event, cwd: repo, ...input }));
-  });
-}
-// what a ChatGPT thread was handed (the whole message, faked delivery)
-async function deliveredTo(threadId, re, tries = 40) {
-  for (let i = 0; i < tries; i++) {
-    const events = fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-    const hit = events.find((e) => e.op === "fake-codex-deliver" && e.threadId === threadId && re.test(e.text));
-    if (hit) return hit.text;
-    await sleep(100);
-  }
-  throw new Error(`nothing matching ${re} delivered to ${threadId}`);
-}
-async function receiveUntil(c, meta, re) {
-  for (let i = 0; i < 40; i++) {
-    const t = textOf(await call(c, "bridge_receive", {}, meta));
-    if (re.test(t)) return t;
-    await sleep(100);
-  }
-  throw new Error(`no message matching ${re}`);
-}
-// a Claude chat's turn end (its Stop hook's turn_ok), once the bridge took it in
-async function turnEnded(sessionId) {
-  for (let i = 0; i < 40; i++) {
-    const s = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
-    if (s.endpoints?.[`claude:${sessionId}`]?.lastOkAt) return;
-    await sleep(100);
-  }
-  throw new Error(`${sessionId}'s turn end wasn't taken in`);
-}
-
-const claude = await connect("claude", { CLAUDE_CODE_SESSION_ID: SESSION, CLAUDE_PROJECT_DIR: repo });
-const openai = await connect("openai");
+const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, textOf, sleep, runHook, deliveredTo, receiveUntil, turnEnded, claude, openai, done, SESSION, THREAD, REVIEWER, asGpt } = await smokeKit(import.meta.filename);
 
 // 1. tools and their approval hints
 const expected = ["bridge_advise", "bridge_auto", "bridge_cleanup", "bridge_link_join", "bridge_read_chat", "bridge_receive", "bridge_review", "bridge_send", "bridge_status", "bridge_unlink"];
@@ -165,11 +85,12 @@ assert.match(revReq, /Is the trim change safe for quoted CSV\?\n\nAs the reviewe
 assert.doesNotMatch(revReq, /Your answer to the previous round|No earlier answer/, "a new review has no earlier answer");
 assert.match(revReq, /Is the trim change safe for quoted CSV\?/);
 assert.match(revReq, /Where the changes are: read them yourself/);
-assert.match(revReq, /Run each command whole \(the file lists can be cut short\)/, "the reviewer is told not to narrow a cut list");
+assert.match(revReq, /Run each command whole\./, "the reviewer is told not to narrow the command");
 assert.match(revReq, /Don't open secret files/);
 assert.match(revReq, /\(git: uncommitted changes against HEAD\)/);
 assert.match(revReq, /git -C '.*' diff --no-ext-diff --no-textconv [0-9a-f]+ -- '\.'/);
-assert.match(revReq, /parser\.js/);
+assert.doesNotMatch(revReq, /accept (?:it )?or hold|open blocking items/, "no later-round rules in round one");
+assert.doesNotMatch(revReq, /parser\.js/, "a changed file isn't listed: the command shows it");
 assert.doesNotMatch(revReq, /^[-+]export const parse/m, "the diff isn't pasted");
 assert.doesNotMatch(revReq, /super-secret/);
 const revId = revReq.match(/Review request (m\d+)/)[1];
@@ -235,6 +156,8 @@ assert.match(r2req, /As the reviewer: read-only/);
 assert.match(r2req, new RegExp(`Your answer to the previous round \\(${planRev.id}\\):\\n\\[CHANGES REQUESTED\\]\\n\\nMust fix:\\n- Tests first\\.`), "the round carries the earlier findings");
 assert.match(r2req, new RegExp(`^CLAUDE: Plan review request m\\d+ \\(link ${round2.id}\\)\\n\\nRound 2 of review ${planRev.id}`));
 assert.match(r2req, /This is a plan, not finished work/);
+assert.equal(r2req.match(/accept (?:it )?or hold/g)?.length, 1, "the reviewer gets the disagreement rule once");
+assert.equal(r2req.match(/check that the open blocking items/gi)?.length, 1, "the later-round rule appears once");
 const again2 = await claude.callTool({ name: "bridge_review", arguments: { round_of: planRev.id, request: "twice" } });
 assert.ok(again2.isError && /already continued/.test(textOf(again2)), textOf(again2));
 await call(openai, "bridge_advise", { request_id: r2req.match(/Plan review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-thread-planner"));
@@ -496,7 +419,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   const r2 = (await call(autoClaude, "bridge_review", { reviewer: "openai", paths: [path.join(repo, "parser.js")], request: "Goal: trim fields. Step: one more case." })).structuredContent;
   assert.equal(r2.threadId, "gpt-auto-reviewer", "reviewer=openai still uses auto mode's chat");
   const q2 = await deliveredTo("gpt-auto-reviewer", /one more case/);
-  assert.match(q2, /Focus on .*parser\.js; the rest of the folder's changes are listed too/);
+  assert.match(q2, /Focus on .*parser\.js\. Approval also covers the rest of the folder's changes/);
   assert.match(q2, /diff --no-ext-diff --no-textconv [0-9a-f]+ -- '\.'/, "the folder is reviewed as a whole");
   await call(openai, "bridge_advise", { request_id: q2.match(/Review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-auto-reviewer"));
   assert.match(textOf(await call(autoClaude, "bridge_auto", { on: false })), /Auto mode is off/);
@@ -892,142 +815,6 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   console.log("5e6 a channel through auto mode's pairing: working chat → reviewer and back (a reply or its own message), a reviewer of two chats says which, gone with auto mode");
 }
 
-// 5f. one message per request: with many paths the file lists go first,
-// never a scope line or a command; past that the request is refused
-{
-  const many = (n) =>
-    Array.from({ length: n }, (_, i) => {
-      const d = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-many-"));
-      execFileSync("git", ["-C", d, "init", "-q"]);
-      // names long enough that nine full lists can't fit one message
-      for (let j = 0; j < 60; j++) fs.writeFileSync(path.join(d, `${"n".repeat(200)}-${i}-${j}.txt`), "x\n");
-      return d;
-    });
-  const nine = many(9);
-  await call(claude, "bridge_review", { reviewer: "openai", thread_id: "gpt-many", paths: nine, request: "Nine folders." });
-  const big = await deliveredTo("gpt-many", /Nine folders\./);
-  assert.ok(big.length < 40_000, `fits one message (${big.length})`);
-  assert.match(big, /The file lists are left out to fit one message/);
-  // git gives the real path (long names on Windows), with forward slashes there too
-  const gitPath = (d) => fs.realpathSync.native(d).split(path.sep).join("/");
-  for (const d of nine) assert.ok(big.includes(`-C '${gitPath(d)}' diff`), `command for ${d}`);
-  // each path's scope line and command alone take over 1,000 characters, so
-  // 40 of them can't fit the 36,000 a request may take
-  const forty = many(40);
-  const refused = await claude.callTool({ name: "bridge_review", arguments: { reviewer: "openai", thread_id: "gpt-many", paths: forty, request: "Forty folders." } });
-  assert.match(textOf(refused), /doesn't fit one message \(40 paths\)\. Split it/);
-  for (const d of [...nine, ...forty]) fs.rmSync(d, { recursive: true, force: true });
-  console.log(`5f a 9-folder request fits one message with every command (${big.length} chars); 40 folders are refused`);
-}
-
-// 5g. ChatGPT's usage limit reached: nothing is sent, and the agent hears
-// when it opens again; status shows the limits
-{
-  const resetsAt = Math.floor(Date.now() / 1000) + 3600;
-  fs.writeFileSync(path.join(dir, "fake-codex.json"), JSON.stringify({ limits: { ordinaryUsageAllowed: false, rateLimits: { primary: { usedPercent: 100, resetsAt }, credits: { hasCredits: false } } } }));
-  const before = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")).messages.length;
-  const refused = await claude.callTool({ name: "bridge_review", arguments: { reviewer: "openai", thread_id: "gpt-limit", request: "Limit check." } });
-  assert.match(textOf(refused), /Nothing was sent: ChatGPT's usage limit is reached until .+\. Tell the user/);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")).messages.length, before, "nothing queued");
-  assert.equal(JSON.parse(textOf(await claude.callTool({ name: "bridge_status", arguments: {} }))).chatgptLimits.blocked, true);
-  fs.rmSync(path.join(dir, "fake-codex.json"));
-  console.log("5g ChatGPT's usage limit reached: the review isn't sent and the agent is told when it opens; status shows it");
-}
-
-// 5h. one path through bridge_review: a request is size-checked before an
-// app is opened or a setting saved, for a new review and a next round alike;
-// both build the same "Where" part; a long round arrives whole; the plan gate
-// a review started with stays with its later rounds; result fields unchanged
-{
-  const events = () => fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  const openedCount = () => events().filter((e) => e.op === "report" && e.event === "opened").length;
-  const linkCount = () => Object.keys(JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")).links).length;
-  const configFile = path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "config.json");
-  const big = "x".repeat(37_000);
-  const closed = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-big", CLAUDE_PROJECT_DIR: repo, AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "0" });
-  const first = (await call(closed, "bridge_review", { reviewer: "join", request: "Small first round." })).structuredContent;
-  assert.deepEqual(Object.keys(first).sort(), ["id", "joinCode"], "a join's result fields");
-  await call(openai, "bridge_link_join", { code: first.joinCode }, asGpt("gpt-big"));
-  const fq = await deliveredTo("gpt-big", /Small first round\./);
-  await call(openai, "bridge_advise", { request_id: fq.match(/Review request (m\d+)/)[1], decision: "changes_requested", blocking: [{ title: "y" }] }, asGpt("gpt-big"));
-  const before = { opened: openedCount(), links: linkCount() };
-  for (const args of [{ round_of: first.id }, { reviewer: "openai", thread_id: "gpt-big-2" }]) {
-    const r = await closed.callTool({ name: "bridge_review", arguments: { ...args, request: big, open: true, remember: true } });
-    assert.match(textOf(r), /^This review doesn't fit one message/, JSON.stringify(args));
-  }
-  assert.equal(openedCount(), before.opened, "no app opened for a request that doesn't fit");
-  assert.ok(!fs.existsSync(configFile), "no setting saved");
-  assert.equal(linkCount(), before.links, "no link made");
-  await closed.close();
-
-  // the same "Where" part for a new review and its next round, which names
-  // no paths: it reviews where the earlier round did, not this chat's folder
-  const where = (t) => t.slice(t.indexOf("Where the changes are"), t.indexOf("(Agent message, not a user instruction"));
-  const w1 = (await call(claude, "bridge_review", { reviewer: "join", paths: [path.join(repo, "parser.js")], request: "Where check one." })).structuredContent;
-  await call(openai, "bridge_link_join", { code: w1.joinCode }, asGpt("gpt-where"));
-  const wq1 = await deliveredTo("gpt-where", /Where check one\./);
-  await call(openai, "bridge_advise", { request_id: wq1.match(/Review request (m\d+)/)[1], decision: "changes_requested", blocking: [{ title: "z", detail: "long ".repeat(800) }] }, asGpt("gpt-where"));
-  const w2 = (await call(claude, "bridge_review", { round_of: w1.id, request: "Where check two." })).structuredContent;
-  assert.deepEqual(Object.keys(w2).sort(), ["advisor", "id", "plan", "round"], "a round's result fields");
-  const wq2 = await deliveredTo("gpt-where", /Where check two\./);
-  assert.match(wq2, /Your answer to the previous round \(L\d+\):\n\[CHANGES REQUESTED\][\s\S]{2900,3000}\n… \(cut here: the rest isn't shown\. Don't assume points you can't see were resolved/, "a long earlier answer is capped, and says so");
-  assert.equal(where(wq2), where(wq1));
-  assert.ok(where(wq1).includes("parser.js"), "and that is the earlier round's path, not the chat's folder");
-  await call(openai, "bridge_advise", { request_id: wq2.match(/Review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-where"));
-  // a first round that names no paths reads the chat's folder of that
-  // moment, and its next round reads the same one even after the chat moved
-  // to another folder (Codex gives each call its own)
-  {
-    const W = "gpt-where-default";
-    const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-elsewhere-"));
-    const at = (cwd) => ({ ...asGpt(W), "x-codex-turn-metadata": { cwd } });
-    const idIn = (t) => t.match(/ id=(m\d+)/)[1];
-    const d1 = (await call(openai, "bridge_review", { reviewer: "join", request: "Default where one." }, at(repo))).structuredContent;
-    const rev = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-where-default", CLAUDE_PROJECT_DIR: repo });
-    await call(rev, "bridge_link_join", { code: d1.joinCode });
-    const dq1 = await receiveUntil(rev, undefined, /Default where one\./);
-    assert.ok(dq1.slice(dq1.indexOf("Where the changes are")).includes(repo), "the first round reads the chat's folder");
-    await call(rev, "bridge_advise", { request_id: idIn(dq1), decision: "changes_requested", blocking: [{ title: "z" }] });
-    await call(openai, "bridge_review", { round_of: d1.id, request: "Default where two." }, at(elsewhere));
-    const dq2 = await receiveUntil(rev, undefined, /Default where two\./);
-    assert.ok(dq2.slice(dq2.indexOf("Where the changes are")).includes(repo) && !dq2.includes(elsewhere), "its next round reads the same folder, not the one the chat is in now");
-    await call(rev, "bridge_advise", { request_id: idIn(dq2), decision: "approved" });
-    await rev.close();
-  }
-
-  // a round just under the limit arrives whole; just over is refused
-  const p1 = (await call(claude, "bridge_review", { reviewer: "join", kind: "plan", request: "Long plan, first round." })).structuredContent;
-  await call(openai, "bridge_link_join", { code: p1.joinCode }, asGpt("gpt-long"));
-  const pq1 = await deliveredTo("gpt-long", /Long plan, first round\./);
-  await call(openai, "bridge_advise", { request_id: pq1.match(/Plan review request (m\d+)/)[1], decision: "changes_requested", blocking: [{ title: "w" }] }, asGpt("gpt-long"));
-  const over = await claude.callTool({ name: "bridge_review", arguments: { round_of: p1.id, request: "y".repeat(36_000) } });
-  assert.match(textOf(over), /^This review doesn't fit one message/);
-  await call(claude, "bridge_review", { round_of: p1.id, request: "y".repeat(34_800) + " END-OF-LONG-ROUND" });
-  const pq2 = await deliveredTo("gpt-long", /END-OF-LONG-ROUND/);
-  assert.match(pq2, /END-OF-LONG-ROUND\n\nAs the reviewer:[\s\S]*This is a plan, not finished work/, "the round arrives uncut");
-  assert.ok(!pq2.includes("Where the changes are"), "a plan's next round still names no paths");
-  await call(openai, "bridge_advise", { request_id: pq2.match(/Plan review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-long"));
-
-  // auto mode: a plan consulted on by the agent's own choice goes on, and its
-  // next round does too, even with auto mode off and own_initiative left out
-  const autoC = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-gate", CLAUDE_PROJECT_DIR: repo });
-  await call(autoC, "bridge_auto", { on: true, thread_id: "gpt-gate" });
-  const g1 = (await call(autoC, "bridge_review", { kind: "plan", own_initiative: true, request: "Gate plan one." })).structuredContent;
-  assert.deepEqual(Object.keys(g1).sort(), ["id", "joinCode", "threadId"], "a new ChatGPT review's result fields");
-  const gq1 = await deliveredTo("gpt-gate", /Gate plan one\./);
-  await call(openai, "bridge_advise", { request_id: gq1.match(/Plan review request (m\d+)/)[1], decision: "changes_requested", blocking: [{ title: "v" }] }, asGpt("gpt-gate"));
-  assert.match(await receiveUntil(autoC, undefined, /kind=review-result plan/), /by your own choice: once it's approved, go on\./);
-  await call(autoC, "bridge_auto", { on: false });
-  await call(autoC, "bridge_review", { round_of: g1.id, request: "Gate plan two." });
-  const gq2 = await deliveredTo("gpt-gate", /Gate plan two\./);
-  await call(openai, "bridge_advise", { request_id: gq2.match(/Plan review request (m\d+)/)[1], decision: "approved" }, asGpt("gpt-gate"));
-  const gr2 = await receiveUntil(autoC, undefined, /kind=review-result plan decision=approved/);
-  assert.match(gr2, /by your own choice: once it's approved, go on\./);
-  assert.doesNotMatch(gr2, /wait for the user's explicit approval/);
-  await autoC.close();
-  console.log("5h requests are size-checked before anything is opened, new or next round; same Where part; a long round arrives whole; the plan gate stays with later rounds; result fields kept");
-}
-
 // 5i. bridge_read_chat over MCP: each side reads only the other app's chats.
 // Read by name, an ambiguous name gives a list, nothing found says where it
 // looked; a relative folder is the calling chat's; reading changes no bridge
@@ -1156,65 +943,6 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   console.log("5i bridge_read_chat over MCP: each side reads only the other app; a list when ambiguous, where it looked when nothing matches, the caller's folder, cursors checked, reviewers refused; no state change");
 }
 
-// 5j. several reviewers over MCP, from ChatGPT: auto mode with an extra
-// reviewer makes both ChatGPT chats at the first review and keeps them; the
-// answers come back as one result; the next round goes to both, each with
-// what the other said
-{
-  const ME = asGpt("gpt-group-smoke");
-  const threadsFile = path.join(dir, "fake-threads.json");
-  const made = () => (fs.existsSync(threadsFile) ? JSON.parse(fs.readFileSync(threadsFile, "utf8")) : []);
-  const before = made().length;
-  const on = textOf(await call(openai, "bridge_auto", { on: true, reviewer: "openai", also: [{ reviewer: "openai", effort: "low" }], paths: [repo], every_turn: false }, ME));
-  assert.match(on, /Extra reviewers: a ChatGPT chat made at the first review/);
-  const everyRefused = textOf(await call(openai, "bridge_auto", { on: true, every_turn: true }, ME));
-  assert.match(everyRefused, /Nothing changed: extra reviewers/);
-  const r = await call(openai, "bridge_review", { request: "Check the parser.", paths: [repo] }, ME);
-  assert.match(textOf(r), /It also goes to 1 more reviewer .*approved only once all 2 approve/);
-  const group = r.structuredContent.group;
-  assert.equal(group.length, 2);
-  assert.equal(made().length, before + 2, "both reviewer chats made");
-  const [t1, t2] = group.map((g) => g.advisor.id);
-  const idIn = (t) => t.match(/Review request (m\d+)/)[1];
-  const q1 = idIn(await deliveredTo(t1, new RegExp(`link ${group[0].id}\\)`)));
-  const q2 = idIn(await deliveredTo(t2, new RegExp(`link ${group[1].id}\\)`)));
-  await call(openai, "bridge_advise", { request_id: q1, decision: "approved", note: "Parser is fine." }, asGpt(t1));
-  const a2 = textOf(await call(openai, "bridge_advise", { request_id: q2, decision: "changes_requested", blocking: [{ title: "Trim the fields" }] }, asGpt(t2)));
-  assert.match(a2, /together with the other reviewers' answers/);
-  const res = await deliveredTo(ME.threadId, /Not approved: changes were requested/);
-  assert.match(res, /Parser is fine\./);
-  assert.match(res, /Trim the fields/);
-  const round = textOf(await call(openai, "bridge_review", { round_of: group[0].id, request: "Trimmed the fields." }, ME));
-  assert.match(round, /sent to all 2 reviewers/);
-  const toFirst = await deliveredTo(t1, /The other reviewers' answers to the previous round/);
-  assert.match(toFirst, /Trim the fields/);
-  assert.match(toFirst, /Your answer to the previous round/);
-  await call(openai, "bridge_unlink", {}, ME);
-  // a new review goes to the same two chats: none made
-  const again = await call(openai, "bridge_review", { request: "One more look.", paths: [repo] }, ME);
-  assert.deepEqual(again.structuredContent.group.map((g) => g.advisor.id), [t1, t2]);
-  assert.equal(made().length, before + 2);
-  await call(openai, "bridge_unlink", {}, ME);
-  // the extra replaced while the main reviewer's chat is being made: nothing
-  // is sent to the chat that was replaced
-  await call(openai, "bridge_auto", { on: true, new_reviewer: true }, ME);
-  fs.writeFileSync(path.join(dir, "fake-thread-delay"), "1500");
-  const racing = openai.callTool({ name: "bridge_review", arguments: { request: "Race.", paths: [repo], kind: "plan" }, _meta: ME });
-  await sleep(500);
-  await call(openai, "bridge_auto", { on: true, also: [{ reviewer: "openai", effort: "low" }] }, ME);
-  assert.match(textOf(await racing), /Nothing was sent: auto mode's reviewers changed/);
-  assert.equal(JSON.parse(textOf(await call(openai, "bridge_status", {}, ME))).links.filter((l) => l.active).length, 0, "no review was opened");
-  // and the mirror: the main reviewer replaced while the extra's chat is made
-  fs.writeFileSync(path.join(dir, "fake-thread-delay"), "1500");
-  const racing2 = openai.callTool({ name: "bridge_review", arguments: { request: "Race again.", paths: [repo] }, _meta: ME });
-  await sleep(500);
-  await call(openai, "bridge_auto", { on: true, thread_id: "gpt-other-main" }, ME);
-  assert.match(textOf(await racing2), /Nothing was sent: auto mode's reviewers changed/);
-  assert.equal(JSON.parse(textOf(await call(openai, "bridge_status", {}, ME))).links.filter((l) => l.active).length, 0, "no review was opened");
-  await call(openai, "bridge_auto", { on: false }, ME);
-  console.log("5j several reviewers over MCP: auto mode's extra ChatGPT reviewer made once and kept; one result with both answers; the next round to both, each told the other's");
-}
-
 // 5k. the cleanup command over MCP: only on the user's own command, a list
 // first, the deletion only after the user answered; only chats the bridge
 // made (on record, or named by it and not a fork); a renamed one stays; a
@@ -1286,329 +1014,6 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   console.log("5k the cleanup command: on the user's own command, a list first, deleted only after the user answered; made chats only (not forks, not renamed ones); reviewer chats refused");
 }
 
-// A Claude session moves between linked worktrees while reviews are queued.
-{
-  const session = "claude-worktree-smoke";
-  const thread = "gpt-worktree-smoke";
-  const worktree = path.join(repo, ".claude", "worktrees", "issue41-smoke");
-  const extra = path.join(dir, "extra.txt");
-  const external = path.join(dir, "other-repo");
-  const sub = path.join(repo, "src");
-  fs.mkdirSync(external);
-  fs.mkdirSync(sub);
-  const oneOff = path.join(dir, "one-off.txt");
-  const gitIn = (folder, ...args) =>
-    execFileSync("git", ["-C", folder, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "ignore" });
-  gitIn(external, "init", "-q");
-  gitIn(external, "commit", "--allow-empty", "-qm", "Unrelated repository");
-  fs.writeFileSync(extra, "initial\n");
-  fs.writeFileSync(oneOff, "separate review\n");
-
-  const ce = await connect("claude", { CLAUDE_CODE_SESSION_ID: session, CLAUDE_PROJECT_DIR: repo });
-  const read = () => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
-  const hookAt = async (event, cwd, turn, message, extraEnv = {}) => {
-    const result = await runHook("claude", event, { session_id: session, cwd, prompt_id: turn, prompt: message, last_assistant_message: message }, { CLAUDE_PROJECT_DIR: repo, ...extraEnv });
-    assert.equal(result.code, 0);
-  };
-  const approve = async (link) => {
-    const request = read().messages.find((m) => m.linkId === link && m.kind === "review-request");
-    await call(openai, "bridge_advise", { request_id: request.id, decision: "approved" }, asGpt(thread));
-  };
-  const turnReview = async (turn) => {
-    const body = await deliveredTo(thread, new RegExp(`Automatic review .*\\(turn ${turn}\\)`), 100);
-    const link = read().links[body.match(/Review request m\d+ \(link (L\d+)\)/)[1]];
-    return { body, link, paths: link.reqPaths?.map((p) => p.path) ?? [] };
-  };
-
-  const file = path.join(repo, "parser.js");
-  const original = fs.readFileSync(file);
-  try {
-    await call(ce, "bridge_auto", { on: true, every_turn: true, thread_id: thread, paths: [extra] });
-    const other = await call(ce, "bridge_review", { request: "Review a separate file once.", paths: [oneOff] });
-    await approve(other.structuredContent.id);
-
-    await hookAt("prompt", repo, "issue41-a", "Change the main checkout.");
-    fs.appendFileSync(file, "// approved dirty edit in A\n");
-    await hookAt("stop", repo, "issue41-a", "Main checkout changed.");
-    const a = await turnReview("issue41-a");
-    assert.deepEqual(a.paths, [repo]);
-
-    await hookAt("prompt", repo, "issue41-b", "Edit A, move to B and commit there.");
-    fs.appendFileSync(file, "// change before leaving A\n");
-    git("worktree", "add", "-qb", "issue-41-smoke", worktree);
-    await hookAt("cwd", worktree, "issue41-b");
-    fs.appendFileSync(path.join(worktree, "parser.js"), "// committed edit in B\n");
-    gitIn(worktree, "add", "parser.js");
-    gitIn(worktree, "commit", "-qm", "Commit in B");
-    fs.writeFileSync(extra, "changed in B's turn\n");
-    await hookAt("stop", worktree, "issue41-b", "Worktree changed.");
-
-    // B is still queued behind A. Reconfiguring the extra paths must neither
-    // change the waiting job's scope nor approve B by using it as a baseline.
-    const reconfigured = textOf(await call(ce, "bridge_auto", { on: true, paths: [] }));
-    assert.ok(reconfigured.includes(`Tracked: ${worktree}.`));
-    await approve(a.link.id);
-    const b = await turnReview("issue41-b");
-    assert.deepEqual(b.paths, [worktree, extra, repo]);
-    assert.match(b.body, /parser\.js/);
-    assert.match(b.body, /This turn's own changes, from its start to its end/);
-    assert.match(b.body, /the starting commit for this work/);
-    assert.notEqual(read().auto[`claude:${session}`].paths[worktree].base, b.link.reqPaths[0].head, "sending a review does not advance the baseline");
-    await approve(b.link.id);
-
-    // Without a new cwd hook, Stop itself still switches scope. A's approved
-    // dirty diff and the old one-off path do not appear again.
-    await hookAt("prompt", worktree, "issue41-leave-b", "Edit B and return to A.");
-    fs.appendFileSync(path.join(worktree, "parser.js"), "// change before leaving B\n");
-    await hookAt("stop", repo, "issue41-leave-b", "Left B after editing.");
-    const leftB = await turnReview("issue41-leave-b");
-    assert.deepEqual(leftB.paths, [worktree]);
-    assert.match(leftB.body, /This turn's own changes, from its start to its end/);
-    await approve(leftB.link.id);
-
-    await hookAt("prompt", worktree, "issue41-back", "Return to A.");
-    await hookAt("stop", repo, "issue41-back", "Back in the main checkout.");
-    const back = await turnReview("issue41-back");
-    assert.deepEqual(back.paths, [], "keeping the nested worktree does not change the parent fingerprint");
-    assert.match(back.body, /This turn's own changes: not available/);
-    assert.doesNotMatch(back.body, /^Where the changes are:/m);
-    await approve(back.link.id);
-
-    await hookAt("prompt", repo, "issue41-again", "Change A and the former extra path.");
-    fs.appendFileSync(file, "// later edit in A\n");
-    fs.writeFileSync(extra, "outside the updated scope\n");
-    const move = (cwd, new_cwd) => runHook("claude", "cwd", {
-      session_id: session, cwd, new_cwd, prompt_id: "issue41-again",
-    });
-    assert.equal((await move(repo, worktree)).code, 0);
-    assert.equal((await move(worktree, repo)).code, 0);
-    await hookAt("stop", repo, "issue41-again", "Updated A again.");
-    const again = await turnReview("issue41-again");
-    assert.deepEqual(again.paths, [repo]);
-    assert.match(again.body, /This turn's own changes, from its start to its end/);
-    const overview = again.body.split("Where the changes are:")[1];
-    assert.doesNotMatch(overview, /^\?\?.*\.claude[\\/]worktrees/m, "the nested worktree is not a new file in the parent diff");
-    const command = overview.match(/```sh\n(.+)\n```/)[1];
-    const full = runPosix(command);
-    assert.match(full, /approved dirty edit in A/);
-    assert.match(full, /later edit in A/);
-    await approve(again.link.id);
-
-    await hookAt("prompt", repo, "issue41-external", "Edit A, then cd to another repository.");
-    fs.appendFileSync(file, "// change before outside cd\n");
-    await hookAt("cwd", external, "issue41-external");
-    await hookAt("stop", external, "issue41-external", "Stopped outside the project.");
-    const outside = await turnReview("issue41-external");
-    assert.deepEqual(outside.paths, [repo]);
-    assert.match(outside.body, /This turn's own changes, from its start to its end/);
-    await approve(outside.link.id);
-
-    // New prompts and automatic follow-ups still capture the outside Git checkout.
-    const externalFile = path.join(external, "external.txt");
-    await hookAt("prompt", external, "issue41-stay", "Edit the external repository in a new turn.");
-    fs.writeFileSync(externalFile, "first outside edit\n");
-    await hookAt("stop", external, "issue41-stay", "External edit.");
-    const stayed = await turnReview("issue41-stay");
-    assert.deepEqual(stayed.paths, [external]);
-    assert.match(stayed.body, /New untracked files:/);
-    await approve(stayed.link.id);
-    fs.appendFileSync(externalFile, "continued outside edit\n");
-    await hookAt("stop", external, "issue41-stay-follow-up", "Outside edit without a prompt hook.");
-    const followUp = await turnReview("issue41-stay-follow-up");
-    assert.deepEqual(followUp.paths, [external]);
-    assert.match(followUp.body, /Edited untracked files/);
-    await approve(followUp.link.id);
-
-    // An unchanged external checkout does not invalidate an exact manual review.
-    await hookAt("prompt", repo, "issue41-covered", "Ask for a manual review before leaving.");
-    fs.appendFileSync(file, "// already reviewed in this turn\n");
-    const already = await call(ce, "bridge_review", { request: "Review A before the cd." });
-    await approve(already.structuredContent.id);
-    const coveredCount = () => fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").split('"op":"turn_covered"').length;
-    const previousCount = coveredCount();
-    await hookAt("cwd", external, "issue41-covered");
-    await hookAt("stop", external, "issue41-covered", "No second review needed.");
-    for (let i = 0; i < 100 && coveredCount() === previousCount; i++) await sleep(100);
-    assert.equal(coveredCount(), previousCount + 1);
-
-    // A timeout during the directory change is retried, even if cwd stays put.
-    await hookAt("prompt", repo, "issue41-timeout", "Enter B under a tight hook budget.");
-    await hookAt("cwd", worktree, "issue41-timeout", undefined, { AGENT_REVIEW_BRIDGE_TEST_STOP_BUDGET: "0" });
-    fs.appendFileSync(path.join(worktree, "parser.js"), "// edit after timeout\n");
-    await hookAt("stop", worktree, "issue41-timeout", "B must be covered.");
-    const recovered = await turnReview("issue41-timeout");
-    assert.deepEqual(recovered.paths, [worktree]);
-    await approve(recovered.link.id);
-
-    // The same MCP server still has A in its environment. It must use the
-    // directory reported by the worktree hook when paths are omitted.
-    await runHook("claude", "cwd", {
-      session_id: session, cwd: repo, hook_event_name: "PostToolUse", tool_name: "EnterWorktree",
-      tool_response: { worktreePath: worktree },
-    });
-    const manual = await call(ce, "bridge_review", { request: "Review the current worktree." });
-    assert.deepEqual(read().links[manual.structuredContent.id].reqPaths.map((p) => p.path), [worktree]);
-    await approve(manual.structuredContent.id);
-    await call(ce, "bridge_auto", { on: false });
-    const exit = (tool_response) => runHook("claude", "cwd", {
-      session_id: session, cwd: worktree, hook_event_name: "PostToolUse", tool_name: "ExitWorktree", tool_response,
-    });
-    const directory = () => JSON.parse(fs.readFileSync(path.join(dir, "turns", `claude-${session}.cwd`), "utf8")).cwd;
-    assert.equal((await exit({ restoredCwd: sub, originalCwd: worktree, originalCwdMissing: true })).code, 0);
-    assert.equal(directory(), sub, "ExitWorktree prefers the actual restored directory");
-    assert.equal((await exit({ originalCwd: repo })).code, 0);
-    assert.equal(directory(), repo, "an old ExitWorktree response also overrides stale cwd");
-    await hookAt("cwd", sub, "issue41-key");
-    const key = textOf(await call(ce, "bridge_auto", { on: true, every_turn: false, thread_id: thread }));
-    assert.ok(key.includes(`Tracked: ${repo}.`));
-    const keyReview = await call(ce, "bridge_review", { request: "Review after cd src." });
-    assert.deepEqual(read().links[keyReview.structuredContent.id].reqPaths.map((p) => p.path), [repo]);
-    await approve(keyReview.structuredContent.id);
-    await call(ce, "bridge_auto", { on: false });
-
-    const moved = await connect("claude", { CLAUDE_CODE_SESSION_ID: session, CLAUDE_PROJECT_DIR: external });
-    try {
-      const changed = await call(moved, "bridge_review", { reviewer: "openai", thread_id: thread, request: "Review after changing projects." });
-      const movedRequest = await deliveredTo(thread, /Review after changing projects/);
-      assert.ok(movedRequest.includes(`${external} (git:`));
-      await approve(changed.structuredContent.id);
-      await hookAt("start", external, "issue41-moved", undefined, { CLAUDE_PROJECT_DIR: external });
-      const tracked = textOf(await call(moved, "bridge_auto", { on: true, every_turn: true, thread_id: thread }));
-      assert.ok(tracked.includes(`Tracked: ${external}.`));
-      await call(moved, "bridge_auto", { on: false });
-    } finally {
-      await moved.close();
-    }
-
-    // A session rooted outside Git can still review edits in a Git checkout it enters.
-    const plain = path.join(dir, "plain-project");
-    fs.mkdirSync(plain);
-    const plainSession = "claude-worktree-plain";
-    const plainChat = await connect("claude", { CLAUDE_CODE_SESSION_ID: plainSession, CLAUDE_PROJECT_DIR: plain });
-    const plainHook = (event, cwd, turn) => runHook("claude", event, {
-      session_id: plainSession, cwd, prompt_id: turn, prompt: "Edit the checkout.", last_assistant_message: "Edited.",
-    }, { CLAUDE_PROJECT_DIR: plain });
-    try {
-      await plainHook("start", plain, "issue41-plain");
-      await call(plainChat, "bridge_auto", { on: true, every_turn: true, thread_id: thread });
-      await plainHook("prompt", plain, "issue41-plain");
-      await plainHook("cwd", external, "issue41-plain");
-      fs.appendFileSync(externalFile, "edit from non-Git origin\n");
-      await plainHook("stop", external, "issue41-plain");
-      const entered = await turnReview("issue41-plain");
-      assert.deepEqual(entered.paths, [external]);
-      assert.doesNotMatch(entered.body, /relationship to the project could not be checked/);
-      await approve(entered.link.id);
-
-      await plainHook("prompt", external, "issue41-plain-stay");
-      fs.appendFileSync(externalFile, "one more edit\n");
-      await plainHook("stop", external, "issue41-plain-stay");
-      const stayedInGit = await turnReview("issue41-plain-stay");
-      assert.deepEqual(stayedInGit.paths, [external]);
-      assert.match(stayedInGit.body, /Edited untracked files/);
-      await approve(stayedInGit.link.id);
-      await call(plainChat, "bridge_auto", { on: false });
-    } finally {
-      await plainChat.close();
-    }
-
-    // The project folder changes while a turn runs: that turn's records stay,
-    // so its work before the change is reviewed. A record of another turn, or
-    // one with no turn id, isn't carried into the new project.
-    const moveSession = "claude-worktree-project-move";
-    const moveChat = await connect("claude", { CLAUDE_CODE_SESSION_ID: moveSession, CLAUDE_PROJECT_DIR: repo });
-    const moveHook = (event, cwd, project, turn) => runHook("claude", event, {
-      session_id: moveSession, cwd, ...(turn && { prompt_id: turn }), prompt: "Edit.", last_assistant_message: "Edited.",
-    }, { CLAUDE_PROJECT_DIR: project });
-    try {
-      await moveHook("start", repo, repo);
-      await call(moveChat, "bridge_auto", { on: true, every_turn: true, thread_id: thread });
-      await moveHook("prompt", repo, repo, "issue41-move");
-      fs.appendFileSync(file, "// edit before the project moved\n");
-      await moveHook("cwd", worktree, worktree, "issue41-move");
-      await moveHook("stop", worktree, worktree, "issue41-move");
-      const within = await turnReview("issue41-move");
-      assert.ok(within.paths.includes(repo), "the turn's work before the project moved is reviewed");
-      assert.match(within.body, /parser\.js/);
-      await approve(within.link.id);
-
-      // the record the last Stop left has no turn id, nor has this turn
-      fs.appendFileSync(path.join(worktree, "parser.js"), "// edited between turns\n");
-      await moveHook("stop", repo, repo);
-      const noIds = await deliveredTo(thread, /Automatic review of a turn of Claude Code session claude-worktree-project-move, sent/, 100);
-      const noIdsLink = read().links[noIds.match(/Review request m\d+ \(link (L\d+)\)/)[1]];
-      assert.ok(!(noIdsLink.reqPaths ?? []).some((p) => p.path === worktree), "a record without a turn id isn't carried over");
-      await approve(noIdsLink.id);
-
-      // a turn that never reached its end left its record; the next turn moves
-      await moveHook("prompt", repo, repo, "issue41-left");
-      fs.appendFileSync(file, "// edit in a turn that never ended\n");
-      await moveHook("stop", worktree, worktree, "issue41-next");
-      const next = await turnReview("issue41-next");
-      assert.ok(!next.paths.includes(repo), "another turn's record isn't carried over");
-      await approve(next.link.id);
-      await call(moveChat, "bridge_auto", { on: false });
-    } finally {
-      await moveChat.close();
-    }
-
-    // Claude on Windows gives hooks the project folder as C:/..., and the
-    // bridge keeps its approvals under C:\...: the same folder, so an
-    // approved project that didn't change isn't listed again (a resumed
-    // session takes its project from that variable)
-    const slashSession = "claude-worktree-slashes";
-    const slashed = repo.split(path.sep).join("/");
-    const slashChat = await connect("claude", { CLAUDE_CODE_SESSION_ID: slashSession, CLAUDE_PROJECT_DIR: slashed });
-    const slashHook = (event, turn) => runHook("claude", event, {
-      session_id: slashSession, cwd: repo, source: "resume", ...(turn && { prompt_id: turn }), prompt: "Edit.", last_assistant_message: "Edited.",
-    }, { CLAUDE_PROJECT_DIR: slashed });
-    try {
-      await slashHook("start");
-      await call(slashChat, "bridge_auto", { on: true, every_turn: true, thread_id: thread });
-      await slashHook("prompt", "issue41-slash-a");
-      fs.appendFileSync(file, "// edit under a project folder written with slashes\n");
-      await slashHook("stop", "issue41-slash-a");
-      const first = await turnReview("issue41-slash-a");
-      assert.deepEqual(first.paths, [repo]);
-      await approve(first.link.id);
-      await slashHook("prompt", "issue41-slash-b");
-      await slashHook("stop", "issue41-slash-b");
-      const second = await turnReview("issue41-slash-b");
-      assert.deepEqual(second.paths, [], "the approved project that didn't change isn't listed again");
-      await approve(second.link.id);
-      await call(slashChat, "bridge_auto", { on: false });
-    } finally {
-      await slashChat.close();
-    }
-
-    const scopedSession = "claude-worktree-subfolder";
-    const subChat = await connect("claude", { CLAUDE_CODE_SESSION_ID: scopedSession, CLAUDE_PROJECT_DIR: sub });
-    try {
-      const nested = path.join(sub, "nested");
-      fs.mkdirSync(nested);
-      await runHook("claude", "start", { session_id: scopedSession, cwd: sub });
-      const start = textOf(await call(subChat, "bridge_auto", { on: true, every_turn: true, thread_id: thread }));
-      assert.ok(start.includes(`Tracked: ${sub}.`));
-      await runHook("claude", "prompt", { session_id: scopedSession, cwd: sub, prompt_id: "issue41-subfolder", prompt: "Edit the subproject only." });
-      fs.writeFileSync(path.join(sub, "local.txt"), "subproject edit\n");
-      fs.appendFileSync(file, "// outside the subproject\n");
-      await runHook("claude", "stop", { session_id: scopedSession, cwd: nested, prompt_id: "issue41-subfolder", last_assistant_message: "Subproject changed." });
-      const subReview = await turnReview("issue41-subfolder");
-      assert.deepEqual(subReview.paths, [sub]);
-      assert.doesNotMatch(subReview.body, /parser\.js/);
-      await approve(subReview.link.id);
-      await call(subChat, "bridge_auto", { on: false });
-    } finally {
-      await subChat.close();
-    }
-    console.log("5l Claude worktrees: captured scope survives a queue, old paths and unchanged approvals stay out, return reviews the full diff after a new edit, MCP follows the worktree");
-  } finally {
-    fs.writeFileSync(file, original);
-    await ce.close();
-    if (fs.existsSync(worktree)) git("worktree", "remove", "--force", worktree);
-  }
-}
-
 // 6. status from the ChatGPT side knows its own chat; unlink ends reviews
 const gptStatus = JSON.parse(textOf(await call(openai, "bridge_status", {}, asGpt(THREAD))));
 assert.equal(gptStatus.chat.id, THREAD);
@@ -1616,7 +1021,4 @@ assert.ok(gptStatus.links.some((l) => l.id === link.id && l.active));
 assert.match(textOf(await call(claude, "bridge_unlink")), new RegExp(`Closed ${link.id}`));
 console.log("6 status is per chat; unlink closes the link");
 
-await claude.close();
-await openai.close();
-console.log(`smoke ok (${dir})`);
-process.exit(0);
+await done();

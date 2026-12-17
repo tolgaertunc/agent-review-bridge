@@ -9,6 +9,9 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { findCodexCli, findClaudeCli, commandOf, SERVER_ENV, samePath, processInfo } from "../src/platform.mjs";
 import { SETTINGS, DEFAULTS } from "../src/config.mjs";
+import { ports } from "./testkit.mjs";
+
+const port = ports(import.meta.filename);
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-doctor-"));
 // None of the bridge's variables from this shell (one set here would change
@@ -21,7 +24,7 @@ const env = {
   CODEX_HOME: path.join(root, "codex"),
   AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR: path.join(root, "antigravity"),
   AGENT_REVIEW_BRIDGE_DIR: path.join(root, "data"),
-  AGENT_REVIEW_BRIDGE_PORT: "7489",
+  AGENT_REVIEW_BRIDGE_PORT: port(0),
   AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(root, "config"),
   // where a server started without AGENT_REVIEW_BRIDGE_DIR looks: never the
   // user's own data folder
