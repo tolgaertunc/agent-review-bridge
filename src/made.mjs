@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { CHAT_ID } from "./antigravity.mjs";
 import { dataDir } from "./platform.mjs";
 import { listed, readJson } from "./files.mjs";
 
@@ -36,7 +37,7 @@ export function remember(kind, id, info = {}) {
 // { id, name?, project?, at? } for every chat of a kind on record
 export function madeOf(kind) {
   return listed(dirOf(kind))
-    .filter((n) => (kind === "gemini-app" ? /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(n) : n.endsWith(".json")))
+    .filter((n) => (kind === "gemini-app" ? CHAT_ID.test(n) : n.endsWith(".json")))
     .map((n) => {
       const id = kind === "gemini-app" ? n : n.slice(0, -5);
       return { ...readJson(path.join(dirOf(kind), n), {}), id };
