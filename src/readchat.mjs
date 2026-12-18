@@ -19,7 +19,7 @@ export const MAX_LIMIT = 60;
 export const MAX_MESSAGE = 25_000; // with MAX_TOOLS, below MAX_PAGE, so a page always shows one
 export const MAX_TOOLS = 2_000; // a unit's tool steps, in characters
 export const MAX_PAGE = 30_000;
-export const MAX_COMMAND = 160;
+const MAX_COMMAND = 160;
 // what a list keeps of a chat: enough to tell chats apart
 const MAX_NAME = 200;
 const MAX_FOLDER = 300;
@@ -51,6 +51,10 @@ export function inFolder(dir, folder) {
 const capped = (s, max) => (typeof s === "string" && s.length > max ? `${s.slice(0, max)}…` : s);
 // One list entry, its fields capped
 export const chatEntry = (c) => ({ ...c, name: capped(c.name, MAX_NAME), folder: capped(c.folder, MAX_FOLDER) });
+// A command, path or query in a tool step, on one line
+export const short = (s) => capped(String(s ?? "").replace(/\s+/g, " ").trim(), MAX_COMMAND);
+// The name of a chat without a title, from what its user first wrote
+export const untitled = (text) => (text ? `(untitled) ${text.replace(/\s+/g, " ").slice(0, 60)}` : "(untitled)");
 
 // ------------------------------------------------------------------ cursors
 

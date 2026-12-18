@@ -14,7 +14,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { findCodexCli, openUrl, dataDir, codexHome, commandOf } from "./platform.mjs";
-import { assemble, normalizeName, inFolder } from "./readchat.mjs";
+import { assemble, normalizeName, inFolder, short, untitled } from "./readchat.mjs";
 import { NOT_SET, openElsewhere } from "./config.mjs";
 import { errText } from "./common.mjs";
 import { readJson } from "./files.mjs";
@@ -519,7 +519,7 @@ export const RAW_BUDGET = 20; // raw pages per read call
 const cantList = (e) =>
   e.code === -32601 || /unknown variant `thread\//.test(e.message) ? new Error("this ChatGPT version can't list its chats") : e;
 
-const threadName = (t) => t.name || (t.preview ? `(untitled) ${t.preview.replace(/\s+/g, " ").slice(0, 60)}` : "(untitled)");
+const threadName = (t) => t.name || untitled(t.preview);
 const asChat = (t, archived) => ({
   app: "chatgpt",
   id: t.id,
@@ -626,11 +626,6 @@ export async function findChatgpt(s, { name, folder, archived, add, deadline = I
   }
 }
 
-const cmdShort = (s) => {
-  const t = String(s ?? "").replace(/\s+/g, " ").trim();
-  return t.length > 160 ? `${t.slice(0, 160)}…` : t;
-};
-
 // The app's own context around what the user typed (measured: an
 // <in-app-browser-context source="ambient-ui-state"> block, then "## My
 // request:"), left out like the app's notices on the Claude side
@@ -657,15 +652,15 @@ export function itemUnit({ item }) {
     case "commandExecution": {
       const cmd = item.commandActions?.map((a) => a.command).join("; ") || item.command;
       const outcome = item.exitCode != null ? `exit ${item.exitCode}` : item.status === "completed" ? "done" : `${item.status ?? "no result recorded"} (an attempt)`;
-      return { key, kind: "tool", at, tools: [`ran: ${cmdShort(cmd)} (${outcome})`] };
+      return { key, kind: "tool", at, tools: [`ran: ${short(cmd)} (${outcome})`] };
     }
     case "fileChange": {
       const files = (item.changes ?? []).map((c) => `${c.kind?.type ?? "change"} ${c.path}`).join(", ");
       const outcome = item.status === "completed" ? "applied" : `${item.status ?? "no result recorded"} (an attempt)`;
-      return { key, kind: "tool", at, tools: [`edited: ${cmdShort(files)} (${outcome})`] };
+      return { key, kind: "tool", at, tools: [`edited: ${short(files)} (${outcome})`] };
     }
     case "webSearch":
-      return { key, kind: "tool", at, tools: [`searched the web: ${cmdShort(item.action?.queries?.join(" | ") || item.query)}`] };
+      return { key, kind: "tool", at, tools: [`searched the web: ${short(item.action?.queries?.join(" | ") || item.query)}`] };
     case "mcpToolCall":
       return { key, kind: "tool", at, tools: [`called ${item.server}.${item.tool} (${item.error ? "failed" : (item.status ?? "no result recorded")})`] };
     default:
