@@ -28,9 +28,6 @@ export function ports(file) {
   };
 }
 
-// The environment of a broker with its data in dir: Codex and ChatGPT Desktop
-// faked, the latter counted as running unless a step says otherwise. port is
-// the port itself, as ports() gives it.
 export const bridgeEnv = (dir, port) => ({
   AGENT_REVIEW_BRIDGE_DIR: dir,
   AGENT_REVIEW_BRIDGE_PORT: port,
@@ -46,12 +43,8 @@ export const stateOf = (dir) => JSON.parse(fs.readFileSync(path.join(dir, "state
 export const jsonLines = (file) => fs.readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
 export const eventsOf = (dir) => jsonLines(path.join(dir, "events.jsonl"));
 
-// git in dir, with an identity of its own so it can commit anywhere; pass
-// { encoding: "utf8" } for what it prints
 export const gitFor = (dir, options = { stdio: "ignore" }) => (...args) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], options);
 
-// node's arguments for a process that runs body with the broker module as b;
-// how it's started, in which environment and how it ends is the caller's
 const brokerUrl = new URL("../src/broker.mjs", import.meta.url).href;
 export const brokerScript = (body) => ["--input-type=module", "-e", `const b = await import(${JSON.stringify(brokerUrl)}); ${body}`];
 
@@ -65,9 +58,6 @@ export async function ownBroker() {
   return broker;
 }
 
-// Runs src/hook.mjs as the apps do, with input on stdin exactly as given, and
-// resolves once it has ended, however it did (killAfter: killed after that
-// many ms).
 export const hook = path.resolve(import.meta.dirname, "../src/hook.mjs");
 export function spawnHook(app, event, input, { env = process.env, killAfter } = {}) {
   return new Promise((resolve) => {
@@ -100,8 +90,6 @@ export async function until(fn, ms = 4000, what = "", every = 50) {
 // what a broker under test does, looked for every 100 ms (the error says what)
 export const waitFor = (fn, what, ms = 30_000) => until(fn, ms, `for ${what}`, 100);
 
-// watches the event loop until the function it returns is called, which gives
-// the longest it was held, in ms
 export function watchLoop() {
   let worst = 0;
   let last = Date.now();

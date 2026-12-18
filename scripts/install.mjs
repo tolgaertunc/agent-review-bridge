@@ -94,7 +94,6 @@ const quick = (app, event) => ({
 // Claude's listener: background, wakes the session (exit 2) when a message
 // for it arrives; re-armed on every Stop and SessionStart
 const listener = (app, event) => ({ type: "command", command: hookCmd(app, event), asyncRewake: true, timeout: LISTEN_MAX_S });
-// An app's hooks (APP_HOOKS) as its settings take them: one group an event
 function hookGroups(app) {
   const groups = {};
   for (const { event, kind, wakes, matcher } of APP_HOOKS[app])

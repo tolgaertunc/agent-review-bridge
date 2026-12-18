@@ -260,7 +260,6 @@ function logEvent(event) {
   }
 }
 
-// A chat's listener that said it's alive lately: its record, or null
 export function listenerAlive(endpoint) {
   try {
     const l = JSON.parse(fs.readFileSync(listenerFile(endpoint), "utf8"));
@@ -1556,8 +1555,6 @@ class BrokerState {
     return this.s.messages.some((r) => r.replyTo === m.id);
   }
 
-  // Who waits for what comes of m: a review's requester (none: its link is no
-  // longer kept), or a plain message's sender
   waitingOn(m) {
     return m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
   }
@@ -2871,7 +2868,6 @@ class BrokerState {
     return l;
   }
 
-  // how the request of a retry starts, for a review with one reviewer
   retryHeading(failed, round) {
     return `Retry of round ${round} of review ${this.firstRound(failed).id}: the previous attempt (${failed.id}) got no answer.${round > 1 ? ` ${LATER_ROUND}` : ""}`;
   }
