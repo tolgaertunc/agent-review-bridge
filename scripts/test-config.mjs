@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { ports, sleep, waitFor } from "./testkit.mjs";
+import { eventsOf, ports, sleep, stateOf, waitFor } from "./testkit.mjs";
 
 const port = ports(import.meta.filename);
 
@@ -162,12 +162,12 @@ try {
     await new Promise((r, j) => (owner.stdout.once("data", r), owner.once("exit", () => j(new Error("the broker exited")))));
     const delivered = () => {
       try {
-        return fs.readFileSync(path.join(data, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.op === "fake-codex-deliver");
+        return eventsOf(data).filter((e) => e.op === "fake-codex-deliver");
       } catch {
         return [];
       }
     };
-    const st = () => JSON.parse(fs.readFileSync(path.join(data, "state.json"), "utf8"));
+    const st = () => stateOf(data);
     const turnReview = () => Object.values(st().links).find((l) => l.everyTurn && l.primary?.id === "t");
     await sleep(1500);
     assert.equal(delivered().length, 0, "nothing handed to the Codex queue while codexWake is unknown");
@@ -216,12 +216,12 @@ try {
     };
     const delivered6 = (id) => {
       try {
-        return fs.readFileSync(path.join(data6, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.op === "fake-codex-deliver" && e.threadId === id);
+        return eventsOf(data6).filter((e) => e.op === "fake-codex-deliver" && e.threadId === id);
       } catch {
         return [];
       }
     };
-    const st6 = () => JSON.parse(fs.readFileSync(path.join(data6, "state.json"), "utf8"));
+    const st6 = () => stateOf(data6);
     const toThread = (id) => st6().messages.find((m) => m.toEndpoint?.id === id);
     const C = (id) => JSON.stringify({ app: "claude", id });
     const G = (id) => JSON.stringify({ app: "openai", id });
@@ -283,12 +283,12 @@ try {
     const env7 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: data7, AGENT_REVIEW_BRIDGE_CONFIG_DIR: cfgDir, AGENT_REVIEW_BRIDGE_PORT: port(2), AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1", AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.02" };
     const events7 = () => {
       try {
-        return fs.readFileSync(path.join(data7, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+        return eventsOf(data7);
       } catch {
         return [];
       }
     };
-    const st7 = () => JSON.parse(fs.readFileSync(path.join(data7, "state.json"), "utf8"));
+    const st7 = () => stateOf(data7);
     const brokerUrl7 = JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href);
     const review = (to, request) => `await b.call("link_create", { primary: { app: "claude", id: "c-${to}-${request.length}" }, advisor: { app: "openai", id: "${to}" }, request: "${request}" });`;
     fs.writeFileSync(cfg7, JSON.stringify({ codexWake: "never", codexSandbox: "workspace-write", codexApprovals: "auto" }));

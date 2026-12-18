@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { ports, sleep, waitFor } from "./testkit.mjs";
+import { eventsOf, ports, sleep, stateOf, waitFor } from "./testkit.mjs";
 
 const port = ports(import.meta.filename);
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-config-"));
@@ -38,12 +38,12 @@ try {
     const env8 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: data8, AGENT_REVIEW_BRIDGE_CONFIG_DIR: cfgDir, AGENT_REVIEW_BRIDGE_PORT: port(0), AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1", AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.02", AGENT_REVIEW_BRIDGE_TEST_DEADLINE_MS: "4000" };
     const events8 = () => {
       try {
-        return fs.readFileSync(path.join(data8, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+        return eventsOf(data8);
       } catch {
         return [];
       }
     };
-    const st8 = () => JSON.parse(fs.readFileSync(path.join(data8, "state.json"), "utf8"));
+    const st8 = () => stateOf(data8);
     const fake = (f) => fs.writeFileSync(path.join(data8, "fake-codex.json"), JSON.stringify(f));
     const brokerUrl8 = JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href);
     const review = (to, request) => `await b.call("link_create", { primary: { app: "claude", id: "c-${to}-${request.length}" }, advisor: { app: "openai", id: "${to}" }, request: "${request}" });`;
@@ -222,7 +222,7 @@ try {
       const env9 = { ...env8, AGENT_REVIEW_BRIDGE_DIR: data9, AGENT_REVIEW_BRIDGE_PORT: port(1) };
       const events9 = () => {
         try {
-          return fs.readFileSync(path.join(data9, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+          return eventsOf(data9);
         } catch {
           return [];
         }

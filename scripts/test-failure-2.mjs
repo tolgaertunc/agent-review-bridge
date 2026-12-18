@@ -7,6 +7,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { failureKit } from "./failure-kit.mjs";
+import { stateOf } from "./testkit.mjs";
 
 const { port, dir, brokerUrl, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
 const { call, PROTOCOL } = await import("../src/broker.mjs");
@@ -875,7 +876,7 @@ await call("link_close", { endpoint: { app: "claude", id: "probe" } });
       const brokerUrl = new URL("../src/broker.mjs", import.meta.url).href;
       const script = `const b = await import(${JSON.stringify(brokerUrl)}); await b.call("status"); await new Promise((r) => setTimeout(r, 4000)); process.exit(0);`;
       execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: old, AGENT_REVIEW_BRIDGE_PORT: port(3) } });
-      const after = JSON.parse(fs.readFileSync(path.join(old, "state.json"), "utf8"));
+      const after = stateOf(old);
       const req = after.messages.find((x) => x.kind === "review-request" && x.toEndpoint.id === "c-takeover-reviewer");
       assert.match(req?.text ?? "", /User's message:\nLeft behind\./, "the next owner sent it");
       assert.equal(after.auto["claude:c-takeover"].jobs.length, 0);

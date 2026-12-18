@@ -12,8 +12,9 @@ import { spawn, execFileSync } from "node:child_process";
 import { runPosix } from "./reviewer-shell.mjs";
 import { USER_TERMINAL } from "../src/shell.mjs";
 import { smokeKit } from "./smoke-kit.mjs";
+import { stateOf } from "./testkit.mjs";
 
-const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, textOf, sleep, runHook, deliveredTo, receiveUntil, turnEnded, claude, openai, done, SESSION, THREAD, REVIEWER, asGpt } = await smokeKit(import.meta.filename);
+const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, textOf, sleep, runHook, state, events, deliveredTo, receiveUntil, turnEnded, claude, openai, done, SESSION, THREAD, REVIEWER, asGpt } = await smokeKit(import.meta.filename);
 
 // 1. tools and their approval hints
 const expected = ["bridge_advise", "bridge_auto", "bridge_cleanup", "bridge_link_join", "bridge_read_chat", "bridge_receive", "bridge_review", "bridge_send", "bridge_status", "bridge_unlink"];
@@ -200,7 +201,6 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
 // user; open=true opens it first, then sends; remember=true makes that the
 // default; a failed open sends nothing; a round isn't used up by asking
 {
-  const events = () => fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   const opened = () => events().filter((e) => e.op === "report" && e.event === "opened");
   const closedGpt = await connect("claude", { ...desktopSession("claude-open", "local_open-1"), CLAUDE_PROJECT_DIR: repo, AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "0" });
   const links = async () => JSON.parse(textOf(await call(closedGpt, "bridge_status"))).links.length;
@@ -263,7 +263,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     // a chat last seen calling from ChatGPT Desktop: the agent is told Desktop may run it
     const fromApp = await connect("openai", { AGENT_REVIEW_BRIDGE_TEST_SURFACE: "app" });
     await call(fromApp, "bridge_status", {}, asGpt("gpt-was-app"));
-    const seenOf = (id) => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")).endpoints?.[`openai:${id}`]?.seen;
+    const seenOf = (id) => state().endpoints?.[`openai:${id}`]?.seen;
     for (let i = 0; i < 40 && !seenOf("gpt-was-app"); i++) await sleep(100);
     await fromApp.close();
     assert.match(textOf(await call(cliOnly, "bridge_review", { reviewer: "openai", thread_id: "gpt-was-app", include_diff: false, request: "Check I." })), /It was last seen calling from ChatGPT Desktop: if it's still open there, Desktop may run it instead/);
@@ -350,7 +350,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   // what a server reports of its own Desktop id: before Desktop has written
   // the session's record, or while the record names no session or another,
   // again with later calls, kept once the record is complete and matches
-  const hosts = () => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")).hosts ?? {};
+  const hosts = () => state().hosts ?? {};
   const late = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-late-record", CLAUDE_CODE_HOST_SESSION_ID: "local_late-1", CLAUDE_PROJECT_DIR: repo });
   await call(late, "bridge_status");
   assert.equal(hosts()["claude-late-record"], undefined, "no record yet: not kept");
@@ -383,7 +383,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
     const said = textOf(await openai.callTool({ name: "bridge_send", arguments: { text: "hi" }, _meta: asGpt(`gpt-sends-to-${id}`) }));
     const quoted = (p) => `'${p.replace(/'/g, "''")}'`;
     assert.ok(said.includes(quoted(repo)) && said.includes(`claude --resume '${id}'`) && !said.includes(quoted(sub)), said);
-    const seenAs = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")).endpoints?.[`claude:${id}`]?.seen;
+    const seenAs = state().endpoints?.[`claude:${id}`]?.seen;
     assert.equal(seenAs?.surface, "cli", "where it was last seen calling from");
     // a lookup that hangs isn't waited for: past its 2 s, the command comes
     // without a folder
@@ -477,7 +477,6 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
 {
   const W = "gpt-auto-worker";
   const meta = { ...asGpt(W), "x-codex-turn-metadata": { cwd: repo } };
-  const events = () => fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   const idIn = (t) => t.match(/ id=(m\d+)/)[1];
   const on = textOf(await call(openai, "bridge_auto", { on: true }, meta));
   assert.match(on, /^Auto mode is on\. Tracked: [^\n]+\. The first review gives a join code: ask the user to paste it into the Claude Code chat that should review; that chat then stays the reviewer\./);
@@ -547,7 +546,6 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
 // while on, keeping what was approved
 {
   const made = () => JSON.parse(fs.readFileSync(path.join(dir, "fake-threads.json"), "utf8"));
-  const events = () => fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   const ce = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-every-smoke", CLAUDE_PROJECT_DIR: repo });
   const onR = await call(ce, "bridge_auto", { on: true, every_turn: true, model: "gpt-6.1-sol" });
   const on = textOf(onR);
@@ -839,7 +837,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   // the state but for what any call may record: when and from where (app or
   // CLI) its caller was last seen
   const stateNow = () => {
-    const s = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+    const s = stateOf(dir);
     for (const [k, e] of Object.entries(s.endpoints ?? {})) {
       delete e.seen;
       if (!Object.keys(e).length) delete s.endpoints[k];

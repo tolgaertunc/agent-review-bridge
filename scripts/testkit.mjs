@@ -1,11 +1,16 @@
-// Shared by the test scripts: their broker ports, and waiting for something.
+// Shared by the test scripts: their broker ports, the environment of a broker
+// under test, reading what it wrote, git in a throwaway repo, and waiting for
+// something. Only node: modules are imported here, never src/: that reads the
+// environment when it loads, and a script sets its own first.
 //
 // Ports: run-tests.mjs runs the scripts at the same time, so each one gets a
 // block of its own (never the live bridge's 7457): ports(import.meta.filename)
 // gives n => the n-th port of that script's block, as the string the
 // AGENT_REVIEW_BRIDGE_PORT variable wants.
 
+import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 
 const FIRST = 7500;
 const BLOCK = 20;
@@ -22,6 +27,28 @@ export function ports(file) {
   };
 }
 
+// The environment of a broker with its data in dir: Codex and ChatGPT Desktop
+// faked, the latter counted as running unless a step says otherwise. port is
+// the port itself, as ports() gives it.
+export const bridgeEnv = (dir, port) => ({
+  AGENT_REVIEW_BRIDGE_DIR: dir,
+  AGENT_REVIEW_BRIDGE_PORT: port,
+  AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"),
+  AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1",
+  AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1",
+  AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1",
+});
+
+// What the broker wrote, parsed. A missing, empty or broken file throws: a step
+// that accepts one says so itself.
+export const stateOf = (dir) => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+export const jsonLines = (file) => fs.readFileSync(file, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+export const eventsOf = (dir) => jsonLines(path.join(dir, "events.jsonl"));
+
+// git in dir, with an identity of its own so it can commit anywhere; pass
+// { encoding: "utf8" } for what it prints
+export const gitFor = (dir, options = { stdio: "ignore" }) => (...args) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], options);
+
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // fn's first truthy value, looked for every `every` ms; past `ms`, an error
@@ -35,3 +62,18 @@ export async function until(fn, ms = 4000, what = "", every = 50) {
 
 // what a broker under test does, looked for every 100 ms (the error says what)
 export const waitFor = (fn, what, ms = 30_000) => until(fn, ms, `for ${what}`, 100);
+
+// watches the event loop until the function it returns is called, which gives
+// the longest it was held, in ms
+export function watchLoop() {
+  let worst = 0;
+  let last = Date.now();
+  const beat = setInterval(() => {
+    worst = Math.max(worst, Date.now() - last);
+    last = Date.now();
+  }, 5);
+  return () => {
+    clearInterval(beat);
+    return worst;
+  };
+}

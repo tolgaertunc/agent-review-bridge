@@ -11,13 +11,14 @@ import { baseline, snapshotSummary, snapshotCommand, pathInfo, reviewSummary, pa
 import { resumeCommand } from "../src/shell.mjs";
 import { commandBlocks, reviewRequest } from "../src/request.mjs";
 import { runPosix, powershell, runPowershell, gitBash } from "./reviewer-shell.mjs";
+import { gitFor } from "./testkit.mjs";
 
 // the fingerprint keeps a small cache in the bridge's data folder: a throwaway one here
 process.env.AGENT_REVIEW_BRIDGE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-gitdata-"));
 
 function repo({ commit = true } = {}) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-git-"));
-  const git = (...a) => execFileSync("git", ["-C", d, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { stdio: "ignore" });
+  const git = gitFor(d);
   git("init", "-q");
   if (commit) {
     fs.writeFileSync(path.join(d, "a.js"), "1\n");
@@ -426,7 +427,7 @@ const shown = (d, base, end) => runPosix(snapshotCommand(d, base, end));
   for (const name of ["with space and O'Brien", "O'Brien $HOME", "O'Brien `date`", "O’Brien"]) {
     const d = path.join(parent, name);
     fs.mkdirSync(d);
-    const g = (...a) => execFileSync("git", ["-C", d, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { stdio: "ignore" });
+    const g = gitFor(d);
     g("init", "-q");
     fs.writeFileSync(path.join(d, "a.js"), "1\n");
     g("add", ".");
