@@ -302,7 +302,7 @@ export { shellArg };
 // (secret paths left out)
 export function snapshotCommand(cwd, base, snap, shell = "posix") {
   const excludes = snapshotPathspec(cwd).slice(1);
-  return shellCommand(["git", "-C", { q: cwd }, "diff", "--no-ext-diff", "--no-textconv", base.ref, snap.ref, "--", ".", ...excludes.map((q) => ({ q }))], shell);
+  return shellCommand(["git", "-C", { q: cwd }, ...DIFF, base.ref, snap.ref, "--", ".", ...excludes.map((q) => ({ q }))], shell);
 }
 
 // ------------------------------------------------------- paths for review
@@ -392,8 +392,10 @@ export function reviewSummary(info, base) {
 const STATUS = ["status", "--porcelain=v1", "--untracked-files=all"];
 export const REVIEW_STATUS = STATUS.join(" ");
 const statusOf = (info, spec) => git(info.top, [...STATUS, "--", ...spec]);
+// (the plain patch, whatever diff or text tool the settings name)
+const DIFF = ["diff", "--no-ext-diff", "--no-textconv"];
 // the changes under one git path as a patch, whole (secret paths left out)
-const patchOf = (info, base, spec) => git(info.top, ["diff", "--no-ext-diff", "--no-textconv", base, "--", ...spec]);
+const patchOf = (info, base, spec) => git(info.top, [...DIFF, base, "--", ...spec]);
 
 // The complete changes under one git path, uncut, for a reviewer that can't
 // run git: every changed or new file, then the patch. Throws when git can't
@@ -411,7 +413,7 @@ export function pathCommand(info, base, shell = "posix", spec = gitPathspec(info
 }
 
 function diffCommand(cwd, refs, spec, shell = "posix") {
-  return shellCommand(["git", "-C", { q: cwd }, "diff", "--no-ext-diff", "--no-textconv", ...refs, "--", ...spec.map((q) => ({ q }))], shell);
+  return shellCommand(["git", "-C", { q: cwd }, ...DIFF, ...refs, "--", ...spec.map((q) => ({ q }))], shell);
 }
 
 // The changes under one git path as text, for a reviewer that can't read

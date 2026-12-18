@@ -33,6 +33,7 @@ import { execFileSync } from "node:child_process";
 import { IS_WIN, SERVER_ENV, LISTEN_MAX_S, APP_HOOKS, dataDir, claudeConfigDir, codexHome, findClaudeCli, commandOf, antigravityConfigDir, antigravityPlugin } from "../src/platform.mjs";
 import { PLUGIN, MCP_SERVER, SIDECAR } from "../src/antigravity.mjs";
 import { createConfig, configFile } from "../src/config.mjs";
+import { CLEANUP_COMMAND as CLEANUP } from "../src/made.mjs";
 
 const uninstall = process.argv.includes("--uninstall");
 const server = path.resolve(import.meta.dirname, "../src/server.mjs");
@@ -237,7 +238,6 @@ const serverOnly = "reach only the bridge's server, not its hooks. Set them in C
 
 // The cleanup command, in each app a command only the user runs (never the
 // model on its own): it asks the agent to call bridge_cleanup
-const CLEANUP = "agent-review-bridge-cleanup";
 const CLEANUP_ABOUT = "Delete the chats agent-review-bridge itself made (lists them first, asks before deleting)";
 const cleanupBody = (arg) =>
   `Call agent-review-bridge's bridge_cleanup tool with app "${arg}" (codex, gemini or all; all if none is given). ` +
