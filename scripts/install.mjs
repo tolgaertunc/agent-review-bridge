@@ -30,7 +30,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { IS_WIN, SERVER_ENV, dataDir, claudeConfigDir, codexHome, findClaudeCli, commandOf, antigravityConfigDir, antigravityPlugin } from "../src/platform.mjs";
+import { IS_WIN, SERVER_ENV, LISTEN_MAX_S, APP_HOOKS, dataDir, claudeConfigDir, codexHome, findClaudeCli, commandOf, antigravityConfigDir, antigravityPlugin } from "../src/platform.mjs";
 import { PLUGIN, MCP_SERVER, SIDECAR } from "../src/antigravity.mjs";
 import { createConfig, configFile } from "../src/config.mjs";
 
@@ -60,8 +60,7 @@ function setHooks(cfg, wanted) {
       .filter((g) => g.hooks.length);
     if (!cfg.hooks[event].length) delete cfg.hooks[event];
   }
-  // a list of hooks, or a group with its matcher
-  if (!uninstall) for (const [event, want] of Object.entries(wanted)) (cfg.hooks[event] ??= []).push(Array.isArray(want) ? { hooks: want } : want);
+  if (!uninstall) for (const [event, group] of Object.entries(wanted)) (cfg.hooks[event] ??= []).push(group);
   if (!Object.keys(cfg.hooks).length) delete cfg.hooks;
   return cfg;
 }
@@ -93,26 +92,16 @@ const quick = (app, event) => ({
 });
 // Claude's listener: background, wakes the session (exit 2) when a message
 // for it arrives; re-armed on every Stop and SessionStart
-const claudeListener = { type: "command", command: hookCmd("claude", "listen"), asyncRewake: true, timeout: 12 * 3600 };
-const CLAUDE_HOOKS = {
-  Stop: [quick("claude", "stop"), claudeListener],
-  // an API error (a usage limit) ended the turn: whoever waits is told
-  StopFailure: [quick("claude", "stopfail")],
-  // the auto mode rules again after a compaction or a resumed session
-  SessionStart: [claudeListener, quick("claude", "start")],
-  UserPromptSubmit: [quick("claude", "prompt")],
-  CwdChanged: [quick("claude", "cwd")],
-  PostToolUse: { matcher: "EnterWorktree|ExitWorktree", hooks: [quick("claude", "cwd")] },
-  // a chat working for another waits on the user to approve a tool: whoever
-  // waits on it is told (only when the prompt is really shown and unanswered)
-  Notification: { matcher: "permission_prompt", hooks: [quick("claude", "permission")] },
-};
-const CODEX_HOOKS = {
-  Stop: [quick("openai", "stop")],
-  UserPromptSubmit: [quick("openai", "prompt")],
-  // the auto mode rules again after a compaction or a resumed chat
-  SessionStart: [quick("openai", "start")],
-};
+const listener = (app, event) => ({ type: "command", command: hookCmd(app, event), asyncRewake: true, timeout: LISTEN_MAX_S });
+// An app's hooks (APP_HOOKS) as its settings take them: one group an event
+function hookGroups(app) {
+  const groups = {};
+  for (const { event, kind, wakes, matcher } of APP_HOOKS[app])
+    (groups[event] ??= { ...(matcher && { matcher }), hooks: [] }).hooks.push(wakes ? listener(app, kind) : quick(app, kind));
+  return groups;
+}
+const CLAUDE_HOOKS = hookGroups("claude");
+const CODEX_HOOKS = hookGroups("openai");
 
 // A TOML key part: bare, "basic" (with \ escapes) or 'literal', where [ ] . #
 // are text; a table header is [parts] or [[parts]], parts joined by dots

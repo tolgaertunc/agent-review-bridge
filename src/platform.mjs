@@ -69,6 +69,38 @@ export const SERVER_ENV = [
   "XDG_STATE_HOME",
 ];
 
+// How long a Claude session's listener waits for a message, in seconds
+// (AGENT_REVIEW_BRIDGE_LISTEN_MAX_S lowers it). Also its hook's time limit, which
+// must never be shorter: the app would stop a listener still waiting
+export const LISTEN_MAX_S = 12 * 3600;
+
+// The hooks each app gets, by hook.mjs's --app: install.mjs writes them in
+// this order, and doctor checks them. `event` is the app's, `kind` is
+// hook.mjs's --event; one that `wakes` is a background listener
+export const APP_HOOKS = {
+  claude: [
+    { event: "Stop", kind: "stop" },
+    { event: "Stop", kind: "listen", wakes: true },
+    // an API error (a usage limit) ended the turn: whoever waits is told
+    { event: "StopFailure", kind: "stopfail" },
+    { event: "SessionStart", kind: "listen", wakes: true },
+    // the auto mode rules again after a compaction or a resumed session
+    { event: "SessionStart", kind: "start" },
+    { event: "UserPromptSubmit", kind: "prompt" },
+    { event: "CwdChanged", kind: "cwd" },
+    { event: "PostToolUse", kind: "cwd", matcher: "EnterWorktree|ExitWorktree" },
+    // a chat working for another waits on the user to approve a tool: whoever
+    // waits on it is told (only when the prompt is really shown and unanswered)
+    { event: "Notification", kind: "permission", matcher: "permission_prompt" },
+  ],
+  openai: [
+    { event: "Stop", kind: "stop" },
+    { event: "UserPromptSubmit", kind: "prompt" },
+    // the auto mode rules again after a compaction or a resumed chat
+    { event: "SessionStart", kind: "start" },
+  ],
+};
+
 // A path as the OS compares it: slashes either way, no trailing one, and on
 // Windows case doesn't matter
 export const pathKey = (p, win = IS_WIN) => {
