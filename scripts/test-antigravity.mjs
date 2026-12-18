@@ -9,9 +9,8 @@ import path from "node:path";
 import crypto from "node:crypto";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { bridgeEnv, jsonLines, ports, sleep, stateOf, until as untilKit } from "./testkit.mjs";
+import { connectServer, reply } from "./mcp-kit.mjs";
+import { bridgeEnv, brokerScript, jsonLines, ports, sleep, stateOf, until as untilKit } from "./testkit.mjs";
 
 const port = ports(import.meta.filename);
 
@@ -261,7 +260,7 @@ console.log("1 a Gemini chat in the App reviews, for either side: each round han
 for (const several of [false, true]) {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-antigravity-old-"));
   const run = (body) =>
-    spawnSync(process.execPath, ["--input-type=module", "-e", `const b = await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)}); const fs = await import("node:fs"); ${body}; process.exit(0);`], {
+    spawnSync(process.execPath, brokerScript(`const fs = await import("node:fs"); ${body}; process.exit(0);`), {
       env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(1), AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.02" },
       encoding: "utf8",
       timeout: 30_000,
@@ -293,16 +292,10 @@ console.log("6 only the bridge's own tools are approved by its hook");
 // as auto mode's reviewer, alone and beside another
 {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-antigravity-repo-"));
-  const connect = async (name, more = {}) => {
-    const c = new Client({ name, version: "0" });
-    await c.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve(import.meta.dirname, "../src/server.mjs"), "--side", name], env: { ...process.env, ...more }, stderr: "ignore" }));
-    return c;
-  };
-  const claude = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-mcp", CLAUDE_PROJECT_DIR: repo, CLAUDE_CONFIG_DIR: path.join(dir, "claude") });
-  const app = await connect("antigravity");
-  const say = (r) => ({ text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent, isError: r.isError });
-  const tool = async (name, args) => say(await claude.callTool({ name, arguments: args }));
-  const inChat = async (c, name, args) => say(await app.callTool({ name, arguments: args, ...(c && { _meta: { "antigravity.google/conversation_id": c.id } }) }));
+  const claude = await connectServer("claude", "claude", { ...process.env, CLAUDE_CODE_SESSION_ID: "claude-mcp", CLAUDE_PROJECT_DIR: repo, CLAUDE_CONFIG_DIR: path.join(dir, "claude") });
+  const app = await connectServer("antigravity", "antigravity");
+  const tool = async (name, args) => reply(await claude.callTool({ name, arguments: args }));
+  const inChat = async (c, name, args) => reply(await app.callTool({ name, arguments: args, ...(c && { _meta: { "antigravity.google/conversation_id": c.id } }) }));
   assert.deepEqual((await app.listTools()).tools.map((t) => t.name).sort(), ["bridge_advise", "bridge_auto", "bridge_cleanup", "bridge_link_join", "bridge_receive", "bridge_review", "bridge_send", "bridge_status", "bridge_unlink"]);
   // (a chat's reviews are no other's: without its id, not even the status)
   for (const [name, args] of [["bridge_status", {}], ["bridge_receive", {}], ["bridge_unlink", {}]]) {
@@ -393,12 +386,8 @@ console.log("6 only the bridge's own tools are approved by its hook");
 // with the model asked for, and kept so before every message
 {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-antigravity-repo-"));
-  const c = new Client({ name: "claude", version: "0" });
-  await c.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve(import.meta.dirname, "../src/server.mjs"), "--side", "claude"], env: { ...process.env, CLAUDE_CODE_SESSION_ID: "claude-makes", CLAUDE_PROJECT_DIR: repo, CLAUDE_CONFIG_DIR: path.join(dir, "claude") }, stderr: "ignore" }));
-  const tool = async (name, args) => {
-    const r = await c.callTool({ name, arguments: args });
-    return { text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent };
-  };
+  const c = await connectServer("claude", "claude", { ...process.env, CLAUDE_CODE_SESSION_ID: "claude-makes", CLAUDE_PROJECT_DIR: repo, CLAUDE_CONFIG_DIR: path.join(dir, "claude") });
+  const tool = async (name, args) => reply(await c.callTool({ name, arguments: args }));
   const P = { app: "claude", id: "claude-makes" };
   const auto = () => state().auto[`claude:${P.id}`];
   const made = () => calls().filter((x) => x.cmd === "new-conversation");
@@ -573,12 +562,8 @@ console.log("6 only the bridge's own tools are approved by its hook");
   fs.writeFileSync(path.join(repo, "a.js"), "one\n");
   side = sidecar();
   const W = chat();
-  const app = new Client({ name: "antigravity", version: "0" });
-  await app.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve(import.meta.dirname, "../src/server.mjs"), "--side", "antigravity"], env: process.env, stderr: "ignore" }));
-  const tool = async (name, args) => {
-    const r = await app.callTool({ name, arguments: args, _meta: { "antigravity.google/conversation_id": W.id } });
-    return { text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent };
-  };
+  const app = await connectServer("antigravity", "antigravity");
+  const tool = async (name, args) => reply(await app.callTool({ name, arguments: args, _meta: { "antigravity.google/conversation_id": W.id } }));
   const { REVIEWERS } = await import("../src/reviewers.mjs");
   const { tools } = await app.listTools();
   for (const name of ["bridge_review", "bridge_auto"]) {

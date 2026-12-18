@@ -7,10 +7,10 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { linkKit } from "./link-kit.mjs";
-import { eventsOf, gitFor, stateOf } from "./testkit.mjs";
+import { brokerScript, eventsOf, gitFor, spawnHook, stateOf } from "./testkit.mjs";
 import { earlier } from "../src/request.mjs";
 
-const { port, dir, sleep, sameTo, brokerUrl, hook, events, state, until, runHook, done, CLAUDE, GPT, CLAUDE2 } = linkKit(import.meta.filename);
+const { port, dir, sleep, sameTo, hook, events, state, until, runHook, done, CLAUDE, GPT, CLAUDE2 } = linkKit(import.meta.filename);
 const { call, inlineText, nextStep } = await import("../src/broker.mjs");
 // this process owns the broker from the start, with a state.json (as the tests before this part left one)
 await call("link_create", { primary: { app: "claude", id: "probe" }, request: "probe" });
@@ -223,15 +223,7 @@ let r;
     const st7 = () => stateOf(dir7);
     const ev7 = () => eventsOf(dir7);
     const delivered = () => ev7().filter((e) => e.op === "fake-codex-deliver");
-    const hook7 = (app, event, input, killAfter) =>
-      new Promise((resolve) => {
-        const p = spawn(process.execPath, [hook, "--app", app, "--event", event], { env: env7 });
-        let out = "";
-        p.stdout.on("data", (d) => (out += d));
-        if (killAfter) setTimeout(() => p.kill(), killAfter);
-        p.on("close", (code) => resolve({ code, out }));
-        p.stdin.end(JSON.stringify({ hook_event_name: event, cwd: dir7, ...input }));
-      });
+    const hook7 = (app, event, input, killAfter) => spawnHook(app, event, { hook_event_name: event, cwd: dir7, ...input }, { env: env7, killAfter });
     // before any owner has taken the state: the hooks pass over what advisor
     // mode left (no wake with it, no stale status note)
     for (const C of [C1, C2]) assert.notEqual((await hook7("claude", "listen", { session_id: C.id }, 1500)).code, 2, `${C.id} isn't woken with an advisor leftover`);
@@ -241,7 +233,7 @@ let r;
     // an owner takes the state, sends what it sends, runs `script`, and goes
     const load = (script = "") =>
       new Promise((resolve) => {
-        const p = spawn(process.execPath, ["--input-type=module", "-e", `const b=await import(${JSON.stringify(brokerUrl)});await b.call("status");${script}await new Promise((r)=>setTimeout(r,1500));process.exit(0);`], { env: env7 });
+        const p = spawn(process.execPath, brokerScript(`await b.call("status");${script}await new Promise((r)=>setTimeout(r,1500));process.exit(0);`), { env: env7 });
         let o = "";
         p.stdout.on("data", (d) => (o += d));
         p.on("close", () => resolve(o));
@@ -621,10 +613,10 @@ let r;
         links: { L1: { id: "L1", mode: "review", active: true, createdAt: old, primary: P, advisor: R1, advisories: [], round: 1, group: "L1", members: ["L1", "L2"] } },
       }),
     );
-    const script = `const b = await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)});
+    const script = brokerScript(`
       await b.call("advise", { endpoint: ${JSON.stringify(R1)}, requestId: "m1", decision: "approved" });
-      process.exit(0);`;
-    execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(6) }, encoding: "utf8", timeout: 20_000 });
+      process.exit(0);`);
+    execFileSync(process.execPath, script, { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(6) }, encoding: "utf8", timeout: 20_000 });
     const st = stateOf(d);
     const res = st.messages.find((m) => m.kind === "review-result" && m.linkId === "L1");
     assert.equal(res.decision, "failed");
@@ -642,13 +634,13 @@ let r;
       }),
     );
     const R2 = { app: "openai", id: "gpt-roster-2" };
-    const script2 = `const b = await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)});
+    const script2 = brokerScript(`
       await b.call("link_join", { code: "abc123", endpoint: ${JSON.stringify(R2)} });
       const st = JSON.parse((await import("node:fs")).readFileSync(${JSON.stringify(path.join(d, "state.json"))}, "utf8"));
       const req = st.messages.find((m) => m.linkId === "L2" && m.kind === "review-request");
       await b.call("advise", { endpoint: ${JSON.stringify(R2)}, requestId: req.id, decision: "approved" });
-      process.exit(0);`;
-    execFileSync(process.execPath, ["--input-type=module", "-e", script2], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(6) }, encoding: "utf8", timeout: 20_000 });
+      process.exit(0);`);
+    execFileSync(process.execPath, script2, { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(6) }, encoding: "utf8", timeout: 20_000 });
     const st2 = stateOf(d);
     assert.equal(st2.messages.find((m) => m.kind === "review-result" && m.linkId === "L1")?.decision, "approved", "settled with the kept lead");
     // kept state naming one chat in two places: its approval counts for nothing
@@ -662,7 +654,7 @@ let r;
         links: { L1: { id: "L1", mode: "review", active: true, createdAt: old, primary: P, advisor: R1, advisories: [], round: 1, autoSince: since, reqPaths: [{ path: "/nowhere", fp: "b", head: null }] } },
       }),
     );
-    execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(6) }, encoding: "utf8", timeout: 20_000 });
+    execFileSync(process.execPath, script, { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(6) }, encoding: "utf8", timeout: 20_000 });
     const st3 = stateOf(d);
     assert.equal(st3.messages.find((m) => m.kind === "review-result")?.short, true);
     assert.equal(st3.auto[`claude:${P.id}`].paths["/nowhere"].approved, "a", "nothing approved");

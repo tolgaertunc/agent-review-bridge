@@ -8,9 +8,8 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { bridgeEnv, jsonLines, ports, sleep, stateOf, until as untilKit } from "./testkit.mjs";
+import { connectServer, reply } from "./mcp-kit.mjs";
+import { bridgeEnv, brokerScript, jsonLines, ports, sleep, stateOf, until as untilKit } from "./testkit.mjs";
 
 const port = ports(import.meta.filename);
 
@@ -275,7 +274,7 @@ console.log("1c the cleanup: the headless reviewer's conversations are on record
 // once, and the next owner takes the answer
 {
   const owner = (d, body, more = {}) =>
-    spawnSync(process.execPath, ["--input-type=module", "-e", `const b = await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)}); const fs = await import("node:fs"); const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); ${body}; process.exit(0);`], {
+    spawnSync(process.execPath, brokerScript(`const fs = await import("node:fs"); const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); ${body}; process.exit(0);`), {
       env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(1), AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.02", ...more },
       encoding: "utf8",
       timeout: 30_000,
@@ -379,20 +378,12 @@ console.log("1c the cleanup: the headless reviewer's conversations are on record
 // are; as one of auto mode's reviewers it is kept, with its context
 {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-headless-repo-"));
-  const connect = async (side, more = {}) => {
-    const c = new Client({ name: `headless-${side}`, version: "0" });
-    await c.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve(import.meta.dirname, "../src/server.mjs"), "--side", side], env: { ...process.env, ...more }, stderr: "ignore" }));
-    return c;
-  };
-  const claude = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-mcp", CLAUDE_PROJECT_DIR: repo, CLAUDE_CONFIG_DIR: path.join(dir, "claude") });
-  const openai = await connect("openai");
+  const claude = await connectServer("headless-claude", "claude", { ...process.env, CLAUDE_CODE_SESSION_ID: "claude-mcp", CLAUDE_PROJECT_DIR: repo, CLAUDE_CONFIG_DIR: path.join(dir, "claude") });
+  const openai = await connectServer("headless-openai", "openai");
   const thread = { threadId: "gpt-mcp", sessionId: "gpt-mcp" };
   const made = () => (fs.existsSync(path.join(dir, "fake-threads.json")) ? JSON.parse(fs.readFileSync(path.join(dir, "fake-threads.json"), "utf8")).length : 0);
   for (const [P, c, _meta] of [[{ app: "claude", id: "claude-mcp" }, claude, undefined], [{ app: "openai", id: "gpt-mcp" }, openai, thread]]) {
-    const tool = async (name, args) => {
-      const r = await c.callTool({ name, arguments: args, ...(_meta && { _meta }) });
-      return { text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent, isError: r.isError };
-    };
+    const tool = async (name, args) => reply(await c.callTool({ name, arguments: args, ...(_meta && { _meta }) }));
     const auto = () => state().auto[`${P.app}:${P.id}`];
     const threads = made();
     will("approved");
@@ -471,13 +462,9 @@ console.log("1c the cleanup: the headless reviewer's conversations are on record
   g("add", ".");
   g("commit", "-qm", "base");
   fs.writeFileSync(path.join(repo, "a.js"), Array.from({ length: 4000 }, (_, i) => `line ${i}`).join("\n") + "\nLAST-LINE\n");
-  const c = new Client({ name: "headless-claude-code", version: "0" });
-  await c.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve(import.meta.dirname, "../src/server.mjs"), "--side", "openai"], env: process.env, stderr: "ignore" }));
+  const c = await connectServer("headless-claude-code", "openai");
   const _meta = { threadId: "gpt-cc", sessionId: "gpt-cc" };
-  const tool = async (name, args) => {
-    const r = await c.callTool({ name, arguments: args, _meta });
-    return { text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent };
-  };
+  const tool = async (name, args) => reply(await c.callTool({ name, arguments: args, _meta }));
   const ran = () => (fs.existsSync(path.join(dir, "fake-claude.log")) ? jsonLines(path.join(dir, "fake-claude.log")) : []);
   const whole = (run) => run.patches.length === 1 && run.patches[0].text?.includes("+LAST-LINE") && !run.patches[0].text.includes("truncated");
   process.env.CLAUDE_CODE_SESSION_ID = "the-outer-session"; // as when the broker runs inside a Claude Code session
@@ -502,10 +489,9 @@ console.log("1c the cleanup: the headless reviewer's conversations are on record
   // can't run now): they go with the request at once, an open review's stay
   const patches = () => (fs.existsSync(path.join(dir, "patches")) ? fs.readdirSync(path.join(dir, "patches")).sort() : []);
   const before = patches();
-  const noHistory = new Client({ name: "headless-claude-code-no-history", version: "0" });
-  await noHistory.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve(import.meta.dirname, "../src/server.mjs"), "--side", "openai"], env: { ...process.env, CLAUDE_CODE_SKIP_PROMPT_HISTORY: "1" }, stderr: "ignore" }));
-  const refused = await noHistory.callTool({ name: "bridge_review", arguments: { round_of: group.is.id, request: "Again.", paths: [repo] }, _meta });
-  assert.match(refused.content.map((x) => x.text).join("\n"), /^Nothing was sent: Claude reviews need sessions they can resume, and CLAUDE_CODE_SKIP_PROMPT_HISTORY/);
+  const noHistory = await connectServer("headless-claude-code-no-history", "openai", { ...process.env, CLAUDE_CODE_SKIP_PROMPT_HISTORY: "1" });
+  const refused = reply(await noHistory.callTool({ name: "bridge_review", arguments: { round_of: group.is.id, request: "Again.", paths: [repo] }, _meta }));
+  assert.match(refused.text, /^Nothing was sent: Claude reviews need sessions they can resume, and CLAUDE_CODE_SKIP_PROMPT_HISTORY/);
   assert.ok(patches().every((p) => before.includes(p)), "its patch files gone");
   assert.ok(Object.values(state().links).every((l) => !l.active || !l.patch || patches().includes(l.patch)), "an open review's kept");
   await noHistory.close();
@@ -547,13 +533,9 @@ console.log("1c the cleanup: the headless reviewer's conversations are on record
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-headless-repo-"));
   execFileSync("git", ["-C", repo, "init", "-q"]);
   fs.writeFileSync(path.join(repo, "b.js"), "new\n");
-  const c = new Client({ name: "headless-codex", version: "0" });
-  await c.connect(new StdioClientTransport({ command: process.execPath, args: [path.resolve(import.meta.dirname, "../src/server.mjs"), "--side", "openai"], env: process.env, stderr: "ignore" }));
+  const c = await connectServer("headless-codex", "openai");
   const _meta = { threadId: "gpt-cx", sessionId: "gpt-cx" };
-  const tool = async (name, args) => {
-    const r = await c.callTool({ name, arguments: args, _meta });
-    return { text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent };
-  };
+  const tool = async (name, args) => reply(await c.callTool({ name, arguments: args, _meta }));
   const ran = () => (fs.existsSync(path.join(dir, "fake-codex.log")) ? jsonLines(path.join(dir, "fake-codex.log")) : []);
   fs.writeFileSync(path.join(dir, "fake-codex.json"), JSON.stringify({ decision: "changes_requested" }));
   const one = await tool("bridge_review", { reviewer: "codex", model: "gpt-x", effort: "high", request: "Check the Codex way.", paths: [repo] });

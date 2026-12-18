@@ -9,10 +9,8 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { bridgeEnv, eventsOf, gitFor, ports, sleep, stateOf } from "./testkit.mjs";
+import { connectServer, reply, server } from "./mcp-kit.mjs";
+import { bridgeEnv, eventsOf, gitFor, hook, ports, sleep, spawnHook, stateOf } from "./testkit.mjs";
 
 export async function smokeKit(file) {
   const port = ports(file);
@@ -33,8 +31,6 @@ export async function smokeKit(file) {
   }
   fs.mkdirSync(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR);
   fs.writeFileSync(path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "rules.md"), "Never commit without asking me.\n");
-  const server = path.resolve(import.meta.dirname, "../src/server.mjs");
-  const hook = path.resolve(import.meta.dirname, "../src/hook.mjs");
   const SESSION = "claude-session-smoke";
 
   const git = gitFor(repo);
@@ -43,26 +39,14 @@ export async function smokeKit(file) {
   git("add", ".");
   git("commit", "-q", "-m", "init");
 
-  async function connect(side, extraEnv = {}) {
-    const client = new Client({ name: `smoke-${side}`, version: "0" });
-    await client.connect(new StdioClientTransport({ command: process.execPath, args: [server, "--side", side], env: { ...env, ...extraEnv }, stderr: "ignore" }));
-    return client;
-  }
+  const connect = (side, extraEnv = {}) => connectServer(`smoke-${side}`, side, { ...env, ...extraEnv });
   const call = async (c, name, args = {}, meta) => {
     const r = await c.callTool({ name, arguments: args, ...(meta && { _meta: meta }) });
     assert.ok(!r.isError, `${name} failed: ${r.content?.[0]?.text}`);
     return r;
   };
-  const textOf = (r) => r.content.map((c) => c.text).join("\n");
-  function runHook(app, event, input, extraEnv = {}) {
-    return new Promise((resolve) => {
-      const p = spawn(process.execPath, [hook, "--app", app, "--event", event], { env: { ...env, ...extraEnv } });
-      let out = "";
-      p.stdout.on("data", (d) => (out += d));
-      p.on("close", (code) => resolve({ code, out }));
-      p.stdin.end(JSON.stringify({ hook_event_name: event, cwd: repo, ...input }));
-    });
-  }
+  const textOf = (r) => reply(r).text;
+  const runHook = (app, event, input, extraEnv = {}) => spawnHook(app, event, { hook_event_name: event, cwd: repo, ...input }, { env: { ...env, ...extraEnv } });
   const state = () => stateOf(dir);
   const events = () => eventsOf(dir);
   // what a ChatGPT thread was handed (the whole message, faked delivery)

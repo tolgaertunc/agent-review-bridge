@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { eventsOf, ports, sleep, stateOf, waitFor } from "./testkit.mjs";
+import { brokerScript, eventsOf, ports, sleep, stateOf, waitFor } from "./testkit.mjs";
 
 const port = ports(import.meta.filename);
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-config-"));
@@ -45,7 +45,6 @@ try {
     };
     const st8 = () => stateOf(data8);
     const fake = (f) => fs.writeFileSync(path.join(data8, "fake-codex.json"), JSON.stringify(f));
-    const brokerUrl8 = JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href);
     const review = (to, request) => `await b.call("link_create", { primary: { app: "claude", id: "c-${to}-${request.length}" }, advisor: { app: "openai", id: "${to}" }, request: "${request}" });`;
     const msg = (text) => st8().messages.find((m) => m.text?.includes(text));
     const deliveries = (text) => events8().filter((e) => e.op === "fake-codex-deliver" && e.text.includes(text));
@@ -54,7 +53,7 @@ try {
     const answers = path.join(data8, "answers");
     fs.mkdirSync(answers);
     let asked = 0;
-    const owner8 = spawn(process.execPath, ["--input-type=module", "-e", `const b = await import(${brokerUrl8}); console.log("ready"); process.stdin.on("data", (d) => eval("(async () => {" + String(d) + "})()"));`], { env: env8 });
+    const owner8 = spawn(process.execPath, brokerScript(`console.log("ready"); process.stdin.on("data", (d) => eval("(async () => {" + String(d) + "})()"));`), { env: env8 });
     const ask = async (op, args) => {
       const file = path.join(answers, `${++asked}.json`);
       owner8.stdin.write(`const fs = await import("node:fs"); try { fs.writeFileSync(${JSON.stringify(file)}, JSON.stringify({ ok: await b.call(${JSON.stringify(op)}, ${JSON.stringify(args)}) })); } catch (e) { fs.writeFileSync(${JSON.stringify(file)}, JSON.stringify({ error: String(e.message || e) })); }`);
@@ -227,7 +226,7 @@ try {
           return [];
         }
       };
-      const start9 = () => spawn(process.execPath, ["--input-type=module", "-e", `const b = await import(${brokerUrl8}); console.log("ready"); process.stdin.on("data", (d) => eval("(async () => {" + String(d) + "})()"));`], { env: env9 });
+      const start9 = () => spawn(process.execPath, brokerScript(`console.log("ready"); process.stdin.on("data", (d) => eval("(async () => {" + String(d) + "})()"));`), { env: env9 });
       const first = start9();
       await new Promise((r) => first.stdout.once("data", r));
       first.stdin.write(review("gp", "Kept beside."));
