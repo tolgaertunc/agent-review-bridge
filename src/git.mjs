@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { dataDir, foundAbove } from "./platform.mjs";
 import { shellArg, shellCommand } from "./shell.mjs";
+import { errText } from "./common.mjs";
 import { readJson } from "./files.mjs";
 
 // file names, and directories whose whole content is excluded
@@ -437,7 +438,7 @@ export function fingerprint(p, { fresh = false } = {}) {
     const files = info.git ? gitFiles(info) : plainFiles(info);
     return { hash: hashFiles(info.path, files, fresh) };
   } catch (e) {
-    return { error: String(e.message || e) };
+    return { error: errText(e) };
   }
 }
 

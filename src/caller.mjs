@@ -13,6 +13,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { claudeConfigDir } from "./platform.mjs";
+import { sleep } from "./common.mjs";
 
 const CLAUDE_PROJECTS = path.join(claudeConfigDir(), "projects");
 const RECENT_MS = 10 * 60_000;
@@ -53,7 +54,7 @@ export async function claudeSessionFor(toolUseId) {
     for (const file of recentTranscripts()) {
       if (tail(file).includes(`"${toolUseId}"`)) return path.basename(file, ".jsonl");
     }
-    await new Promise((r) => setTimeout(r, 200));
+    await sleep(200);
   }
   return null;
 }

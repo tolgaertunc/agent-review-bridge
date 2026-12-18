@@ -16,6 +16,7 @@ import path from "node:path";
 import { findCodexCli, openUrl, dataDir, codexHome, commandOf } from "./platform.mjs";
 import { assemble, normalizeName, inFolder } from "./readchat.mjs";
 import { NOT_SET, openElsewhere } from "./config.mjs";
+import { errText } from "./common.mjs";
 import { readJson } from "./files.mjs";
 
 // No call waits for ever: an app-server that doesn't answer is given up on
@@ -247,7 +248,7 @@ export async function setPermissions(threadId, permissions, { wake = false, ...o
 
 // (on a given app-server session, so tests can stand one in)
 export async function setPermissionsOn(s, threadId, permissions) {
-  const notSet = (e, queued = 0) => Object.assign(new Error(`${NOT_SET}: ${String(e.message || e)}`), { queued, cause: e });
+  const notSet = (e, queued = 0) => Object.assign(new Error(`${NOT_SET}: ${errText(e)}`), { queued, cause: e });
   // a refusal from ChatGPT is held and tried again, unless thread/read says
   // the chat isn't there (as measured, see NO_SUCH_THREAD): that won't change
   // (definite). Anything else, thread/read failing too, is never taken for that.
@@ -256,7 +257,7 @@ export async function setPermissionsOn(s, threadId, permissions) {
       () => false,
       (r) => NO_SUCH_THREAD.test(String(r?.message ?? "")),
     );
-    return gone ? Object.assign(new Error(`ChatGPT has no chat ${threadId} (${String(e.message || e)})`), { definite: true, cause: e }) : notSet(e);
+    return gone ? Object.assign(new Error(`ChatGPT has no chat ${threadId} (${errText(e)})`), { definite: true, cause: e }) : notSet(e);
   };
   // (only a list read as one says the queue is empty: loading the chat with
   // anything queued could run it here)
@@ -272,7 +273,7 @@ export async function setPermissionsOn(s, threadId, permissions) {
     await s.rpc("thread/resume", { threadId, excludeTurns: true, ...permissions });
   } catch (e) {
     // (the one failure the message goes on after: measured on thread/resume only)
-    const why = String(e.message || e);
+    const why = errText(e);
     if (HELD_OPEN.test(why)) return { applied: false, why: openElsewhere(why) };
     throw e.code != null ? await refused(e) : notSet(e);
   }
@@ -595,7 +596,7 @@ export async function deleteThread(s, id) {
     await s.rpc("thread/delete", { threadId: id });
     return { ok: true };
   } catch (e) {
-    const why = String(e.message || e);
+    const why = errText(e);
     return /no rollout found/i.test(why) ? { gone: true } : { error: why.slice(0, 300) };
   }
 }

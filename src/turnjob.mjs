@@ -6,6 +6,7 @@
 
 import { turnRequest } from "./request.mjs";
 import { snapshotSummary, snapshotCommand } from "./git.mjs";
+import { sleep, errText } from "./common.mjs";
 
 let raw = "";
 for await (const chunk of process.stdin) raw += chunk;
@@ -13,9 +14,9 @@ let result;
 try {
   // tests: a build that fails or takes too long
   if (process.env.AGENT_REVIEW_BRIDGE_TEST_TURNJOB === "fail") throw new Error("a test failure");
-  if (process.env.AGENT_REVIEW_BRIDGE_TEST_TURNJOB === "slow") await new Promise((r) => setTimeout(r, 60_000));
+  if (process.env.AGENT_REVIEW_BRIDGE_TEST_TURNJOB === "slow") await sleep(60_000);
   const delay = /^delay:(\d+)$/.exec(process.env.AGENT_REVIEW_BRIDGE_TEST_TURNJOB ?? "");
-  if (delay) await new Promise((r) => setTimeout(r, Number(delay[1])));
+  if (delay) await sleep(Number(delay[1]));
   const job = JSON.parse(raw);
   // the turn's own changes, from its start to its end, however long ago that
   // was: what changed, and the command that shows it
@@ -44,6 +45,6 @@ try {
     result.changedPaths = [primary, ...otherChanges].filter((change) => change.summary).map((change) => change.folder);
   }
 } catch (e) {
-  result = { error: String(e.message || e) };
+  result = { error: errText(e) };
 }
 await new Promise((resolve) => process.stdout.write(JSON.stringify(result), resolve));
