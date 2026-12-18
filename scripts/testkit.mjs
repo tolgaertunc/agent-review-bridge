@@ -1,7 +1,8 @@
 // Shared by the test scripts: their broker ports, the environment of a broker
-// under test, reading what it wrote, git in a throwaway repo, and waiting for
-// something. Only node: modules are imported here, never src/: that reads the
-// environment when it loads, and a script sets its own first.
+// under test, reading what it wrote, git in a throwaway repo, a broker or a
+// hook in a process of its own, and waiting for something. Only node: modules
+// are imported here, never src/: that reads the environment when it loads, and
+// a script sets its own first.
 //
 // Ports: run-tests.mjs runs the scripts at the same time, so each one gets a
 // block of its own (never the live bridge's 7457): ports(import.meta.filename)
@@ -10,7 +11,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 
 const FIRST = 7500;
 const BLOCK = 20;
@@ -48,6 +49,32 @@ export const eventsOf = (dir) => jsonLines(path.join(dir, "events.jsonl"));
 // git in dir, with an identity of its own so it can commit anywhere; pass
 // { encoding: "utf8" } for what it prints
 export const gitFor = (dir, options = { stdio: "ignore" }) => (...args) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], options);
+
+// node's arguments for a process that runs body with the broker module as b;
+// how it's started, in which environment and how it ends is the caller's
+export const brokerUrl = new URL("../src/broker.mjs", import.meta.url).href;
+export const brokerScript = (body) => ["--input-type=module", "-e", `const b = await import(${JSON.stringify(brokerUrl)}); ${body}`];
+
+// Runs src/hook.mjs as the apps do, with input on stdin exactly as given, and
+// resolves once it has ended, however it did (killAfter: killed after that
+// many ms).
+export const hook = path.resolve(import.meta.dirname, "../src/hook.mjs");
+export function spawnHook(app, event, input, { env = process.env, killAfter } = {}) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const p = spawn(process.execPath, [hook, "--app", app, "--event", event], { env });
+    let out = "";
+    let err = "";
+    const timer = killAfter && setTimeout(() => p.kill(), killAfter);
+    p.stdout.on("data", (d) => (out += d));
+    p.stderr.on("data", (d) => (err += d));
+    p.on("close", (code) => {
+      if (timer) clearTimeout(timer);
+      resolve({ code, out, err, ms: Date.now() - t0 });
+    });
+    p.stdin.end(JSON.stringify(input));
+  });
+}
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 

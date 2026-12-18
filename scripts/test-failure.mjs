@@ -8,9 +8,9 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { failureKit } from "./failure-kit.mjs";
-import { stateOf } from "./testkit.mjs";
+import { brokerScript, stateOf } from "./testkit.mjs";
 
-const { port, dir, brokerUrl, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
+const { port, dir, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
 
 // 1. app-server calls never wait for ever: a server that doesn't answer
 // initialize, or that dies during a read, fails the call in time
@@ -98,7 +98,7 @@ const { port, dir, brokerUrl, sleep, state, fake, until, runHook, reqOf, failedF
 // over state a newer one wrote, see 34.)
 const first = spawn(
   process.execPath,
-  ["--input-type=module", "-e", `const b=await import(${JSON.stringify(brokerUrl)});const r=await b.call("link_create",{primary:${JSON.stringify(CLAUDE)},advisor:${JSON.stringify(GPT)},request:"Review before takeover."});console.log(r.id);setInterval(()=>{},1000);`],
+  brokerScript(`const r=await b.call("link_create",{primary:${JSON.stringify(CLAUDE)},advisor:${JSON.stringify(GPT)},request:"Review before takeover."});console.log(r.id);setInterval(()=>{},1000);`),
   { env: { ...process.env, AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: "13" } },
 );
 const takeoverLink = (await new Promise((r) => first.stdout.once("data", r))).toString().trim();
@@ -111,7 +111,7 @@ await sleep(100);
 fake({ deliverRejectAfter: 1500 });
 const second = spawn(
   process.execPath,
-  ["--input-type=module", "-e", `const b=await import(${JSON.stringify(brokerUrl)});const r=await b.call("link_create",{primary:${JSON.stringify(CLAUDE)},advisor:${JSON.stringify(GPT)},request:"Review by an older owner."});console.log(r.id);setInterval(()=>{},1000);`],
+  brokerScript(`const r=await b.call("link_create",{primary:${JSON.stringify(CLAUDE)},advisor:${JSON.stringify(GPT)},request:"Review by an older owner."});console.log(r.id);setInterval(()=>{},1000);`),
   { env: { ...process.env, AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: "13" } },
 );
 const olderLink = (await new Promise((r) => second.stdout.once("data", r))).toString().trim();
@@ -304,7 +304,7 @@ fake({});
     fs.writeFileSync(path.join(dir10, "fake-codex.json"), JSON.stringify({ turns: { "cid-queued": { state: "queued" } } }));
     const env10 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir10, AGENT_REVIEW_BRIDGE_PORT: port(1), AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.01" };
     await new Promise((resolve) => {
-      const p = spawn(process.execPath, ["--input-type=module", "-e", `const b=await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)});await b.call("status");setTimeout(()=>process.exit(0),1500);`], { env: env10 });
+      const p = spawn(process.execPath, brokerScript(`await b.call("status");setTimeout(()=>process.exit(0),1500);`), { env: env10 });
       p.on("close", resolve);
     });
     const st10 = stateOf(dir10);
@@ -336,7 +336,7 @@ fake({});
     const old = Date.now() - 5 * 60_000;
     const run = (env, ms, steps = "") =>
       new Promise((resolve) => {
-        const p = spawn(process.execPath, ["--input-type=module", "-e", `const b=await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)});await b.call("status");setInterval(()=>b.call("status").catch(()=>{}),300);${steps}setTimeout(()=>process.exit(0),${ms});`], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir11, AGENT_REVIEW_BRIDGE_PORT: port(1), ...env } });
+        const p = spawn(process.execPath, brokerScript(`await b.call("status");setInterval(()=>b.call("status").catch(()=>{}),300);${steps}setTimeout(()=>process.exit(0),${ms});`), { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir11, AGENT_REVIEW_BRIDGE_PORT: port(1), ...env } });
         p.on("close", resolve);
       });
     try {

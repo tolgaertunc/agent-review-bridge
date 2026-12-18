@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { eventsOf, ports, sleep, stateOf, waitFor } from "./testkit.mjs";
+import { brokerScript, eventsOf, ports, sleep, stateOf, waitFor } from "./testkit.mjs";
 
 const port = ports(import.meta.filename);
 
@@ -129,14 +129,11 @@ try {
   fs.writeFileSync(path.join(data, "fake-agy.json"), JSON.stringify({ mode: "changes" }));
   const cfg = path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "config.json");
   fs.writeFileSync(cfg, "{ broken");
-  const brokerUrl = new URL("../src/broker.mjs", import.meta.url).href;
   const stateFile = JSON.stringify(path.join(data, "state.json"));
   const owner = spawn(
     process.execPath,
-    [
-      "--input-type=module",
-      "-e",
-      `const fs = await import("node:fs"); const b = await import(${JSON.stringify(brokerUrl)}); ` +
+    brokerScript(
+      `const fs = await import("node:fs"); ` +
         `const st = () => JSON.parse(fs.readFileSync(${stateFile}, "utf8")); ` +
         `const req = async (id) => { for (;;) { const m = st().messages.find((m) => m.kind === "review-request" && m.toEndpoint.id === id); if (m) return m.id; await new Promise((r) => setTimeout(r, 50)); } }; ` +
         `const blocking = [{ title: "Fix it." }]; ` +
@@ -155,7 +152,7 @@ try {
         // the Codex chats' hooks hand their notes over (each dispatch after
         // that must not say it again)
         `console.log("sent"); setInterval(() => b.call("status").then(() => b.call("notes_ack", { ids: st().notes.filter((n) => !n.deliveredAt && n.key.startsWith("held:")).map((n) => n.id) })).catch(() => {}), 100);`,
-    ],
+    ),
     { env },
   );
   try {
@@ -208,10 +205,9 @@ try {
     const cfg6 = path.join(cfgDir, "config.json");
     const fakeCodex = (f) => fs.writeFileSync(path.join(data6, "fake-codex.json"), JSON.stringify(f));
     const env6 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: data6, AGENT_REVIEW_BRIDGE_CONFIG_DIR: cfgDir, AGENT_REVIEW_BRIDGE_PORT: port(1), AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1", AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "0" };
-    const brokerUrl6 = JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href);
     // a process that calls the broker (the owner, if none is running) and stays
     const proc = (body, more = {}) => {
-      const p = spawn(process.execPath, ["--input-type=module", "-e", `const b = await import(${brokerUrl6}); ${body}; console.log("ready"); setInterval(() => b.call("status").catch(() => {}), 100);`], { env: { ...env6, ...more } });
+      const p = spawn(process.execPath, brokerScript(`${body}; console.log("ready"); setInterval(() => b.call("status").catch(() => {}), 100);`), { env: { ...env6, ...more } });
       return { p, ready: new Promise((r, j) => (p.stdout.once("data", r), p.once("exit", () => j(new Error("a broker process exited"))))) };
     };
     const delivered6 = (id) => {
@@ -289,10 +285,9 @@ try {
       }
     };
     const st7 = () => stateOf(data7);
-    const brokerUrl7 = JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href);
     const review = (to, request) => `await b.call("link_create", { primary: { app: "claude", id: "c-${to}-${request.length}" }, advisor: { app: "openai", id: "${to}" }, request: "${request}" });`;
     fs.writeFileSync(cfg7, JSON.stringify({ codexWake: "never", codexSandbox: "workspace-write", codexApprovals: "auto" }));
-    const owner7 = spawn(process.execPath, ["--input-type=module", "-e", `const b = await import(${brokerUrl7}); ${review("gm", "Made.")} ${review("gu", "Mine.")} console.log("ready"); process.stdin.on("data", (d) => eval("(async () => {" + String(d) + "})()"));`], { env: env7 });
+    const owner7 = spawn(process.execPath, brokerScript(`${review("gm", "Made.")} ${review("gu", "Mine.")} console.log("ready"); process.stdin.on("data", (d) => eval("(async () => {" + String(d) + "})()"));`), { env: env7 });
     try {
       await new Promise((r, j) => (owner7.stdout.once("data", r), owner7.once("exit", () => j(new Error("the broker exited")))));
       const deliveredTo = (id, text) => events7().find((e) => e.op === "fake-codex-deliver" && e.threadId === id && e.text.includes(text));

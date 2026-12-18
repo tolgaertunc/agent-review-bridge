@@ -9,14 +9,28 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { linkKit } from "./link-kit.mjs";
-import { gitFor, stateOf } from "./testkit.mjs";
+import { brokerScript, gitFor, spawnHook, stateOf } from "./testkit.mjs";
 
-const { port, dir, sleep, sameTo, brokerUrl, hook, events, state, until, runHook, done, CLAUDE, GPT, CLAUDE2 } = linkKit(import.meta.filename);
+const { port, dir, sleep, sameTo, events, state, until, runHook, done, CLAUDE, GPT, CLAUDE2 } = linkKit(import.meta.filename);
+
+// runs a hook (what runIt does) and waits for that hook's own request to be
+// applied, not for the outbox to shrink (files left from an earlier step would
+// end the wait too early)
+const outbox = () => new Set(fs.readdirSync(path.join(dir, "outbox")));
+async function applied(runIt) {
+  const before = outbox();
+  await runIt();
+  const mine = [...outbox()].filter((f) => !before.has(f));
+  await until(() => {
+    const now = outbox();
+    return mine.every((f) => !now.has(f));
+  });
+}
 
 // 0. a stale owner (older protocol, e.g. a helper left over from before an
 // update) steps down when a newer client calls, and the client takes over.
 // It runs the version before this one, as after a real update.
-const stale = spawn(process.execPath, ["--input-type=module", "-e", `const b=await import(${JSON.stringify(brokerUrl)});await b.call("status");console.log("owner");setInterval(()=>{},1000);`], {
+const stale = spawn(process.execPath, brokerScript(`await b.call("status");console.log("owner");setInterval(()=>{},1000);`), {
   env: { ...process.env, AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: "20" },
 });
 await new Promise((r) => stale.stdout.once("data", r));
@@ -59,17 +73,7 @@ console.log(`1 unlinked: stop/listen exit 0 at once (${r.ms} ms)`);
   const t13 = await reviewOf("Answer to t13.");
   assert.doesNotMatch(asked(t13), /Old question/, "nor a later one's");
   const gen = () => state().auto[`openai:${P.id}`].generation;
-  // the prompt hook's own request applied (not just any outbox file gone)
-  const outbox = () => new Set(fs.readdirSync(path.join(dir, "outbox")));
-  const promptHook = async (turn_id, text) => {
-    const before = outbox();
-    await runHook("openai", "prompt", { session_id: P.id, cwd: work, turn_id, prompt: text });
-    const mine = [...outbox()].filter((f) => !before.has(f));
-    await until(() => {
-      const now = outbox();
-      return mine.every((f) => !now.has(f));
-    });
-  };
+  const promptHook = (turn_id, text) => applied(() => runHook("openai", "prompt", { session_id: P.id, cwd: work, turn_id, prompt: text }));
   const fix = await call("advise", { endpoint: R, requestId: t13.id, decision: "changes_requested", blocking: [{ title: "Handle errors." }] });
   const delivered = inlineText(await until(() => state().messages.find((m) => m.id === fix.id && m.dispatch)));
   const g1 = gen();
@@ -173,19 +177,15 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
 {
   const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-owner-"));
   const env2 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir2, AGENT_REVIEW_BRIDGE_PORT: port(1) };
-  const proc = (code) => spawn(process.execPath, ["--input-type=module", "-e", code], { env: env2 });
-  const ownerA = proc(`const b=await import(${JSON.stringify(brokerUrl)});await b.call("auto_set",{endpoint:{app:"claude",id:"S9"},on:true,everyTurn:true,reviewer:{app:"claude",id:"A9"}});console.log("ready");setInterval(()=>{},1000);`);
+  const proc = (body) => spawn(process.execPath, brokerScript(body), { env: env2 });
+  const ownerA = proc(`await b.call("auto_set",{endpoint:{app:"claude",id:"S9"},on:true,everyTurn:true,reviewer:{app:"claude",id:"A9"}});console.log("ready");setInterval(()=>{},1000);`);
   await new Promise((r) => ownerA.stdout.once("data", r));
-  const serverB = proc(`const b=await import(${JSON.stringify(brokerUrl)});await b.call("ping");b.keepOwner(500);console.log("ready");setInterval(()=>{},1000);`);
+  const serverB = proc(`await b.call("ping");b.keepOwner(500);console.log("ready");setInterval(()=>{},1000);`);
   await new Promise((r) => serverB.stdout.once("data", r));
   ownerA.kill();
   await sleep(300);
   const t0 = Date.now();
-  await new Promise((resolve) => {
-    const p = spawn(process.execPath, [hook, "--app", "claude", "--event", "stop"], { env: env2 });
-    p.on("close", resolve);
-    p.stdin.end(JSON.stringify({ session_id: "S9", last_assistant_message: "x" }));
-  });
+  await spawnHook("claude", "stop", { session_id: "S9", last_assistant_message: "x" }, { env: env2 });
   const ev = () => fs.readFileSync(path.join(dir2, "events.jsonl"), "utf8");
   const end = Date.now() + 4000;
   while (!ev().includes('"op":"turn_queued"') && Date.now() < end) await sleep(50);
@@ -202,9 +202,9 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
   fs.copyFileSync(path.join(dir, "state.json.aged"), path.join(dir3, "state.json"));
   const env3 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir3, AGENT_REVIEW_BRIDGE_PORT: port(2), AGENT_REVIEW_BRIDGE_FAKE_CODEX: "fail" };
   const P = { app: "claude", id: "claude-fail" };
-  const owner = spawn(process.execPath, ["--input-type=module", "-e",
-    `const b=await import(${JSON.stringify(brokerUrl)});const P=${JSON.stringify(P)};await b.call("link_create",{primary:{app:"openai",id:"gpt-gone"},advisor:P,request:"x"});` +
-    `const id=(await b.call("receive",{side:"claude",endpoint:P})).messages[0].id;await b.call("advise",{endpoint:P,requestId:id,decision:"approved"});console.log("ready");setInterval(()=>{},1000);`], { env: env3 });
+  const owner = spawn(process.execPath, brokerScript(
+    `const P=${JSON.stringify(P)};await b.call("link_create",{primary:{app:"openai",id:"gpt-gone"},advisor:P,request:"x"});` +
+    `const id=(await b.call("receive",{side:"claude",endpoint:P})).messages[0].id;await b.call("advise",{endpoint:P,requestId:id,decision:"approved"});console.log("ready");setInterval(()=>{},1000);`), { env: env3 });
   await new Promise((r) => owner.stdout.once("data", r));
   const st3 = () => stateOf(dir3);
   // a review request still waiting for its answer on an open link is kept,
@@ -214,14 +214,7 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
   const left = s3.messages.filter((m) => !waiting(m));
   assert.ok(left.length < 10, `week-old messages pruned (left ${left.length})`);
   assert.ok(s3.messages.some(waiting), "week-old review requests still waiting on open links are kept");
-  const run3 = (event, input) =>
-    new Promise((resolve) => {
-      const p = spawn(process.execPath, [hook, "--app", "claude", "--event", event], { env: env3 });
-      let out = "";
-      p.stdout.on("data", (d) => (out += d));
-      p.on("close", () => resolve(out));
-      p.stdin.end(JSON.stringify({ session_id: P.id, cwd: ".", ...input }));
-    });
+  const run3 = async (event, input) => (await spawnHook("claude", event, { session_id: P.id, cwd: ".", ...input }, { env: env3 })).out;
   const end = Date.now() + 4000;
   while (!st3().notes.some((n) => n.kind === "bridge" && sameTo(n.to, P)) && Date.now() < end) await sleep(50);
   const out = await run3("prompt", { prompt: "next" });
@@ -247,9 +240,9 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
     fs.writeFileSync(path.join(dir4, "state.json"), JSON.stringify(seeded));
     const env4 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir4, AGENT_REVIEW_BRIDGE_PORT: port(3) };
     const out = await new Promise((resolve) => {
-      const p = spawn(process.execPath, ["--input-type=module", "-e",
-        `const b=await import(${JSON.stringify(brokerUrl)});await b.call("status");` +
-        `try{console.log(JSON.stringify(await b.call("advise",{endpoint:${JSON.stringify(G)},requestId:"m1",decision:"changes_requested",blocking:[{title:"still answerable"}]})))}catch(e){console.log(JSON.stringify({error:e.message}))}process.exit(0);`], { env: env4 });
+      const p = spawn(process.execPath, brokerScript(
+        `await b.call("status");` +
+        `try{console.log(JSON.stringify(await b.call("advise",{endpoint:${JSON.stringify(G)},requestId:"m1",decision:"changes_requested",blocking:[{title:"still answerable"}]})))}catch(e){console.log(JSON.stringify({error:e.message}))}process.exit(0);`), { env: env4 });
       let o = "";
       p.stdout.on("data", (d) => (o += d));
       p.on("close", () => resolve(o));
@@ -398,7 +391,7 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
     );
     const env5 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir5, AGENT_REVIEW_BRIDGE_PORT: port(4), AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.01" };
     await new Promise((resolve) => {
-      const p = spawn(process.execPath, ["--input-type=module", "-e", `const b=await import(${JSON.stringify(brokerUrl)});await b.call("status");setTimeout(()=>process.exit(0),1000);`], { env: env5 });
+      const p = spawn(process.execPath, brokerScript(`await b.call("status");setTimeout(()=>process.exit(0),1000);`), { env: env5 });
       p.on("close", resolve);
     });
     const st5 = stateOf(dir5);
@@ -444,13 +437,7 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
       const old = Date.now() - 2 * 24 * 3600_000;
       const late = { id: "m1", from: "claude", to: "openai", toEndpoint: RQ, kind: "review-result", linkId: "L1", text: "x", ts: old, readAt: Date.now(), dispatch: { state: "sent", at: Date.now() } };
       fs.writeFileSync(path.join(dir6, "state.json"), JSON.stringify({ seq: 1, linkSeq: 1, notes: [], links: { L1: { id: "L1", mode: "review", active: false, primary: RQ, advisor: RV, createdAt: old, closedAt: old } }, messages: [late] }));
-      const out = await new Promise((resolve) => {
-        const p = spawn(process.execPath, [hook, "--app", "openai", "--event", "prompt"], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir6 } });
-        let o = "";
-        p.stdout.on("data", (d) => (o += d));
-        p.on("close", () => resolve(o));
-        p.stdin.end(JSON.stringify({ session_id: RQ.id, prompt: "x", cwd: "." }));
-      });
+      const { out } = await spawnHook("openai", "prompt", { session_id: RQ.id, prompt: "x", cwd: "." }, { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir6 } });
       assert.match(JSON.parse(out).hookSpecificOutput.additionalContext, /Always answer in Turkish/, "counted from when it was handed over, not written");
     } finally {
       fs.rmSync(dir6, { recursive: true, force: true });
@@ -655,18 +642,7 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
   const G = { app: "openai", id: "gpt-mid-turn" };
   await call("auto_set", { endpoint: P, on: true, everyTurn: true, reviewer: G });
   const link = () => state().auto[`claude:${P.id}`];
-  // wait for this hook's own request to be applied, not for the outbox to
-  // shrink (files left from an earlier step would end the wait too early)
-  const outbox = () => new Set(fs.readdirSync(path.join(dir, "outbox")));
-  const prompt = async (prompt_id, text) => {
-    const before = outbox();
-    await runHook("claude", "prompt", { session_id: P.id, cwd: work, prompt: text, ...(prompt_id && { prompt_id }) });
-    const mine = [...outbox()].filter((f) => !before.has(f));
-    await until(() => {
-      const now = outbox();
-      return mine.every((f) => !now.has(f));
-    });
-  };
+  const prompt = (prompt_id, text) => applied(() => runHook("claude", "prompt", { session_id: P.id, cwd: work, prompt: text, ...(prompt_id && { prompt_id }) }));
   const base = () => JSON.parse(fs.readFileSync(turnFile(P), "utf8"));
   const review = async (prompt_id, answer) => {
     await runHook("claude", "stop", { session_id: P.id, cwd: work, last_assistant_message: answer, ...(prompt_id && { prompt_id }) });

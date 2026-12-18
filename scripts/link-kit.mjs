@@ -10,27 +10,13 @@
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
-import { bridgeEnv, eventsOf, ports, sleep, stateOf, until as waitFor } from "./testkit.mjs";
+import { bridgeEnv, brokerUrl, eventsOf, hook, ports, sleep, spawnHook, stateOf, until as waitFor } from "./testkit.mjs";
 
 export function linkKit(file) {
   const port = ports(file);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-link-"));
   Object.assign(process.env, { ...bridgeEnv(dir, port(0)), AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR: path.join(dir, "desktop-sessions") });
-  const hook = path.resolve(import.meta.dirname, "../src/hook.mjs");
-  function runHook(app, event, input, { killAfter } = {}) {
-    return new Promise((resolve) => {
-      const t0 = Date.now();
-      const p = spawn(process.execPath, [hook, "--app", app, "--event", event], { env: process.env });
-      let out = "";
-      let err = "";
-      p.stdout.on("data", (d) => (out += d));
-      p.stderr.on("data", (d) => (err += d));
-      if (killAfter) setTimeout(() => p.kill(), killAfter);
-      p.on("close", (code) => resolve({ code, out, err, ms: Date.now() - t0 }));
-      p.stdin.end(JSON.stringify({ hook_event_name: event, cwd: ".", ...input }));
-    });
-  }
+  const runHook = (app, event, input, options) => spawnHook(app, event, { hook_event_name: event, cwd: ".", ...input }, options);
   // the end of a part: what its hooks logged, and the broker it owns stopped
   function done() {
     const log = path.join(dir, "hooks.jsonl");
@@ -42,7 +28,7 @@ export function linkKit(file) {
     dir,
     sleep,
     sameTo: (a, b) => !!a && a.app === b.app && a.id === b.id,
-    brokerUrl: new URL("../src/broker.mjs", import.meta.url).href,
+    brokerUrl,
     hook,
     events: () => eventsOf(dir),
     state: () => stateOf(dir),

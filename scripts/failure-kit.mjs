@@ -9,8 +9,8 @@
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
-import { spawn, execFileSync } from "node:child_process";
-import { bridgeEnv, eventsOf, ports, sleep, stateOf, until as waitFor } from "./testkit.mjs";
+import { execFileSync } from "node:child_process";
+import { bridgeEnv, brokerScript, eventsOf, ports, sleep, spawnHook, stateOf, until as waitFor } from "./testkit.mjs";
 
 export function failureKit(file) {
   const port = ports(file);
@@ -19,29 +19,13 @@ export function failureKit(file) {
     ...bridgeEnv(dir, port(0)),
     AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.0002",
   });
-  const brokerUrl = new URL("../src/broker.mjs", import.meta.url).href;
   // (loaded only when first called, after the environment above is set)
   const call = async (...a) => (await import("../src/broker.mjs")).call(...a);
   const state = () => stateOf(dir);
   const fakeFile = path.join(dir, "fake-codex.json");
   const fake = (obj) => fs.writeFileSync(fakeFile, JSON.stringify(obj));
   const until = (fn, ms = 4000) => waitFor(fn, ms, "", 25);
-  const hook = path.resolve(import.meta.dirname, "../src/hook.mjs");
-  function runHook(app, event, input, { killAfter } = {}) {
-    return new Promise((resolve) => {
-      const p = spawn(process.execPath, [hook, "--app", app, "--event", event], { env: process.env });
-      let out = "";
-      let err = "";
-      const timer = killAfter && setTimeout(() => p.kill(), killAfter);
-      p.stdout.on("data", (d) => (out += d));
-      p.stderr.on("data", (d) => (err += d));
-      p.on("close", (code) => {
-        if (timer) clearTimeout(timer);
-        resolve({ code, out, err });
-      });
-      p.stdin.end(JSON.stringify({ hook_event_name: event, cwd: ".", ...input }));
-    });
-  }
+  const runHook = (app, event, input, options) => spawnHook(app, event, { hook_event_name: event, cwd: ".", ...input }, options);
   const reqOf = (linkId) => state().messages.find((m) => m.linkId === linkId && m.kind === "review-request");
   const failedFor = (id) => state().messages.filter((m) => m.kind === "failed" && m.about === id);
 
@@ -62,8 +46,8 @@ export function failureKit(file) {
     try {
       fs.writeFileSync(path.join(d, "state.json"), JSON.stringify(stateObj));
       if (fakeObj) fs.writeFileSync(path.join(d, "fake-codex.json"), JSON.stringify(fakeObj));
-      const script = `const b = await import(${JSON.stringify(brokerUrl)}); await b.call("status"); await new Promise((r) => setTimeout(r, ${ms})); process.exit(0);`;
-      execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(4) } });
+      const script = brokerScript(`await b.call("status"); await new Promise((r) => setTimeout(r, ${ms})); process.exit(0);`);
+      execFileSync(process.execPath, script, { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(4) } });
       return { state: stateOf(d), events: readEvents(d) };
     } finally {
       fs.rmSync(d, { recursive: true, force: true });
@@ -84,8 +68,8 @@ export function failureKit(file) {
       delete env.AGENT_REVIEW_BRIDGE_TEST_SAVE_FAIL;
       delete env.AGENT_REVIEW_BRIDGE_TEST_PENDING_FAIL;
       Object.assign(env, extraEnv);
-      const script = `const b = await import(${JSON.stringify(brokerUrl)}); await b.call("status"); await new Promise((r) => setTimeout(r, ${ms})); ${then} process.exit(0);`;
-      const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env, encoding: "utf8" });
+      const script = brokerScript(`await b.call("status"); await new Promise((r) => setTimeout(r, ${ms})); ${then} process.exit(0);`);
+      const out = execFileSync(process.execPath, script, { env, encoding: "utf8" });
       const read = (f) => (fs.existsSync(path.join(d, f)) ? JSON.parse(fs.readFileSync(path.join(d, f), "utf8")) : null);
       const pendingNow = fs.existsSync(path.join(d, "state.json.pending")) && fs.statSync(path.join(d, "state.json.pending")).isFile() ? read("state.json.pending") : null;
       return { state: read("state.json"), pending: pendingNow, events: readEvents(d), outbox: fs.readdirSync(path.join(d, "outbox")), files: fs.readdirSync(d), out };
@@ -102,7 +86,7 @@ export function failureKit(file) {
   }
 
   return {
-    port, dir, brokerUrl, sleep, state, fakeFile, fake, until, hook, runHook, reqOf, failedFor,
+    port, dir, sleep, state, fakeFile, fake, until, runHook, reqOf, failedFor,
     work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done,
     CLAUDE: { app: "claude", id: "claude-fail-1" },
     CLAUDE2: { app: "claude", id: "claude-fail-2" },
