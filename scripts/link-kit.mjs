@@ -10,7 +10,7 @@
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
-import { bridgeEnv, brokerUrl, eventsOf, hook, ports, sleep, spawnHook, stateOf, until as waitFor } from "./testkit.mjs";
+import { bridgeEnv, eventsOf, hook, ports, sleep, spawnHook, stateOf, until as waitFor } from "./testkit.mjs";
 
 export function linkKit(file) {
   const port = ports(file);
@@ -28,7 +28,6 @@ export function linkKit(file) {
     dir,
     sleep,
     sameTo: (a, b) => !!a && a.app === b.app && a.id === b.id,
-    brokerUrl,
     hook,
     events: () => eventsOf(dir),
     state: () => stateOf(dir),

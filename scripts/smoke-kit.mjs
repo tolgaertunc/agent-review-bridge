@@ -9,8 +9,8 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { connectServer, reply, server } from "./mcp-kit.mjs";
-import { bridgeEnv, eventsOf, gitFor, hook, ports, sleep, spawnHook, stateOf } from "./testkit.mjs";
+import { connectServer, reply } from "./mcp-kit.mjs";
+import { bridgeEnv, eventsOf, gitFor, ports, sleep, spawnHook, stateOf } from "./testkit.mjs";
 
 export async function smokeKit(file) {
   const port = ports(file);
@@ -49,6 +49,15 @@ export async function smokeKit(file) {
   const runHook = (app, event, input, extraEnv = {}) => spawnHook(app, event, { hook_event_name: event, cwd: repo, ...input }, { env: { ...env, ...extraEnv } });
   const state = () => stateOf(dir);
   const events = () => eventsOf(dir);
+  // the ChatGPT chats the bridge made (faked), in order; throws when it made none yet
+  const made = () => JSON.parse(fs.readFileSync(path.join(dir, "fake-threads.json"), "utf8"));
+  // a Claude chat listening, as its hook's own file says, until unlisten
+  const listenerFile = (id) => path.join(dir, "listeners", `claude-${id}.json`);
+  const listen = (id) => fs.writeFileSync(listenerFile(id), JSON.stringify({ pid: process.pid, startedAt: Date.now(), beat: Date.now() }));
+  const unlisten = (id) => fs.rmSync(listenerFile(id), { force: true });
+  // what a ChatGPT chat's call carries: which chat it is, and (asGptIn) its turn's folder
+  const asGpt = (threadId) => ({ threadId, sessionId: threadId });
+  const asGptIn = (threadId, cwd) => ({ ...asGpt(threadId), "x-codex-turn-metadata": { cwd } });
   // what a ChatGPT thread was handed (the whole message, faked delivery)
   async function deliveredTo(threadId, re, tries = 40) {
     for (let i = 0; i < tries; i++) {
@@ -86,10 +95,10 @@ export async function smokeKit(file) {
   }
 
   return {
-    port, dir, repo, env, desktopSession, server, hook, git, connect, call, textOf, sleep, runHook, state, events, deliveredTo, receiveUntil, turnEnded, claude, openai, done,
+    dir, repo, env, desktopSession, git, connect, call, textOf, sleep, runHook, state, events, made, listen, unlisten, deliveredTo, receiveUntil, turnEnded, claude, openai, done,
+    asGpt, asGptIn,
     SESSION,
     THREAD: "gpt-thread-smoke",
     REVIEWER: "gpt-thread-reviewer",
-    asGpt: (threadId) => ({ threadId, sessionId: threadId }),
   };
 }

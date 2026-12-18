@@ -634,7 +634,6 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
 // Only equal, present ids count as one turn.
 {
   const { turnFile } = await import("../src/broker.mjs");
-  const { execFileSync } = await import("node:child_process");
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-mid-"));
   execFileSync("git", ["-C", work, "init", "-q"]);
   fs.writeFileSync(path.join(work, "c.js"), "1\n");

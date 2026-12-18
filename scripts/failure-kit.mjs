@@ -22,8 +22,7 @@ export function failureKit(file) {
   // (loaded only when first called, after the environment above is set)
   const call = async (...a) => (await import("../src/broker.mjs")).call(...a);
   const state = () => stateOf(dir);
-  const fakeFile = path.join(dir, "fake-codex.json");
-  const fake = (obj) => fs.writeFileSync(fakeFile, JSON.stringify(obj));
+  const fake = (obj) => fs.writeFileSync(path.join(dir, "fake-codex.json"), JSON.stringify(obj));
   const until = (fn, ms = 4000) => waitFor(fn, ms, "", 25);
   const runHook = (app, event, input, options) => spawnHook(app, event, { hook_event_name: event, cwd: ".", ...input }, options);
   const reqOf = (linkId) => state().messages.find((m) => m.linkId === linkId && m.kind === "review-request");
@@ -86,7 +85,7 @@ export function failureKit(file) {
   }
 
   return {
-    port, dir, sleep, state, fakeFile, fake, until, runHook, reqOf, failedFor,
+    port, dir, sleep, state, fake, until, runHook, reqOf, failedFor,
     work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done,
     CLAUDE: { app: "claude", id: "claude-fail-1" },
     CLAUDE2: { app: "claude", id: "claude-fail-2" },
