@@ -519,6 +519,9 @@ export const RAW_BUDGET = 20; // raw pages per read call
 const cantList = (e) =>
   e.code === -32601 || /unknown variant `thread\//.test(e.message) ? new Error("this ChatGPT version can't list its chats") : e;
 
+const LIST_PAGE = 100; // threads per page of thread/list
+const listThreads = (s, archived, cursor, filter) => s.rpc("thread/list", { limit: LIST_PAGE, ...filter, ...(archived && { archived: true }), ...(cursor && { cursor }) });
+
 const threadName = (t) => t.name || untitled(t.preview);
 const asChat = (t, archived) => ({
   app: "chatgpt",
@@ -545,20 +548,28 @@ export async function chatgptMeta(s, id) {
 // (measured: the app refuses); one already gone answers "no rollout found".
 const shape = (t) => ({ id: t.id, name: t.name ?? "", forkedFromId: t.forkedFromId ?? null, parentThreadId: t.parentThreadId ?? null });
 
-export async function threadsNamed(s, term) {
-  const out = [];
+// Every thread the filter matches, active ones first, then archived. An error
+// on any page fails it all: a partial list must never look complete.
+async function eachThread(s, filter, each) {
   try {
     for (const archived of [false, true]) {
       let cursor = null;
       do {
-        const r = await s.rpc("thread/list", { limit: 100, searchTerm: term, ...(archived && { archived: true }), ...(cursor && { cursor }) });
-        for (const t of r.data ?? []) if (!out.some((o) => o.id === t.id)) out.push(shape(t));
+        const r = await listThreads(s, archived, cursor, filter);
+        for (const t of r.data ?? []) each(t);
         cursor = r.nextCursor ?? null;
       } while (cursor);
     }
   } catch (e) {
     throw cantList(e);
   }
+}
+
+export async function threadsNamed(s, term) {
+  const out = [];
+  await eachThread(s, { searchTerm: term }, (t) => {
+    if (!out.some((o) => o.id === t.id)) out.push(shape(t));
+  });
   return out;
 }
 
@@ -566,18 +577,9 @@ export async function threadsNamed(s, term) {
 // list's ancestor filter answers at once where a full listing hangs)
 export async function threadsUnder(s, id) {
   const out = new Set();
-  try {
-    for (const archived of [false, true]) {
-      let cursor = null;
-      do {
-        const r = await s.rpc("thread/list", { limit: 100, ancestorThreadId: id, ...(archived && { archived: true }), ...(cursor && { cursor }) });
-        for (const t of r.data ?? []) if (t.id !== id) out.add(t.id);
-        cursor = r.nextCursor ?? null;
-      } while (cursor);
-    }
-  } catch (e) {
-    throw cantList(e);
-  }
+  await eachThread(s, { ancestorThreadId: id }, (t) => {
+    if (t.id !== id) out.add(t.id);
+  });
   return [...out].sort();
 }
 
@@ -611,7 +613,7 @@ export async function findChatgpt(s, { name, folder, archived, add, deadline = I
       let cursor = null;
       do {
         if (Date.now() > deadline) return { complete: false, scope: `${seen} chats, the newest (time limit reached)` };
-        const r = await s.rpc("thread/list", { limit: 100, ...(arch && { archived: true }), ...(cursor && { cursor }) });
+        const r = await listThreads(s, arch, cursor);
         for (const t of r.data ?? []) {
           seen++;
           const c = asChat(t, arch);
