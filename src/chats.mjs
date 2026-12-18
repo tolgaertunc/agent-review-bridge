@@ -17,6 +17,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { claudeConfigDir } from "./platform.mjs";
+import { testNumber } from "./common.mjs";
 import { normalizeName, inFolder, MAX_COMMAND, MAX_MESSAGE, assemble } from "./readchat.mjs";
 import { CHUNK, MAX_RECORD, F, countBetween, fileIdentity, historyDigest, humanQueued, humanText, openIndex, parse, pause, sameFile, sha, textOf } from "./chatindex.mjs";
 
@@ -105,7 +106,7 @@ export async function lookupClaude(id, { deadline = Infinity } = {}) {
   if (!/^[\w-]+$/.test(id ?? "")) return { session: null, partial: false };
   // (tests: AGENT_REVIEW_BRIDGE_TEST_LOOKUP_HANG holds the lookup that long,
   // as a file system call that hangs would, whatever the deadline)
-  const hang = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_LOOKUP_HANG) || 0;
+  const hang = testNumber("LOOKUP_HANG", 0);
   if (hang) await new Promise((r) => setTimeout(r, hang).unref());
   let dirs;
   try {

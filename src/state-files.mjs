@@ -2,6 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { dataDir } from "./platform.mjs";
+import { testNumber } from "./common.mjs";
 
 export const DATA_DIR = dataDir();
 export const STATE_FILE = path.join(DATA_DIR, "state.json");
@@ -15,7 +16,7 @@ export const PENDING_FILE = `${STATE_FILE}.pending`;
 // rename is tried again for about a second
 const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
 const waitSync = (ms) => Atomics.wait(waitBuffer, 0, 0, ms);
-const saveRetryMs = () => Number(process.env.AGENT_REVIEW_BRIDGE_TEST_SAVE_RETRY_MS) || 50;
+const saveRetryMs = () => testNumber("SAVE_RETRY_MS", 50);
 function renameRetry(from, to, tries = 20) {
   for (let i = 0; ; i++) {
     try {

@@ -23,7 +23,7 @@ import { openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_I
 import { claudeTurnPaths, autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { chatHost, namedEndpoint, CLAUDE_WHERE } from "./client-capabilities.mjs";
 import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET, openElsewhere } from "./config.mjs";
-import { sameEndpoint, MAX_TEXT, REVIEWER_ROLE, sleep, errText } from "./common.mjs";
+import { sameEndpoint, MAX_TEXT, REVIEWER_ROLE, sleep, errText, testNumber } from "./common.mjs";
 import { readJson } from "./files.mjs";
 import { minimalTurnRequest } from "./request.mjs";
 import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, everyTurnRefusal, headlessBin } from "./headless.mjs";
@@ -48,7 +48,7 @@ export const LISTENERS_DIR = path.join(DATA_DIR, "listeners");
 export const TURNS_DIR = path.join(DATA_DIR, "turns"); // per-chat turn baseline (git) for diffs
 const RUNS_DIR = runsDir(); // a folder per run of a reviewer the bridge runs itself
 // how long a patch folder waits for its review's link (tests: shorter)
-const PATCH_GRACE = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PATCH_GRACE) || 10 * 60_000;
+const PATCH_GRACE = testNumber("PATCH_GRACE", 10 * 60_000);
 // A folder's names; none when it's missing or can't be listed (gone
 // meanwhile, no access): the sweeps try again on a later tick
 const listed = (dir) => {
@@ -92,7 +92,7 @@ const BUSY_MS = 30 * 60_000;
 // How long the bridge follows a prompt queued for a ChatGPT thread, to tell
 // the waiting side if its turn fails: first checks, then a slower pace, then a
 // deadline. Each read has its own time limit. (Tests scale it down.)
-const WATCH_SCALE = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE) || 1;
+const WATCH_SCALE = testNumber("WATCH_SCALE", 1);
 const WATCH = Object.fromEntries(
   // (limits: how long ChatGPT's usage limits, once read, are taken as they were)
   // (closed, closedMax: while ChatGPT is closed, how long a turn's review
@@ -106,10 +106,10 @@ const WATCH = Object.fromEntries(
   ]),
 );
 // the deadline, read when it's used (a test sets its own for one case)
-const deadlineMs = () => Number(process.env.AGENT_REVIEW_BRIDGE_TEST_DEADLINE_MS) || WATCH.deadline;
+const deadlineMs = () => testNumber("DEADLINE_MS", WATCH.deadline);
 // How long putting one turn's review together may take (the work tree is
 // read in a child process, so the broker's own loop never waits on it)
-const jobBudget = () => Number(process.env.AGENT_REVIEW_BRIDGE_TEST_JOB_BUDGET) || 60_000;
+const jobBudget = () => testNumber("JOB_BUDGET", 60_000);
 const TURN_JOB = fileURLToPath(new URL("./turnjob.mjs", import.meta.url));
 const HEADLESS_RUN = fileURLToPath(new URL("./headlessrun.mjs", import.meta.url));
 // a run that never started is started again at most this often
@@ -122,9 +122,9 @@ const TURN_TRIES = 3;
 // ...and how long it keeps trying one that stays unavailable: about a day,
 // then the turn is set aside (kept) until the reviewer answers again or auto
 // mode gets another (the chat may be gone: new_reviewer)
-const turnWaits = () => Number(process.env.AGENT_REVIEW_BRIDGE_TEST_TURN_WAITS) || 24;
+const turnWaits = () => testNumber("TURN_WAITS", 24);
 // (tests set a shorter unit)
-const retryUnit = () => Number(process.env.AGENT_REVIEW_BRIDGE_TEST_RETRY_MS) || WATCH.every;
+const retryUnit = () => testNumber("RETRY_MS", WATCH.every);
 const backoff = (n) => Math.min(60, 2 ** Math.max(0, n - 1)) * retryUnit();
 // at most this many of a chat's turns wait for their review (set aside ones
 // included); the oldest waiting go first, their changes in the next review

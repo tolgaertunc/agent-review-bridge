@@ -27,7 +27,7 @@
 // No network: the broker may be unreachable from a sandbox, so hooks read
 // state.json and write outbox files.
 
-import { sameEndpoint, sleep } from "./common.mjs";
+import { sameEndpoint, sleep, testNumber } from "./common.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, claudeProjectDir, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
@@ -143,7 +143,7 @@ const ofRunningTurn = (record) => !!runningTurn && record?.turnId === runningTur
 // still go to the outbox.
 const stateBehind = () => fs.existsSync(PENDING_FILE);
 // how often a listener says it's alive (tests set their own)
-const beatMs = () => Number(process.env.AGENT_REVIEW_BRIDGE_TEST_BEAT_MS) || 10_000;
+const beatMs = () => testNumber("BEAT_MS", 10_000);
 // how long a hook may spend reading the work tree (snapshots, each path's
 // state), well inside its 10-second time limit (tests set their own)
 const stopBudget = () => {
