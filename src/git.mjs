@@ -11,6 +11,7 @@ import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { dataDir, foundAbove } from "./platform.mjs";
 import { shellArg, shellCommand } from "./shell.mjs";
+import { readJson } from "./files.mjs";
 
 // file names, and directories whose whole content is excluded
 const SECRET_FILES = [".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.keystore", "*.jks", "id_rsa*", "id_ed25519*", "id_ecdsa*", "*secret*", "*credential*", ".netrc", ".npmrc", ".pypirc"];
@@ -486,12 +487,8 @@ const blobId = (content) =>
 const cacheFile = (root) => path.join(dataDir(), "fpcache", `${crypto.createHash("sha1").update(root).digest("hex")}.json`);
 
 function hashFiles(root, files, fresh) {
-  let cache = {};
-  try {
-    if (!fresh) cache = JSON.parse(fs.readFileSync(cacheFile(root), "utf8"));
-  } catch {
-    // first check of this path
-  }
+  // (no cache yet: first check of this path)
+  const cache = fresh ? {} : readJson(cacheFile(root), {});
   const next = {};
   const lines = [];
   const keep = (entries) => {

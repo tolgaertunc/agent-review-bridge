@@ -9,6 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { dataDir } from "./platform.mjs";
+import { readJson } from "./files.mjs";
 
 export const KINDS = ["codex", "gemini-cli", "gemini-app"];
 const dirOf = (kind) => path.join(dataDir(), kind === "gemini-app" ? "antigravity-made" : path.join("made", kind));
@@ -44,11 +45,7 @@ export function madeOf(kind) {
     .filter((n) => (kind === "gemini-app" ? /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(n) : n.endsWith(".json")))
     .map((n) => {
       const id = kind === "gemini-app" ? n : n.slice(0, -5);
-      try {
-        return { ...JSON.parse(fs.readFileSync(path.join(dirOf(kind), n), "utf8")), id };
-      } catch {
-        return { id };
-      }
+      return { ...readJson(path.join(dirOf(kind), n), {}), id };
     });
 }
 
@@ -92,13 +89,7 @@ export function stampPrompt(endpoint, text) {
 // the App the entry's place in the transcript), or null. `transcript` is the
 // App chat's transcript file.
 export function lastPrompt(endpoint, transcript) {
-  if (endpoint.app !== "antigravity") {
-    try {
-      return JSON.parse(fs.readFileSync(stampOf(endpoint), "utf8"));
-    } catch {
-      return null;
-    }
-  }
+  if (endpoint.app !== "antigravity") return readJson(stampOf(endpoint));
   let lines;
   try {
     lines = fs.readFileSync(transcript, "utf8").split("\n");

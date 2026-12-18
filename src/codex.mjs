@@ -16,6 +16,7 @@ import path from "node:path";
 import { findCodexCli, openUrl, dataDir, codexHome, commandOf } from "./platform.mjs";
 import { assemble, normalizeName, inFolder } from "./readchat.mjs";
 import { NOT_SET, openElsewhere } from "./config.mjs";
+import { readJson } from "./files.mjs";
 
 // No call waits for ever: an app-server that doesn't answer is given up on
 const RPC_MS = 60_000;
@@ -293,11 +294,7 @@ export const NOT_WANTED = "not sent: called off before it was queued";
 // { limits: <account/rateLimits/read answer>, turns: { <clientId>: {state, error} }, hang: true }
 function fake() {
   if (!process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) return null;
-  try {
-    return JSON.parse(fs.readFileSync(path.join(dataDir(), "fake-codex.json"), "utf8"));
-  } catch {
-    return {};
-  }
+  return readJson(path.join(dataDir(), "fake-codex.json"), {});
 }
 const hang = () => new Promise(() => {});
 
