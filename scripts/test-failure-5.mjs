@@ -5,15 +5,12 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawn, execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import { failureKit } from "./failure-kit.mjs";
-import { brokerScript } from "./testkit.mjs";
+import { brokerScript, ownBroker } from "./testkit.mjs";
 
-const { port, dir, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
-const { call, PROTOCOL } = await import("../src/broker.mjs");
-// this process owns the broker from the start, with a state.json (as the tests before this part left one)
-await call("link_create", { primary: { app: "claude", id: "probe" }, request: "probe" });
-await call("link_close", { endpoint: { app: "claude", id: "probe" } });
+const { dir, sleep, state, until, runHook, reqOf, work2, end2, everyOn, delivered2, ownerWith, done } = failureKit(import.meta.filename);
+const { call } = await ownBroker();
 
 // 41. a state.json that can't be replaced (Windows refuses while another
 // process has it open): tried again for about a second; then the state is

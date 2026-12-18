@@ -5,15 +5,11 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { linkKit } from "./link-kit.mjs";
-import { gitFor } from "./testkit.mjs";
+import { gitFor, ownBroker } from "./testkit.mjs";
 
-const { port, dir, sleep, sameTo, brokerUrl, hook, events, state, until, runHook, done, CLAUDE, GPT, CLAUDE2 } = linkKit(import.meta.filename);
-const { call, inlineText, nextStep } = await import("../src/broker.mjs");
-// this process owns the broker from the start, with a state.json (as the tests before this part left one)
-await call("link_create", { primary: { app: "claude", id: "probe" }, request: "probe" });
-await call("link_close", { endpoint: { app: "claude", id: "probe" } });
+const { dir, sleep, sameTo, events, state, until, runHook, done } = linkKit(import.meta.filename);
+const { call, inlineText, nextStep } = await ownBroker();
 let r;
 
 // 32. status lists open links and the few closed in the last hour; older

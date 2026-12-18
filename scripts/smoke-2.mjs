@@ -5,12 +5,10 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
-import { runPosix } from "./reviewer-shell.mjs";
-import { USER_TERMINAL } from "../src/shell.mjs";
+import { execFileSync } from "node:child_process";
 import { smokeKit } from "./smoke-kit.mjs";
 
-const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, textOf, sleep, runHook, state, events, deliveredTo, receiveUntil, turnEnded, claude, openai, done, SESSION, THREAD, REVIEWER, asGpt } = await smokeKit(import.meta.filename);
+const { dir, repo, env, connect, call, textOf, sleep, state, events, deliveredTo, receiveUntil, claude, openai, done, asGpt, asGptIn } = await smokeKit(import.meta.filename);
 
 // 5f. one message per request: with many paths the lists of new files can be dropped,
 // never a scope line or a command; past that the request is refused
@@ -100,7 +98,7 @@ const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, 
   {
     const W = "gpt-where-default";
     const elsewhere = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-elsewhere-"));
-    const at = (cwd) => ({ ...asGpt(W), "x-codex-turn-metadata": { cwd } });
+    const at = (cwd) => asGptIn(W, cwd);
     const idIn = (t) => t.match(/ id=(m\d+)/)[1];
     const d1 = (await call(openai, "bridge_review", { reviewer: "join", request: "Default where one." }, at(repo))).structuredContent;
     const rev = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-where-default", CLAUDE_PROJECT_DIR: repo });

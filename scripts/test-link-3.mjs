@@ -7,14 +7,11 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { linkKit } from "./link-kit.mjs";
-import { brokerScript, eventsOf, gitFor, spawnHook, stateOf } from "./testkit.mjs";
+import { brokerScript, eventsOf, gitFor, ownBroker, spawnHook, stateOf } from "./testkit.mjs";
 import { earlier } from "../src/request.mjs";
 
-const { port, dir, sleep, sameTo, hook, events, state, until, runHook, done, CLAUDE, GPT, CLAUDE2 } = linkKit(import.meta.filename);
-const { call, inlineText, nextStep } = await import("../src/broker.mjs");
-// this process owns the broker from the start, with a state.json (as the tests before this part left one)
-await call("link_create", { primary: { app: "claude", id: "probe" }, request: "probe" });
-await call("link_close", { endpoint: { app: "claude", id: "probe" } });
+const { port, dir, sleep, sameTo, hook, events, state, until, runHook, done } = linkKit(import.meta.filename);
+const { call, inlineText, nextStep } = await ownBroker();
 let r;
 
 // 39. auto mode reviewing every turn, ChatGPT working with a Claude reviewer:
@@ -355,7 +352,6 @@ let r;
 // 43. before a repository's first commit, through the real hooks: a turn
 // that only stages a file has that file in its review's own changes
 {
-  const { execFileSync } = await import("node:child_process");
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-unborn-"));
   execFileSync("git", ["-C", work, "init", "-q"]);
   const C = { app: "claude", id: "claude-unborn" };

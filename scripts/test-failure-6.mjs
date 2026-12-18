@@ -5,15 +5,12 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawn, execFile, execFileSync } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { failureKit } from "./failure-kit.mjs";
-import { brokerScript, eventsOf, stateOf } from "./testkit.mjs";
+import { brokerScript, eventsOf, ownBroker, stateOf } from "./testkit.mjs";
 
-const { port, dir, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
-const { call, PROTOCOL } = await import("../src/broker.mjs");
-// this process owns the broker from the start, with a state.json (as the tests before this part left one)
-await call("link_create", { primary: { app: "claude", id: "probe" }, request: "probe" });
-await call("link_close", { endpoint: { app: "claude", id: "probe" } });
+const { port, dir, sleep, state, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, done } = failureKit(import.meta.filename);
+const { call, PROTOCOL } = await ownBroker();
 
 // 42. a Claude reviewer woken with a review that its turn didn't answer, the
 // end of that turn taken in first: told all the same; woken and never ended
