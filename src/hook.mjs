@@ -27,7 +27,7 @@
 // No network: the broker may be unreachable from a sandbox, so hooks read
 // state.json and write outbox files.
 
-import { sameEndpoint } from "./common.mjs";
+import { sameEndpoint, sleep } from "./common.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, claudeProjectDir, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
@@ -539,7 +539,7 @@ if (event === "listen") {
     }
   };
   for (;;) {
-    await new Promise((r) => setTimeout(r, 1000));
+    await sleep(1000);
     if (!stillMine()) process.exit(0); // a newer listener took over
     // alive, said every few seconds (also while it waits on a state.json
     // that may be behind: it is still listening)

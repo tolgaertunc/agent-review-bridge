@@ -13,6 +13,7 @@ import { commandOf } from "./headless.mjs";
 import { keepReadOnly, madeIn, makeChats, deleteChats } from "./appchats.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { readConfig } from "./config.mjs";
+import { sleep, errText } from "./common.mjs";
 
 const BIN = process.env.AGENT_REVIEW_BRIDGE_AGENTAPI_BIN || "agentapi";
 // how long a message whose handing over was cut off is looked for in the chat
@@ -142,7 +143,7 @@ async function removeChat(id, token) {
       signal: AbortSignal.timeout(15_000),
     });
   } catch (e) {
-    return { unknown: `the App's server didn't answer (${String(e.message || e).slice(0, 120)}); the chat may still be deleted` };
+    return { unknown: `the App's server didn't answer (${errText(e).slice(0, 120)}); the chat may still be deleted` };
   }
   if (!r.ok) return { error: `the App's server answered ${r.status}` };
   const after = await api(["get-conversation-metadata", id]);
@@ -152,7 +153,7 @@ async function removeChat(id, token) {
 setInterval(() => !newer() && deleteChats(removeChat), 500);
 
 for (let pruned = 0; ; ) {
-  await new Promise((r) => setTimeout(r, 500));
+  await sleep(500);
   const due = (x) => !told.has(claimOf(x)) && (!fs.existsSync(claimOf(x)) || look(x));
   for (let m; (m = open()?.find(due)); ) {
     // a chat the bridge made is kept from changing files: first, and what was

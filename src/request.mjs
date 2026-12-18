@@ -5,7 +5,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { MAX_DIFF, MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
+import { MAX_DIFF, MAX_TEXT, REVIEWER_ROLE, errText } from "./common.mjs";
 import { AUTO_REVIEWER, EVERY_TURN_ROLE } from "./auto.mjs";
 import { pathInfo, usableBase, reviewSummary, pathCommand, pathDiff, fullChanges, fingerprint, REVIEW_STATUS, REVIEW_SHELLS } from "./git.mjs";
 
@@ -154,7 +154,7 @@ function buildRequest({ title, request, previous, each, plan, auto, roles = [], 
     described = list.map((p, i) => describePath(p, { auto, includeDiff, diffRoom, omitApproved, patch: patchDir && path.join(patchDir, `${i + 1}-${path.basename(p) || "changes"}.patch`) }));
   } catch (e) {
     if (!patchDir) throw e;
-    return refused(`Nothing was sent: the complete changes couldn't be written for the reviewer that has no shell (${String(e.message || e).trim().slice(0, 300)}). A part of them isn't sent in their place.`);
+    return refused(`Nothing was sent: the complete changes couldn't be written for the reviewer that has no shell (${errText(e).trim().slice(0, 300)}). A part of them isn't sent in their place.`);
   }
   const sections = described.map((d) => d.section).filter(Boolean);
   const reqPaths = described.map((d) => d.reqPath).filter(Boolean);

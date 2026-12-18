@@ -10,6 +10,7 @@ import { dataDir, findAgyCli } from "./platform.mjs";
 import { commandOf } from "./headless.mjs";
 import { askToDelete } from "./appchats.mjs";
 import { madeOf, forget } from "./made.mjs";
+import { sleep, errText } from "./common.mjs";
 import { readJson } from "./files.mjs";
 
 // what each word of the command covers
@@ -27,7 +28,7 @@ async function withThreads(fn, { deadlineMs } = {}) {
       if (fs.existsSync(slow)) {
         const ms = Number(fs.readFileSync(slow, "utf8")) || 0;
         fs.rmSync(slow, { force: true });
-        await new Promise((r) => setTimeout(r, ms));
+        await sleep(ms);
       }
       return readFake("fake-threads.json").map((t) => ({ id: t.threadId, name: t.name ?? "", forkedFromId: t.forkedFromId ?? null, parentThreadId: t.parentThreadId ?? null }));
     };
@@ -102,7 +103,7 @@ export async function listCleanup({ kinds, known, kept, prefix }) {
       items.push(...found);
       left.push(...kept_);
     } catch (e) {
-      warnings.push(`ChatGPT's chats couldn't be read, so none of them is on this list (${String(e.message || e).slice(0, 200)}).`);
+      warnings.push(`ChatGPT's chats couldn't be read, so none of them is on this list (${errText(e).slice(0, 200)}).`);
     }
   }
   if (kinds.includes("gemini-cli")) {

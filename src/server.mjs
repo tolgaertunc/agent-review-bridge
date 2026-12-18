@@ -31,7 +31,7 @@ import { transcriptOf } from "./antigravity.mjs";
 import { madeIn, isMade } from "./appchats.mjs";
 import { lastPrompt, isRecorded, CLEANUP_COMMAND } from "./made.mjs";
 import { listCleanup, runCleanup, KINDS_OF, LABEL } from "./cleanup.mjs";
-import { sameEndpoint, REVIEWER_BRIEF, EVERY_TURN_BRIEF } from "./common.mjs";
+import { sameEndpoint, REVIEWER_BRIEF, EVERY_TURN_BRIEF, errText } from "./common.mjs";
 import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, serverIdentity, writeServerRecord, updateServerRecord, removeServerRecord } from "./platform.mjs";
 import * as rc from "./readchat.mjs";
 import { lookupClaude, readClaudePage, findClaude, claudeStartFolder } from "./chats.mjs";
@@ -1177,7 +1177,7 @@ server.registerTool(
       }
       results.push(...(await runCleanup(keys, { names: taken.names, kids: taken.kids, prefix: THREAD_PREFIX, token: confirm })));
     } catch (e) {
-      trouble = String(e.message || e);
+      trouble = errText(e);
     } finally {
       await call("cleanup_done", {
         token: confirm,
