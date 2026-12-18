@@ -6,6 +6,7 @@
 
 import { PLUGIN } from "./antigravity.mjs";
 import { hostNames } from "./client-capabilities.mjs";
+import { absent, listed } from "./files.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -143,13 +144,7 @@ export function updateServerRecord(file, fields) {
 // Leave incomplete records, links and unrelated files alone.
 const RECORD_NAME = new RegExp(`^(${hostNames.join("|")})-(\\d+)\\.json$`);
 export function serverRecords(dir, side = null) {
-  let names = [];
-  try {
-    names = fs.readdirSync(serverRecordsDir(dir), { withFileTypes: true });
-  } catch {
-    // none yet
-  }
-  return names.flatMap((entry) => {
+  return listed(serverRecordsDir(dir), { withFileTypes: true }).flatMap((entry) => {
     if (!entry.isFile()) return [];
     const n = entry.name;
     const m = RECORD_NAME.exec(n);
@@ -213,7 +208,7 @@ export function foundAbove(start, names) {
     try {
       return stat(p);
     } catch (e) {
-      if (e.code === "ENOENT" || e.code === "ENOTDIR") return null;
+      if (absent(e)) return null;
       throw new Error(`can't check ${p} (${e.code ?? e.message})`);
     }
   };
@@ -234,11 +229,7 @@ export function foundAbove(start, names) {
 
 // The folders right under d (none if it can't be read)
 function subdirs(d) {
-  try {
-    return fs.readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(d, e.name));
-  } catch {
-    return [];
-  }
+  return listed(d, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(d, e.name));
 }
 
 // <root>/<version>/<hash>/<file> layouts: newest file wins

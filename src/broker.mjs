@@ -24,7 +24,7 @@ import { claudeTurnPaths, autoKey, reviewerOf, reviewersOf, standingReviewer, pa
 import { chatHost, namedEndpoint, CLAUDE_WHERE } from "./client-capabilities.mjs";
 import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET, openElsewhere } from "./config.mjs";
 import { sameEndpoint, MAX_TEXT, REVIEWER_ROLE, sleep, errText, testNumber } from "./common.mjs";
-import { readJson } from "./files.mjs";
+import { listed, readJson } from "./files.mjs";
 import { minimalTurnRequest } from "./request.mjs";
 import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, everyTurnRefusal, headlessBin } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
@@ -49,15 +49,6 @@ export const TURNS_DIR = path.join(DATA_DIR, "turns"); // per-chat turn baseline
 const RUNS_DIR = runsDir(); // a folder per run of a reviewer the bridge runs itself
 // how long a patch folder waits for its review's link (tests: shorter)
 const PATCH_GRACE = testNumber("PATCH_GRACE", 10 * 60_000);
-// A folder's names; none when it's missing or can't be listed (gone
-// meanwhile, no access): the sweeps try again on a later tick
-const listed = (dir) => {
-  try {
-    return fs.readdirSync(dir);
-  } catch {
-    return [];
-  }
-};
 const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = bridgePort();
 // Bumped whenever ops change. An owner running older code (a long-lived helper
@@ -554,6 +545,7 @@ class BrokerState {
         const endpoint = { app: "claude", id: key.slice("claude:".length) };
         active.add(path.basename(claudeCwdFile(endpoint)));
       }
+      // (a folder that can't be listed now is swept on a later tick)
       for (const name of listed(TURNS_DIR)) {
         if (!name.startsWith("claude-") || !name.endsWith(".cwd") || active.has(name)) continue;
         const file = path.join(TURNS_DIR, name);

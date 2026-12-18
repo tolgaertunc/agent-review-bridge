@@ -12,7 +12,7 @@ import { execFileSync } from "node:child_process";
 import { dataDir, foundAbove } from "./platform.mjs";
 import { shellArg, shellCommand } from "./shell.mjs";
 import { errText, testNumber } from "./common.mjs";
-import { readJson } from "./files.mjs";
+import { absent, readJson } from "./files.mjs";
 
 // file names, and directories whose whole content is excluded
 const SECRET_FILES = [".env*", "*.pem", "*.key", "*.p12", "*.pfx", "*.keystore", "*.jks", "id_rsa*", "id_ed25519*", "id_ecdsa*", "*secret*", "*credential*", ".netrc", ".npmrc", ".pypirc"];
@@ -325,7 +325,7 @@ export function pathInfo(p, { strict = false } = {}) {
     }
   } catch (e) {
     // deleted or never there; no access is an error, not an absence
-    if (e.code !== "ENOENT" && e.code !== "ENOTDIR") throw new Error(`can't read ${abs} (${e.code ?? e.message})`);
+    if (!absent(e)) throw new Error(`can't read ${abs} (${e.code ?? e.message})`);
   }
   const dir = st?.isDirectory() ? root : path.dirname(abs);
   if (!fs.existsSync(dir)) {
@@ -515,7 +515,7 @@ function hashFiles(root, files, fresh) {
     } catch (e) {
       // deleted: absent, the same as after the delete is committed; any other
       // error (no access) means the check can't be made
-      if (e.code === "ENOENT" || e.code === "ENOTDIR") continue;
+      if (absent(e)) continue;
       throw new Error(`can't read ${full} (${e.code ?? e.message})`);
     }
     // ctime changes with any content or metadata change and can't be set
