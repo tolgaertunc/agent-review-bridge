@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import { dataDir, antigravityConfigDir } from "./platform.mjs";
 import { tempFolders } from "./headless.mjs";
 import { SIDECAR, CHAT_ID } from "./antigravity.mjs";
-import { REVIEWER_BRIEF, EVERY_TURN_BRIEF, sleep, errText } from "./common.mjs";
+import { REVIEWER_BRIEF, EVERY_TURN_BRIEF, sleep, errText, testNumber } from "./common.mjs";
 import { readJson } from "./files.mjs";
 
 // <uuid>.json asked for, .taken being made, .seed.json its first turn ended,
@@ -17,7 +17,6 @@ import { readJson } from "./files.mjs";
 const NEW = path.join(dataDir(), "antigravity-new");
 // one file per chat made here, named by its id: the project it is in
 const MADE = path.join(dataDir(), "antigravity-made");
-const ms = (name, otherwise) => Number(process.env[`AGENT_REVIEW_BRIDGE_TEST_${name}`]) || otherwise;
 
 // whole or not at all: the other side may be reading
 const put = (f, value) => {
@@ -58,7 +57,7 @@ export async function keepReadOnly(project) {
     const want = sandbox ? PRESET : preset === PRESET ? undefined : preset;
     if (deny.length !== had.length || want !== preset) {
       put(file, { ...p, permissionGrants: { ...p.permissionGrants, permissionGrants: { ...rules, deny }, v2Migrated: true }, settings: { ...settings, ...(want && { permissionPreset: want }) } });
-      settled = Date.now() + ms("RULES_MS", 1000);
+      settled = Date.now() + testNumber("RULES_MS", 1000);
     }
   } catch {
     // the chat is told to be read-only all the same
@@ -88,7 +87,7 @@ export async function askForChat({ model = null, title, everyTurn = false }) {
     if (r) fs.rmSync(at(".done.json"), { force: true });
     return r;
   };
-  for (const end = Date.now() + ms("CHAT_WAIT_MS", 50_000); Date.now() < end; await sleep(200)) {
+  for (const end = Date.now() + testNumber("CHAT_WAIT_MS", 50_000); Date.now() < end; await sleep(200)) {
     const r = done();
     if (r) return r;
   }
@@ -113,7 +112,7 @@ export function makeChats(api, project) {
     const f = path.join(NEW, n);
     try {
       // asked for too long ago, or left over: whoever asked has given up
-      if (Date.now() - fs.statSync(f).mtimeMs > ms("CHAT_OLD_MS", 120_000)) fs.rmSync(f, { force: true });
+      if (Date.now() - fs.statSync(f).mtimeMs > testNumber("CHAT_OLD_MS", 120_000)) fs.rmSync(f, { force: true });
       else if (/^[0-9a-f-]{36}\.json$/.test(n)) {
         const uuid = n.slice(0, 36);
         fs.renameSync(f, path.join(NEW, `${uuid}.taken`)); // by one sidecar only
@@ -140,7 +139,7 @@ async function make(api, project, uuid) {
   if (!CHAT_ID.test(id)) return { refused: `the Antigravity App didn't make a chat (${r.error ?? "no id came back"}).` };
   put(path.join(MADE, id), { project });
   const seed = path.join(NEW, `${uuid}.seed.json`);
-  for (const end = Date.now() + ms("CHAT_WAIT_MS", 50_000); Date.now() < end; await sleep(200)) {
+  for (const end = Date.now() + testNumber("CHAT_WAIT_MS", 50_000); Date.now() < end; await sleep(200)) {
     const s = readJson(seed);
     if (!s) continue;
     if (s.id !== id) return { refused: "the Antigravity App reported another chat." };
@@ -179,7 +178,7 @@ export async function askToDelete(id, token) {
     return done() ?? { unknown: "the Antigravity App began to delete the chat but didn't say how it went; it may still be deleted" };
   }
 }
-const deleteWait = () => ms("DELETE_WAIT_MS", 90_000);
+const deleteWait = () => testNumber("DELETE_WAIT_MS", 90_000);
 
 // From the sidecar: `remove(id)` deletes one chat through the App's server.
 // Only a chat the bridge made, whatever the request says.

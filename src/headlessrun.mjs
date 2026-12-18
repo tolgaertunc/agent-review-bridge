@@ -14,12 +14,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { commandOf, runEnv } from "./headless.mjs";
-import { sleep, errText } from "./common.mjs";
+import { sleep, errText, testNumber } from "./common.mjs";
 
 const dir = process.argv[2];
 const at = (name) => path.join(dir, name);
 // (tests: a process that is slow to get going)
-await sleep(Number(process.env.AGENT_REVIEW_BRIDGE_TEST_RUN_LATE) || 0);
+await sleep(testNumber("RUN_LATE", 0));
 try {
   fs.writeFileSync(at("claim"), String(process.pid), { flag: "wx", mode: 0o600 });
 } catch {

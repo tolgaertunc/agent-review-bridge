@@ -13,11 +13,11 @@ import { commandOf } from "./headless.mjs";
 import { keepReadOnly, madeIn, makeChats, deleteChats } from "./appchats.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { readConfig } from "./config.mjs";
-import { sleep, errText } from "./common.mjs";
+import { sleep, errText, testNumber } from "./common.mjs";
 
 const BIN = process.env.AGENT_REVIEW_BRIDGE_AGENTAPI_BIN || "agentapi";
 // how long a message whose handing over was cut off is looked for in the chat
-const LOOK_MS = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_LOOK_MS) || 60_000;
+const LOOK_MS = testNumber("LOOK_MS", 60_000);
 const beatFile = listenerFile({ app: "antigravity" });
 // One file per message, made once and before it is sent: a second sidecar, or
 // one started again, never sends it twice. It stays for as long as its message
@@ -39,7 +39,7 @@ setInterval(() => {
   // the newest one goes on (the App can start a second for a moment)
   if (newer()) process.exit(0);
   beat();
-}, Number(process.env.AGENT_REVIEW_BRIDGE_TEST_BEAT_MS) || 5_000);
+}, testNumber("BEAT_MS", 5_000));
 
 const told = new Set(); // reported here; state.json shows it a moment later
 const delivered = (m) => {
