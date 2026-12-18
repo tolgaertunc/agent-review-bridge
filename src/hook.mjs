@@ -195,9 +195,6 @@ function turnBaselines(record) {
   return record?.baselines ?? (record?.cwd && record.ref ? { [record.cwd]: record } : {});
 }
 
-// Write down where a turn starts: `base` is the snapshot of the folder `cwd`.
-// The snapshot of a checkout visited outside the project, if any, wins and
-// keeps the folder's beside it. False: there was no snapshot, nothing written
 function writeBaseline({ cwd, base, outside, outsideBase, turnId, at }) {
   const record = outsideBase ? { cwd: outside, baselines: { ...(base && { [cwd]: base }), [outside]: { ...outsideBase, outside: true } } } : base;
   if (!record) return false;

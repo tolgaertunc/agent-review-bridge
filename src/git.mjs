@@ -392,7 +392,6 @@ export function reviewSummary(info, base) {
 const STATUS = ["status", "--porcelain=v1", "--untracked-files=all"];
 export const REVIEW_STATUS = STATUS.join(" ");
 const statusOf = (info, spec) => git(info.top, [...STATUS, "--", ...spec]);
-// (the plain patch, whatever diff or text tool the settings name)
 const DIFF = ["diff", "--no-ext-diff", "--no-textconv"];
 // the changes under one git path as a patch, whole (secret paths left out)
 const patchOf = (info, base, spec) => git(info.top, [...DIFF, base, "--", ...spec]);
@@ -490,7 +489,6 @@ const blobId = (content) =>
 const cacheFile = (root) => path.join(dataDir(), "fpcache", `${crypto.createHash("sha1").update(root).digest("hex")}.json`);
 
 function hashFiles(root, files, fresh) {
-  // (no cache yet: first check of this path)
   const cache = fresh ? {} : readJson(cacheFile(root), {});
   const next = {};
   const lines = [];

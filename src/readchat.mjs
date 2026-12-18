@@ -51,9 +51,7 @@ export function inFolder(dir, folder) {
 const capped = (s, max) => (typeof s === "string" && s.length > max ? `${s.slice(0, max)}…` : s);
 // One list entry, its fields capped
 export const chatEntry = (c) => ({ ...c, name: capped(c.name, MAX_NAME), folder: capped(c.folder, MAX_FOLDER) });
-// A command, path or query in a tool step, on one line
 export const short = (s) => capped(String(s ?? "").replace(/\s+/g, " ").trim(), MAX_COMMAND);
-// The name of a chat without a title, from what its user first wrote
 export const untitled = (text) => (text ? `(untitled) ${text.replace(/\s+/g, " ").slice(0, 60)}` : "(untitled)");
 
 // ------------------------------------------------------------------ cursors
