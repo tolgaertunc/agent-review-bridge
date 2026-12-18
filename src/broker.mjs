@@ -1251,7 +1251,7 @@ class BrokerState {
   hold(m, error) {
     m.dispatch = { ...m.dispatch, state: "held", at: Date.now(), error, retryAt: Date.now() + WATCH.held, holdUntil: m.dispatch.holdUntil ?? Date.now() + deadlineMs() };
     this.health(m, false, error, { note: false });
-    const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
+    const to = this.waitingOn(m);
     if (to)
       this.tellWaitOnce(
         m,
@@ -1295,7 +1295,7 @@ class BrokerState {
     // told already in this stretch; an older attempt's answer after a newer
     // one could set them is still owed its own word
     if (newer && rec.told) return;
-    const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
+    const to = this.waitingOn(m);
     if (!to) return;
     const asked = perm.asked ?? {};
     this.note(
@@ -1553,6 +1553,12 @@ class BrokerState {
     if (m.failure) return true;
     if (m.kind === "review-request") return !!m.answeredAt || !this.s.links[m.linkId]?.active;
     return this.s.messages.some((r) => r.replyTo === m.id);
+  }
+
+  // Who waits for what comes of m: a review's requester (none: its link is no
+  // longer kept), or a plain message's sender
+  waitingOn(m) {
+    return m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
   }
 
   // Tell whoever waits on m that no answer is coming. Once per message; never
@@ -2248,7 +2254,7 @@ class BrokerState {
       prompt: job.prompt,
       fixTurn: !!(prev || failed?.roundOf),
       heading: failed
-        ? `Retry of round ${round} of review ${this.firstRound(failed).id}: the previous attempt (${failed.id}) got no answer.${round > 1 ? ` ${LATER_ROUND}` : ""}`
+        ? this.retryHeading(failed, round)
         : prev
           ? `Round ${round} of review ${this.firstRound(prev).id}: this turn answers your changes requested in ${prev.id}. ${LATER_ROUND}`
           : null,
@@ -2799,17 +2805,9 @@ class BrokerState {
     const id = "L" + ++this.s.linkSeq;
     prev.continuedBy = id;
     const heading = retry
-      ? `Retry of round ${round} of review ${this.firstRound(prev).id}: the previous attempt (${roundOf}) got no answer.${round > 1 ? ` ${LATER_ROUND}` : ""}`
+      ? this.retryHeading(prev, round)
       : `Round ${round} of review ${roundOf} (earlier rounds ended with [CHANGES REQUESTED]). ${LATER_ROUND}`;
-    const link = { id, mode: "review", name: prev.name ?? null, active: true, createdAt: Date.now(), primary, advisor: prev.advisor, advisories: [], round, roundOf };
-    if (prev.plan) link.plan = true;
-    if (prev.noGate) link.noGate = true;
-    if (retry) link.retry = true; // a failure of this one gives no new retry
-    if (reqPaths?.length) link.reqPaths = reqPaths;
-    if (askedPaths?.length) link.askedPaths = askedPaths;
-    if (patch) link.patch = patch;
-    link.autoSince = this.autoSession(primary);
-    link.request = `${heading}\n\n${request}`;
+    const link = this.nextRoundLink(prev, { lead: prev, id, primary, retry, round, request: `${heading}\n\n${request}`, reqPaths, askedPaths, patch });
     this.s.links[id] = link;
     if (!link.plan) this.registerPaths(primary, reqPaths);
     logEvent({ op: "link_continue", id, roundOf, round, ...(retry && { retry }) });
@@ -2838,16 +2836,7 @@ class BrokerState {
       const heading = retry
         ? `Retry of round ${round} of review ${this.firstRound(l).id}: your previous attempt (${l.id}) got no answer.${round > 1 || first ? ` ${first ? "This is your first review of this work: review all of it. " : ""}${LATER_ROUND_GROUP}` : ""}`
         : `Round ${round} of review ${l.id} (it has ${n} reviewers, and is approved only once all approve; the requester changed the work since the last round). ${LATER_ROUND_GROUP}`;
-      const link = { id, mode: "review", name: l.name ?? null, active: true, createdAt: Date.now(), primary, advisor: l.advisor, advisories: [], round, roundOf: l.id };
-      if (prev.plan) link.plan = true;
-      if (prev.noGate) link.noGate = true;
-      if (retry) link.retry = true;
-      if (reqPaths?.length) link.reqPaths = reqPaths;
-      if (askedPaths?.length) link.askedPaths = askedPaths;
-      if (patch) link.patch = patch;
-      link.autoSince = this.autoSession(primary);
-      link.request = `${heading}\n\n${requests[l.id]}`;
-      return link;
+      return this.nextRoundLink(l, { lead: prev, id, primary, retry, round, request: `${heading}\n\n${requests[l.id]}`, reqPaths, askedPaths, patch });
     });
     const gid = links[0].id;
     for (const link of links) this.s.links[link.id] = Object.assign(link, { group: gid });
@@ -2858,11 +2847,32 @@ class BrokerState {
     return { id: gid, round, advisor: links[0].advisor, plan: !!prev.plan, group: links.map((l) => ({ id: l.id, advisor: l.advisor, round: l.round, ...(l.retry && { retry: true }) })) };
   }
 
+  // The link of the round after `last`, with the same reviewer. `lead` says
+  // what kind of review it is: `last` itself, or a group's first link. Only
+  // built here: the caller adds it to the state, with its group if it has one.
+  nextRoundLink(last, { lead, id, primary, retry, round, request, reqPaths, askedPaths, patch }) {
+    const link = { id, mode: "review", name: last.name ?? null, active: true, createdAt: Date.now(), primary, advisor: last.advisor, advisories: [], round, roundOf: last.id };
+    if (lead.plan) link.plan = true;
+    if (lead.noGate) link.noGate = true;
+    if (retry) link.retry = true; // a failure of this one gives no new retry
+    if (reqPaths?.length) link.reqPaths = reqPaths;
+    if (askedPaths?.length) link.askedPaths = askedPaths;
+    if (patch) link.patch = patch;
+    link.autoSince = this.autoSession(primary);
+    link.request = request;
+    return link;
+  }
+
   // the first link of a chain of rounds (as far as it is still kept)
   firstRound(link) {
     let l = link;
     while (l.roundOf && this.s.links[l.roundOf]) l = this.s.links[l.roundOf];
     return l;
+  }
+
+  // how the request of a retry starts, for a review with one reviewer
+  retryHeading(failed, round) {
+    return `Retry of round ${round} of review ${this.firstRound(failed).id}: the previous attempt (${failed.id}) got no answer.${round > 1 ? ` ${LATER_ROUND}` : ""}`;
   }
 
   op_link_close({ endpoint, linkId }) {
@@ -3157,7 +3167,7 @@ class BrokerState {
       if (!watched(m) || !sameEndpoint(m.toEndpoint, endpoint)) continue;
       if (!m.wokenAt || m.wokenAt > at || m.settledAt || m.approvalToldAt >= at || this.settled(m)) continue;
       if (!this.openFor(m)) continue; // closed: no answer can come back on it
-      const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
+      const to = this.waitingOn(m);
       if (!to) continue;
       m.approvalToldAt = at;
       this.tellWaiting(m, to, `The Claude Code session ${endpoint.id} is waiting for the user to approve a tool in ${CLAUDE_WHERE}${tool}. Its answer to ${m.id} comes after that.`);
@@ -3197,7 +3207,7 @@ class BrokerState {
   // never the decision.
   async checkApproval(m) {
     if (m.to !== "openai" || this.settled(m)) return;
-    const to = m.kind === "review-request" ? this.s.links[m.linkId]?.primary : m.fromEndpoint;
+    const to = this.waitingOn(m);
     if (!to || !this.openFor(m)) return;
     const w = m.watch;
     const { rolloutOf, pendingEscalation } = await import("./codex.mjs");
