@@ -260,7 +260,8 @@ function logEvent(event) {
   }
 }
 
-function listenerAlive(endpoint) {
+// A chat's listener that said it's alive lately: its record, or null
+export function listenerAlive(endpoint) {
   try {
     const l = JSON.parse(fs.readFileSync(listenerFile(endpoint), "utf8"));
     return Date.now() - l.beat < 30_000 ? l : null;
