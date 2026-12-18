@@ -11,12 +11,12 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { ports, sleep, until as waitFor } from "./testkit.mjs";
+import { bridgeEnv, eventsOf, ports, sleep, stateOf, until as waitFor } from "./testkit.mjs";
 
 export function linkKit(file) {
   const port = ports(file);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-link-"));
-  Object.assign(process.env, { AGENT_REVIEW_BRIDGE_DIR: dir, AGENT_REVIEW_BRIDGE_PORT: port(0), AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1", AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1", AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"), AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1", AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR: path.join(dir, "desktop-sessions") });
+  Object.assign(process.env, { ...bridgeEnv(dir, port(0)), AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR: path.join(dir, "desktop-sessions") });
   const hook = path.resolve(import.meta.dirname, "../src/hook.mjs");
   function runHook(app, event, input, { killAfter } = {}) {
     return new Promise((resolve) => {
@@ -44,8 +44,8 @@ export function linkKit(file) {
     sameTo: (a, b) => !!a && a.app === b.app && a.id === b.id,
     brokerUrl: new URL("../src/broker.mjs", import.meta.url).href,
     hook,
-    events: () => fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)),
-    state: () => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")),
+    events: () => eventsOf(dir),
+    state: () => stateOf(dir),
     until: (fn, ms = 4000) => waitFor(fn, ms),
     runHook,
     done,

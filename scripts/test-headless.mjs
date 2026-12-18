@@ -10,18 +10,13 @@ import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { ports, sleep, until as untilKit } from "./testkit.mjs";
+import { bridgeEnv, jsonLines, ports, sleep, stateOf, until as untilKit } from "./testkit.mjs";
 
 const port = ports(import.meta.filename);
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-headless-"));
 Object.assign(process.env, {
-  AGENT_REVIEW_BRIDGE_DIR: dir,
-  AGENT_REVIEW_BRIDGE_PORT: port(0),
-  AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"),
-  AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1",
-  AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1",
-  AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1",
+  ...bridgeEnv(dir, port(0)),
   AGENT_REVIEW_BRIDGE_FAKE_OPEN: "1",
   AGENT_REVIEW_BRIDGE_AGY_BIN: path.resolve(import.meta.dirname, "fake-agy.mjs"),
   AGENT_REVIEW_BRIDGE_CLAUDE_BIN: path.resolve(import.meta.dirname, "fake-claude.mjs"),
@@ -32,8 +27,8 @@ fs.writeFileSync(path.join(dir, "config", "rules.md"), "RULE-FROM-THE-USER\n");
 const { call, nextStep } = await import("../src/broker.mjs");
 const { HEADLESS, pickModel } = await import("../src/headless.mjs");
 
-const state = () => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
-const runs = () => (fs.existsSync(path.join(dir, "fake-agy.log")) ? fs.readFileSync(path.join(dir, "fake-agy.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+const state = () => stateOf(dir);
+const runs = () => (fs.existsSync(path.join(dir, "fake-agy.log")) ? jsonLines(path.join(dir, "fake-agy.log")) : []);
 const will = (mode, more = {}) => fs.writeFileSync(path.join(dir, "fake-agy.json"), JSON.stringify(typeof mode === "string" ? { mode, ...more } : mode));
 const runDirs = () => fs.readdirSync(path.join(dir, "runs")).filter((n) => n !== "work");
 const until = (fn, ms = 15_000, what = "") => untilKit(fn, ms, what);
@@ -295,7 +290,7 @@ console.log("1c the cleanup: the headless reviewer's conversations are on record
     if (then) assert.equal(owner(d, wait, { AGENT_REVIEW_BRIDGE_TEST_RUN_DIES: then }).status, 9);
     const next = owner(d, wait);
     assert.equal(next.status, 0, next.stderr);
-    const s = JSON.parse(fs.readFileSync(path.join(d, "state.json"), "utf8"));
+    const s = stateOf(d);
     const told = s.messages.filter((m) => ["review-result", "failed"].includes(m.kind));
     assert.deepEqual(told.map((m) => m.decision), ["approved"], `owner gone ${when}: ${JSON.stringify(told)}`);
     if (more.AGENT_REVIEW_BRIDGE_TEST_RUN_LATE) await sleep(2500); // the slow one has come to it by now
@@ -483,7 +478,7 @@ console.log("1c the cleanup: the headless reviewer's conversations are on record
     const r = await c.callTool({ name, arguments: args, _meta });
     return { text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent };
   };
-  const ran = () => (fs.existsSync(path.join(dir, "fake-claude.log")) ? fs.readFileSync(path.join(dir, "fake-claude.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+  const ran = () => (fs.existsSync(path.join(dir, "fake-claude.log")) ? jsonLines(path.join(dir, "fake-claude.log")) : []);
   const whole = (run) => run.patches.length === 1 && run.patches[0].text?.includes("+LAST-LINE") && !run.patches[0].text.includes("truncated");
   process.env.CLAUDE_CODE_SESSION_ID = "the-outer-session"; // as when the broker runs inside a Claude Code session
   will("approved");
@@ -559,7 +554,7 @@ console.log("1c the cleanup: the headless reviewer's conversations are on record
     const r = await c.callTool({ name, arguments: args, _meta });
     return { text: r.content.map((x) => x.text).join("\n"), is: r.structuredContent };
   };
-  const ran = () => (fs.existsSync(path.join(dir, "fake-codex.log")) ? fs.readFileSync(path.join(dir, "fake-codex.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+  const ran = () => (fs.existsSync(path.join(dir, "fake-codex.log")) ? jsonLines(path.join(dir, "fake-codex.log")) : []);
   fs.writeFileSync(path.join(dir, "fake-codex.json"), JSON.stringify({ decision: "changes_requested" }));
   const one = await tool("bridge_review", { reviewer: "codex", model: "gpt-x", effort: "high", request: "Check the Codex way.", paths: [repo] });
   assert.match(one.text, /sent to the Codex reviewer \(gpt-x; effort high\), which the bridge runs/);

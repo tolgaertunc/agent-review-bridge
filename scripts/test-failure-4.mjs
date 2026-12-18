@@ -7,6 +7,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { failureKit } from "./failure-kit.mjs";
+import { eventsOf } from "./testkit.mjs";
 
 const { port, dir, brokerUrl, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
 const { call, PROTOCOL } = await import("../src/broker.mjs");
@@ -85,7 +86,7 @@ await call("link_close", { endpoint: { app: "claude", id: "probe" } });
   const third = await until(() => reviewsTo2(R)[2], 10000); // the deadline is about 4 s on this test's clock
   assert.match(third.text, /Retry of round 1 of review/);
   // (one note per turn while it is sent again: the reason is in the log)
-  const events = fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  const events = eventsOf(dir);
   assert.ok(events.some((e) => e.op === "failed" && e.id === again.id && /woken with it and gave no answer within/.test(e.why)), "failed for the deadline");
   await call("auto_set", { endpoint: W, on: false });
   console.log("36 a Claude reviewer's turn that ends (or is stopped) without answering a turn's review: sent again, said in a note; nothing held for good");

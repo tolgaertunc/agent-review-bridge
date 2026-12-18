@@ -10,7 +10,7 @@ import { runPosix } from "./reviewer-shell.mjs";
 import { USER_TERMINAL } from "../src/shell.mjs";
 import { smokeKit } from "./smoke-kit.mjs";
 
-const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, textOf, sleep, runHook, deliveredTo, receiveUntil, turnEnded, claude, openai, done, SESSION, THREAD, REVIEWER, asGpt } = await smokeKit(import.meta.filename);
+const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, textOf, sleep, runHook, state, events, deliveredTo, receiveUntil, turnEnded, claude, openai, done, SESSION, THREAD, REVIEWER, asGpt } = await smokeKit(import.meta.filename);
 
 // 5f. one message per request: with many paths the lists of new files can be dropped,
 // never a scope line or a command; past that the request is refused
@@ -46,10 +46,10 @@ const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, 
 {
   const resetsAt = Math.floor(Date.now() / 1000) + 3600;
   fs.writeFileSync(path.join(dir, "fake-codex.json"), JSON.stringify({ limits: { ordinaryUsageAllowed: false, rateLimits: { primary: { usedPercent: 100, resetsAt }, credits: { hasCredits: false } } } }));
-  const before = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")).messages.length;
+  const before = state().messages.length;
   const refused = await claude.callTool({ name: "bridge_review", arguments: { reviewer: "openai", thread_id: "gpt-limit", request: "Limit check." } });
   assert.match(textOf(refused), /Nothing was sent: ChatGPT's usage limit is reached until .+\. Tell the user/);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")).messages.length, before, "nothing queued");
+  assert.equal(state().messages.length, before, "nothing queued");
   assert.equal(JSON.parse(textOf(await claude.callTool({ name: "bridge_status", arguments: {} }))).chatgptLimits.blocked, true);
   fs.rmSync(path.join(dir, "fake-codex.json"));
   console.log("5g ChatGPT's usage limit reached: the review isn't sent and the agent is told when it opens; status shows it");
@@ -60,9 +60,8 @@ const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, 
 // both build the same "Where" part; a long round arrives whole; the plan gate
 // a review started with stays with its later rounds; result fields unchanged
 {
-  const events = () => fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   const openedCount = () => events().filter((e) => e.op === "report" && e.event === "opened").length;
-  const linkCount = () => Object.keys(JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8")).links).length;
+  const linkCount = () => Object.keys(state().links).length;
   const configFile = path.join(env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "config.json");
   const big = "x".repeat(37_000);
   const closed = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-big", CLAUDE_PROJECT_DIR: repo, AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "0" });

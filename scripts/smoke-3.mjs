@@ -5,12 +5,13 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { runPosix } from "./reviewer-shell.mjs";
 import { USER_TERMINAL } from "../src/shell.mjs";
 import { smokeKit } from "./smoke-kit.mjs";
+import { gitFor } from "./testkit.mjs";
 
-const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, textOf, sleep, runHook, deliveredTo, receiveUntil, turnEnded, claude, openai, done, SESSION, THREAD, REVIEWER, asGpt } = await smokeKit(import.meta.filename);
+const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, textOf, sleep, runHook, state, deliveredTo, receiveUntil, turnEnded, claude, openai, done, SESSION, THREAD, REVIEWER, asGpt } = await smokeKit(import.meta.filename);
 
 // A Claude session moves between linked worktrees while reviews are queued.
 {
@@ -23,26 +24,24 @@ const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, 
   fs.mkdirSync(external);
   fs.mkdirSync(sub);
   const oneOff = path.join(dir, "one-off.txt");
-  const gitIn = (folder, ...args) =>
-    execFileSync("git", ["-C", folder, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { stdio: "ignore" });
+  const gitIn = (folder, ...args) => gitFor(folder)(...args);
   gitIn(external, "init", "-q");
   gitIn(external, "commit", "--allow-empty", "-qm", "Unrelated repository");
   fs.writeFileSync(extra, "initial\n");
   fs.writeFileSync(oneOff, "separate review\n");
 
   const ce = await connect("claude", { CLAUDE_CODE_SESSION_ID: session, CLAUDE_PROJECT_DIR: repo });
-  const read = () => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
   const hookAt = async (event, cwd, turn, message, extraEnv = {}) => {
     const result = await runHook("claude", event, { session_id: session, cwd, prompt_id: turn, prompt: message, last_assistant_message: message }, { CLAUDE_PROJECT_DIR: repo, ...extraEnv });
     assert.equal(result.code, 0);
   };
   const approve = async (link) => {
-    const request = read().messages.find((m) => m.linkId === link && m.kind === "review-request");
+    const request = state().messages.find((m) => m.linkId === link && m.kind === "review-request");
     await call(openai, "bridge_advise", { request_id: request.id, decision: "approved" }, asGpt(thread));
   };
   const turnReview = async (turn) => {
     const body = await deliveredTo(thread, new RegExp(`Automatic review .*\\(turn ${turn}\\)`), 100);
-    const link = read().links[body.match(/Review request m\d+ \(link (L\d+)\)/)[1]];
+    const link = state().links[body.match(/Review request m\d+ \(link (L\d+)\)/)[1]];
     return { body, link, paths: link.reqPaths?.map((p) => p.path) ?? [] };
   };
 
@@ -79,7 +78,7 @@ const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, 
     assert.match(b.body, /parser\.js/);
     assert.match(b.body, /This turn's own changes, from its start to its end/);
     assert.match(b.body, /the starting commit for this work/);
-    assert.notEqual(read().auto[`claude:${session}`].paths[worktree].base, b.link.reqPaths[0].head, "sending a review does not advance the baseline");
+    assert.notEqual(state().auto[`claude:${session}`].paths[worktree].base, b.link.reqPaths[0].head, "sending a review does not advance the baseline");
     await approve(b.link.id);
 
     // Without a new cwd hook, Stop itself still switches scope. A's approved
@@ -173,7 +172,7 @@ const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, 
       tool_response: { worktreePath: worktree },
     });
     const manual = await call(ce, "bridge_review", { request: "Review the current worktree." });
-    assert.deepEqual(read().links[manual.structuredContent.id].reqPaths.map((p) => p.path), [worktree]);
+    assert.deepEqual(state().links[manual.structuredContent.id].reqPaths.map((p) => p.path), [worktree]);
     await approve(manual.structuredContent.id);
     await call(ce, "bridge_auto", { on: false });
     const exit = (tool_response) => runHook("claude", "cwd", {
@@ -188,7 +187,7 @@ const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, 
     const key = textOf(await call(ce, "bridge_auto", { on: true, every_turn: false, thread_id: thread }));
     assert.ok(key.includes(`Tracked: ${repo}.`));
     const keyReview = await call(ce, "bridge_review", { request: "Review after cd src." });
-    assert.deepEqual(read().links[keyReview.structuredContent.id].reqPaths.map((p) => p.path), [repo]);
+    assert.deepEqual(state().links[keyReview.structuredContent.id].reqPaths.map((p) => p.path), [repo]);
     await approve(keyReview.structuredContent.id);
     await call(ce, "bridge_auto", { on: false });
 
@@ -262,7 +261,7 @@ const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, 
       fs.appendFileSync(path.join(worktree, "parser.js"), "// edited between turns\n");
       await moveHook("stop", repo, repo);
       const noIds = await deliveredTo(thread, /Automatic review of a turn of Claude Code session claude-worktree-project-move, sent/, 100);
-      const noIdsLink = read().links[noIds.match(/Review request m\d+ \(link (L\d+)\)/)[1]];
+      const noIdsLink = state().links[noIds.match(/Review request m\d+ \(link (L\d+)\)/)[1]];
       assert.ok(!(noIdsLink.reqPaths ?? []).some((p) => p.path === worktree), "a record without a turn id isn't carried over");
       await approve(noIdsLink.id);
 

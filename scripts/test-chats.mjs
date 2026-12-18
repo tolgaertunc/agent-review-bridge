@@ -6,6 +6,7 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
+import { watchLoop } from "./testkit.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-chats-"));
 process.env.CLAUDE_CONFIG_DIR = root;
@@ -313,16 +314,11 @@ async function readAll(pageFn) {
   clean();
   const chunk = "w".repeat(1_000_000);
   const large = session(Array.from({ length: 60 }, (_, i) => ({ type: "x", i, chunk })).concat([R.user("newest")]), { id: "large", titleJson: "Large" });
-  let worst = 0;
-  let last = Date.now();
-  const beat = setInterval(() => {
-    worst = Math.max(worst, Date.now() - last);
-    last = Date.now();
-  }, 5);
+  const stop = watchLoop();
   const lp = await readClaudePage(await sessionOf(large.id), { limit: 1, includeTools: false });
   assert.ok(!lp.page.more);
   await find({ name: "large" });
-  clearInterval(beat);
+  const worst = stop();
   assert.ok(worst < 500, `the event loop stayed responsive (worst gap ${worst} ms)`);
   clean();
   console.log(`chats 6 huge records skipped wherever they sit, a large last record keeps its folder, limits reported, event loop worst gap ${worst} ms`);

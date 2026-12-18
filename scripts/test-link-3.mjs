@@ -7,6 +7,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { linkKit } from "./link-kit.mjs";
+import { eventsOf, gitFor, stateOf } from "./testkit.mjs";
 import { earlier } from "../src/request.mjs";
 
 const { port, dir, sleep, sameTo, brokerUrl, hook, events, state, until, runHook, done, CLAUDE, GPT, CLAUDE2 } = linkKit(import.meta.filename);
@@ -23,10 +24,9 @@ let r;
 // Stop hook doesn't stop the turn; a Claude reviewer's failure or approval
 // wait reaches the working chat as a note, not a wake
 {
-  const { execFileSync } = await import("node:child_process");
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-every-gpt-"));
   try {
-    const g = (...a) => execFileSync("git", ["-C", work, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { encoding: "utf8" });
+    const g = gitFor(work, { encoding: "utf8" });
     g("init", "-q");
     fs.writeFileSync(path.join(work, "b.js"), "1\n");
     g("add", ".");
@@ -220,8 +220,8 @@ let r;
       }),
     );
     const env7 = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: dir7, AGENT_REVIEW_BRIDGE_PORT: port(5), AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1" };
-    const st7 = () => JSON.parse(fs.readFileSync(path.join(dir7, "state.json"), "utf8"));
-    const ev7 = () => fs.readFileSync(path.join(dir7, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    const st7 = () => stateOf(dir7);
+    const ev7 = () => eventsOf(dir7);
     const delivered = () => ev7().filter((e) => e.op === "fake-codex-deliver");
     const hook7 = (app, event, input, killAfter) =>
       new Promise((resolve) => {
@@ -625,7 +625,7 @@ let r;
       await b.call("advise", { endpoint: ${JSON.stringify(R1)}, requestId: "m1", decision: "approved" });
       process.exit(0);`;
     execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(6) }, encoding: "utf8", timeout: 20_000 });
-    const st = JSON.parse(fs.readFileSync(path.join(d, "state.json"), "utf8"));
+    const st = stateOf(d);
     const res = st.messages.find((m) => m.kind === "review-result" && m.linkId === "L1");
     assert.equal(res.decision, "failed");
     assert.match(res.text, /no longer keeps its record/);
@@ -649,7 +649,7 @@ let r;
       await b.call("advise", { endpoint: ${JSON.stringify(R2)}, requestId: req.id, decision: "approved" });
       process.exit(0);`;
     execFileSync(process.execPath, ["--input-type=module", "-e", script2], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(6) }, encoding: "utf8", timeout: 20_000 });
-    const st2 = JSON.parse(fs.readFileSync(path.join(d, "state.json"), "utf8"));
+    const st2 = stateOf(d);
     assert.equal(st2.messages.find((m) => m.kind === "review-result" && m.linkId === "L1")?.decision, "approved", "settled with the kept lead");
     // kept state naming one chat in two places: its approval counts for nothing
     const since = Date.now() - 60_000;
@@ -663,7 +663,7 @@ let r;
       }),
     );
     execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(6) }, encoding: "utf8", timeout: 20_000 });
-    const st3 = JSON.parse(fs.readFileSync(path.join(d, "state.json"), "utf8"));
+    const st3 = stateOf(d);
     assert.equal(st3.messages.find((m) => m.kind === "review-result")?.short, true);
     assert.equal(st3.auto[`claude:${P.id}`].paths["/nowhere"].approved, "a", "nothing approved");
   } finally {
@@ -678,7 +678,7 @@ let r;
   const { describePath } = await import("../src/request.mjs");
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-fresh-"));
   try {
-    const g = (...a) => execFileSync("git", ["-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { stdio: "ignore" });
+    const g = gitFor(repo);
     g("init", "-q");
     fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
     g("add", ".");
@@ -836,11 +836,10 @@ let r;
 // stops the loop (default cap 6), so the turn that asks the user isn't
 // reviewed as round 4, until the user writes
 {
-  const { execFileSync } = await import("node:child_process");
   const { fingerprint } = await import("../src/git.mjs");
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-every-soft-"));
   try {
-    const g = (...a) => execFileSync("git", ["-C", work, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { encoding: "utf8" });
+    const g = gitFor(work, { encoding: "utf8" });
     g("init", "-q");
     fs.writeFileSync(path.join(work, "a.js"), "1\n");
     g("add", ".");
