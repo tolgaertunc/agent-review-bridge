@@ -10,6 +10,7 @@ import { dataDir, findAgyCli } from "./platform.mjs";
 import { commandOf } from "./headless.mjs";
 import { askToDelete } from "./appchats.mjs";
 import { madeOf, forget } from "./made.mjs";
+import { readJson } from "./files.mjs";
 
 // what each word of the command covers
 export const KINDS_OF = { codex: ["codex"], gemini: ["gemini-cli", "gemini-app"], all: ["codex", "gemini-cli", "gemini-app"] };
@@ -17,13 +18,7 @@ export const LABEL = { codex: "ChatGPT", "gemini-cli": "Gemini (headless)", "gem
 
 // tests: ChatGPT's threads are <data dir>/fake-threads.json; deleted ones go to fake-deleted.json
 const fakeFile = (n) => path.join(dataDir(), n);
-const readFake = (n) => {
-  try {
-    return JSON.parse(fs.readFileSync(fakeFile(n), "utf8"));
-  } catch {
-    return [];
-  }
-};
+const readFake = (n) => readJson(fakeFile(n), []);
 async function withThreads(fn, { deadlineMs } = {}) {
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
     const list = async () => {

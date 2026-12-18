@@ -10,6 +10,7 @@ import { askForChat } from "./appchats.mjs";
 import { remember } from "./made.mjs";
 import { codexPermissions } from "./config.mjs";
 import { antigravityPlugin, dataDir } from "./platform.mjs";
+import { readJson } from "./files.mjs";
 
 export const NO_PLUGIN =
   "the bridge isn't set up in the Antigravity App. The user can set it up with `node scripts/install.mjs --antigravity` in the bridge's folder (the App must be installed and signed in).";
@@ -38,12 +39,7 @@ export async function newThread({ model, effort, name, seed, cwd = process.cwd()
       await new Promise((r) => setTimeout(r, ms));
     }
     const file = path.join(dataDir(), "fake-threads.json");
-    let made = [];
-    try {
-      made = JSON.parse(fs.readFileSync(file, "utf8"));
-    } catch {
-      // none yet
-    }
+    const made = readJson(file, []);
     const threadId = `gpt-new-${made.length + 1}`;
     made.push({ threadId, model: model ?? null, effort: effort ?? null, name: threadName(name), permissions });
     fs.writeFileSync(file, JSON.stringify(made));

@@ -10,6 +10,7 @@ import { dataDir, antigravityConfigDir } from "./platform.mjs";
 import { tempFolders } from "./headless.mjs";
 import { SIDECAR, CHAT_ID } from "./antigravity.mjs";
 import { REVIEWER_BRIEF, EVERY_TURN_BRIEF } from "./common.mjs";
+import { readJson } from "./files.mjs";
 
 // <uuid>.json asked for, .taken being made, .seed.json its first turn ended,
 // .done.json made or refused
@@ -18,13 +19,6 @@ const NEW = path.join(dataDir(), "antigravity-new");
 const MADE = path.join(dataDir(), "antigravity-made");
 const ms = (name, otherwise) => Number(process.env[`AGENT_REVIEW_BRIDGE_TEST_${name}`]) || otherwise;
 
-const readJson = (f) => {
-  try {
-    return JSON.parse(fs.readFileSync(f, "utf8"));
-  } catch {
-    return null;
-  }
-};
 // whole or not at all: the other side may be reading
 const put = (f, value) => {
   fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
