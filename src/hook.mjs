@@ -27,7 +27,7 @@
 // No network: the broker may be unreachable from a sandbox, so hooks read
 // state.json and write outbox files.
 
-import { sameEndpoint, sleep, testNumber } from "./common.mjs";
+import { sameEndpoint, onLink, sleep, testNumber } from "./common.mjs";
 import { absent } from "./files.mjs";
 import fs from "node:fs";
 import path from "node:path";
@@ -241,7 +241,7 @@ const reviewPending = (state) => activeLinks(state).some((l) => l.mode === "revi
 const involved = (state) =>
   !!autoFor(state, endpoint) ||
   standingReviewer(state, endpoint) ||
-  activeLinks(state).some((l) => sameEndpoint(l.primary, endpoint) || sameEndpoint(l.advisor, endpoint)) ||
+  activeLinks(state).some((l) => onLink(l, endpoint)) ||
   (state?.messages ?? []).some((m) => sameEndpoint(m.toEndpoint, endpoint) && t0 - m.ts < 24 * 3600_000);
 
 // a JSON answer on stdout, flushed before exit (a piped stdout over 8 KB
@@ -488,7 +488,7 @@ if (event === "prompt") {
   const working =
     !!auto ||
     standingReviewer(state, endpoint) ||
-    activeLinks(state).some((l) => sameEndpoint(l.primary, endpoint) || sameEndpoint(l.advisor, endpoint)) ||
+    activeLinks(state).some((l) => onLink(l, endpoint)) ||
     (state?.messages ?? []).some((m) => sameEndpoint(m.toEndpoint, endpoint) && Date.now() - reached(m) < 24 * 3600_000);
   const context = [
     working && rulesBlock(),
@@ -516,7 +516,7 @@ if (event === "listen") {
   // closes as its answer is posted), so pending messages count as linked; an
   // auto mode's reviewer waits for its next review between them
   const linked = (s) =>
-    activeLinks(s).some((l) => sameEndpoint(l.primary, endpoint) || sameEndpoint(l.advisor, endpoint)) ||
+    activeLinks(s).some((l) => onLink(l, endpoint)) ||
     pendingFor(s, endpoint).length > 0 ||
     standingReviewer(s, endpoint) ||
     // auto mode on: its reviewer can write at any time, an answer to what it

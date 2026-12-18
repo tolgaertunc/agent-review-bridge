@@ -31,7 +31,7 @@ import { transcriptOf } from "./antigravity.mjs";
 import { madeIn, isMade } from "./appchats.mjs";
 import { lastPrompt, isRecorded, CLEANUP_COMMAND } from "./made.mjs";
 import { listCleanup, runCleanup, KINDS_OF, LABEL } from "./cleanup.mjs";
-import { sameEndpoint, REVIEWER_BRIEF, EVERY_TURN_BRIEF, errText } from "./common.mjs";
+import { sameEndpoint, hasRepeat, REVIEWER_BRIEF, EVERY_TURN_BRIEF, errText } from "./common.mjs";
 import { antigravityPlugin, openAntigravity, chatgptRunning, openChatgpt, openUrl, claudeSessionUrl, serverIdentity, writeServerRecord, updateServerRecord, removeServerRecord } from "./platform.mjs";
 import * as rc from "./readchat.mjs";
 import { lookupClaude, readClaudePage, findClaude, claudeStartFolder } from "./chats.mjs";
@@ -757,7 +757,7 @@ server.registerTool(
     const named = [mainChat, ...extraChats].filter(Boolean);
     if (sameEndpoint(ownChat, mainChat)) return text("Nothing changed: thread_id names this chat itself, and a chat can't review its own work.");
     if (on && extraChats.some((chat) => sameEndpoint(ownChat, chat))) return text("Nothing changed: `also` names this chat itself, and a chat can't review its own work.");
-    if (named.some((chat, i) => named.findIndex((other) => sameEndpoint(chat, other)) !== i)) return text("Nothing changed: the same chat is named for two of auto mode's reviewer places.");
+    if (hasRepeat(named)) return text("Nothing changed: the same chat is named for two of auto mode's reviewer places.");
     if (host.everyTurnRefusal && on && every_turn) return text(`Nothing changed: ${host.everyTurnRefusal}`);
     if (!host.reportsFolder && on && !paths?.length && !(await autoOf(endpoint))) return text(`Nothing changed: ${NO_FOLDER}`);
     if (!on) {

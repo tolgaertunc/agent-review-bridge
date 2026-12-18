@@ -19,7 +19,7 @@ import path from "node:path";
 import { claudeConfigDir } from "./platform.mjs";
 import { testNumber } from "./common.mjs";
 import { absent } from "./files.mjs";
-import { normalizeName, inFolder, MAX_COMMAND, MAX_MESSAGE, assemble } from "./readchat.mjs";
+import { normalizeName, inFolder, MAX_MESSAGE, assemble, short, untitled } from "./readchat.mjs";
 import { CHUNK, MAX_RECORD, F, countBetween, fileIdentity, historyDigest, humanQueued, humanText, openIndex, parse, pause, sameFile, sha, textOf } from "./chatindex.mjs";
 
 export { MAX_RECORD, humanText };
@@ -406,10 +406,7 @@ export async function claudeMeta(s, { deadline = Infinity, inScope = () => true 
     } else titleKnown = false;
   }
   let name = custom ?? ai;
-  if (!name) {
-    const first = await firstMessage(s);
-    name = first ? `(untitled) ${first.replace(/\s+/g, " ").slice(0, 60)}` : "(untitled)";
-  }
+  if (!name) name = untitled(await firstMessage(s));
   return { app: "claude", id: s.id, name, folder, updated: s.mtime, titleKnown, folderKnown: !!folder || scannedAll };
 }
 
@@ -449,11 +446,6 @@ export async function findClaude({ name, folder, add, deadline = Infinity }) {
 }
 
 // ------------------------------------------------------------------ reading
-
-const short = (s) => {
-  const t = String(s ?? "").replace(/\s+/g, " ").trim();
-  return t.length > MAX_COMMAND ? `${t.slice(0, MAX_COMMAND)}…` : t;
-};
 
 const OUTCOME = { done: "done", failed: "failed", unclear: "outcome unclear: its results conflict" };
 
