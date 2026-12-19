@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { findCodexCli, findClaudeCli, commandOf, SERVER_ENV, samePath, processInfo } from "../src/platform.mjs";
 import { SETTINGS, DEFAULTS } from "../src/config.mjs";
-import { ports } from "./testkit.mjs";
+import { ports, sleep } from "./testkit.mjs";
 
 const port = ports(import.meta.filename);
 
@@ -246,7 +246,6 @@ const answerAs = (transport) => fs.writeFileSync(standIn, `process.stdout.write(
     started.push(p);
     return p;
   };
-  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const until = async (what, test) => {
     for (let i = 0; i < 100; i++) {
       if (test()) return;

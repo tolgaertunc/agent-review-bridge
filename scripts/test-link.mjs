@@ -9,6 +9,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import { linkKit } from "./link-kit.mjs";
+import { gitFor, stateOf } from "./testkit.mjs";
 
 const { port, dir, sleep, sameTo, brokerUrl, hook, events, state, until, runHook, done, CLAUDE, GPT, CLAUDE2 } = linkKit(import.meta.filename);
 
@@ -205,7 +206,7 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
     `const b=await import(${JSON.stringify(brokerUrl)});const P=${JSON.stringify(P)};await b.call("link_create",{primary:{app:"openai",id:"gpt-gone"},advisor:P,request:"x"});` +
     `const id=(await b.call("receive",{side:"claude",endpoint:P})).messages[0].id;await b.call("advise",{endpoint:P,requestId:id,decision:"approved"});console.log("ready");setInterval(()=>{},1000);`], { env: env3 });
   await new Promise((r) => owner.stdout.once("data", r));
-  const st3 = () => JSON.parse(fs.readFileSync(path.join(dir3, "state.json"), "utf8"));
+  const st3 = () => stateOf(dir3);
   // a review request still waiting for its answer on an open link is kept,
   // whatever its age (the reviews of a chat's turns wait for it)
   const s3 = st3();
@@ -256,7 +257,7 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
     const res = JSON.parse(out);
     assert.equal(res.error, undefined, res.error);
     assert.equal(res.delivered, "now");
-    const kept = JSON.parse(fs.readFileSync(path.join(dir4, "state.json"), "utf8")).messages.filter((m) => m.kind === "message").length;
+    const kept = stateOf(dir4).messages.filter((m) => m.kind === "message").length;
     assert.ok(kept <= 500, `read messages still capped (kept ${kept})`);
     console.log("18 a day-old review request already handed to ChatGPT is still answerable; read messages still capped");
   } finally {
@@ -400,7 +401,7 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
       const p = spawn(process.execPath, ["--input-type=module", "-e", `const b=await import(${JSON.stringify(brokerUrl)});await b.call("status");setTimeout(()=>process.exit(0),1000);`], { env: env5 });
       p.on("close", resolve);
     });
-    const st5 = JSON.parse(fs.readFileSync(path.join(dir5, "state.json"), "utf8"));
+    const st5 = stateOf(dir5);
     const ev5 = fs.readFileSync(path.join(dir5, "events.jsonl"), "utf8");
     assert.equal(st5.messages.find((x) => x.id === "m1").dispatch.state, "sent");
     assert.ok(!/"op":"fake-codex-deliver"[^\n]*"text":"CLAUDE: The review you asked for: m1 /.test(ev5), "a matched delivery isn't sent again");
@@ -725,11 +726,10 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
 // unreviewed changes once, not while a review waits; the reminder counts
 // the user's turns only; an own-initiative plan doesn't wait for the user
 {
-  const { execFileSync } = await import("node:child_process");
   const { fingerprint } = await import("../src/git.mjs");
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-auto-"));
   try {
-    const g = (...a) => execFileSync("git", ["-C", work, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { encoding: "utf8" });
+    const g = gitFor(work, { encoding: "utf8" });
     g("init", "-q");
     fs.writeFileSync(path.join(work, "a.js"), "1\n");
     g("add", ".");

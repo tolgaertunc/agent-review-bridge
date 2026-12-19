@@ -5,8 +5,9 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { linkKit } from "./link-kit.mjs";
+import { gitFor } from "./testkit.mjs";
 
 const { port, dir, sleep, sameTo, brokerUrl, hook, events, state, until, runHook, done, CLAUDE, GPT, CLAUDE2 } = linkKit(import.meta.filename);
 const { call, inlineText, nextStep } = await import("../src/broker.mjs");
@@ -153,11 +154,10 @@ let r;
 // the user's; the rules again at session start; and the Claude chat that is
 // its reviewer keeps listening between reviews, until auto mode is off
 {
-  const { execFileSync } = await import("node:child_process");
   const { fingerprint } = await import("../src/git.mjs");
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-gptauto-"));
   try {
-    const g = (...a) => execFileSync("git", ["-C", work, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { encoding: "utf8" });
+    const g = gitFor(work, { encoding: "utf8" });
     g("init", "-q");
     fs.writeFileSync(path.join(work, "a.js"), "1\n");
     g("add", ".");
@@ -245,14 +245,13 @@ let r;
 // the user writes; the agent's own review of exactly the turn's end counts,
 // a plan review doesn't; the chat keeps listening between reviews
 {
-  const { execFileSync } = await import("node:child_process");
   const { fingerprint } = await import("../src/git.mjs");
   const { runPosix } = await import("./reviewer-shell.mjs");
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-every-"));
   // what the command for a turn's own changes, in its request, shows
   const shown = (m) => runPosix(m.text.match(/Show them[^\n]*:\n(?:In bash[^\n]*\n)?```sh\n(.+)\n```/)[1]);
   try {
-    const g = (...a) => execFileSync("git", ["-C", work, "-c", "user.name=t", "-c", "user.email=t@t", ...a], { encoding: "utf8" });
+    const g = gitFor(work, { encoding: "utf8" });
     g("init", "-q");
     fs.writeFileSync(path.join(work, "a.js"), "1\n");
     g("add", ".");

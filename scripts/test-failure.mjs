@@ -8,6 +8,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { failureKit } from "./failure-kit.mjs";
+import { stateOf } from "./testkit.mjs";
 
 const { port, dir, brokerUrl, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
 
@@ -295,7 +296,7 @@ fake({});
     );
     // the image beside state.json, newer, says m4's queueing began: state.json
     // never had that, so it never got that far (see queueing)
-    const kept = JSON.parse(fs.readFileSync(path.join(dir10, "state.json"), "utf8"));
+    const kept = stateOf(dir10);
     kept.saveSeq = 1;
     fs.writeFileSync(path.join(dir10, "state.json"), JSON.stringify(kept));
     // (with the watch that checkpoint writes, which goes with it)
@@ -306,7 +307,7 @@ fake({});
       const p = spawn(process.execPath, ["--input-type=module", "-e", `const b=await import(${JSON.stringify(new URL("../src/broker.mjs", import.meta.url).href)});await b.call("status");setTimeout(()=>process.exit(0),1500);`], { env: env10 });
       p.on("close", resolve);
     });
-    const st10 = JSON.parse(fs.readFileSync(path.join(dir10, "state.json"), "utf8"));
+    const st10 = stateOf(dir10);
     const ev10 = fs.readFileSync(path.join(dir10, "events.jsonl"), "utf8");
     const sent = (cid) => ev10.split("\n").filter((l) => l.includes('"fake-codex-deliver"') && l.includes(cid)).length;
     const of = (id) => st10.messages.find((x) => x.id === id).dispatch;
@@ -345,7 +346,7 @@ fake({});
       fs.writeFileSync(path.join(dir11, "state.json"), JSON.stringify(older));
       fs.writeFileSync(path.join(dir11, "state.json.pending"), JSON.stringify({ ...older, protocol: 39, saveSeq: 2, messages: [msg("m1", { state: "sending", at: old, attempt: 2, clientId: "cid-carried", queueing: old })] }));
       await run({}, 800);
-      const st = JSON.parse(fs.readFileSync(path.join(dir11, "state.json"), "utf8"));
+      const st = stateOf(dir11);
       const ev = fs.readFileSync(path.join(dir11, "events.jsonl"), "utf8");
       assert.notEqual(st.messages[0].dispatch.state, "resend", "not taken for never queued");
       assert.ok(!/"op":"fake-codex-deliver"[^\n]*cid-carried/.test(ev) && !ev.includes('"op":"not-queued"'), "not sent again");
@@ -366,7 +367,7 @@ fake({});
       await until(() => /"op":"watch"[^\n]*"id":"m5"/.test(events()), 8000);
       fs.writeFileSync(path.join(dir11, "fake-codex.json"), JSON.stringify({ turns: { "cid-open": { state: "queued" } } }));
       await owner;
-      const st5 = JSON.parse(fs.readFileSync(path.join(dir11, "state.json"), "utf8"));
+      const st5 = stateOf(dir11);
       assert.equal(st5.messages.find((x) => x.id === "m5").dispatch.state, "sent", "the lookup found it");
       assert.equal(st5.links.L2.active, true, "the review stays open");
       assert.ok(!st5.messages.some((x) => x.kind === "failed"), "nobody told it failed");
@@ -384,7 +385,7 @@ fake({});
       await until(() => /"op":"reconcile"[^\n]*"found":"queued"/.test(events()), 5000);
       fs.writeFileSync(path.join(dir11, "fake-codex.json"), JSON.stringify({ hang: true }));
       await late;
-      const st6 = JSON.parse(fs.readFileSync(path.join(dir11, "state.json"), "utf8"));
+      const st6 = stateOf(dir11);
       assert.match(events(), /"op":"watch"[^\n]*"id":"m6"/, "a read of the thread failed after the lookup");
       assert.equal(st6.messages.find((x) => x.id === "m6").dispatch.state, "sent");
       assert.equal(st6.links.L3.active, true, "the review stays open");

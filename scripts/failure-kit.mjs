@@ -10,25 +10,19 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { spawn, execFileSync } from "node:child_process";
-import { ports, sleep, until as waitFor } from "./testkit.mjs";
+import { bridgeEnv, eventsOf, ports, sleep, stateOf, until as waitFor } from "./testkit.mjs";
 
 export function failureKit(file) {
   const port = ports(file);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-failure-"));
   Object.assign(process.env, {
-    AGENT_REVIEW_BRIDGE_DIR: dir,
-    AGENT_REVIEW_BRIDGE_PORT: port(0),
-    AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1",
-    AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1",
+    ...bridgeEnv(dir, port(0)),
     AGENT_REVIEW_BRIDGE_TEST_WATCH_SCALE: "0.0002",
-    AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"),
-    // ChatGPT Desktop counts as running unless a step says otherwise
-    AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1",
   });
   const brokerUrl = new URL("../src/broker.mjs", import.meta.url).href;
   // (loaded only when first called, after the environment above is set)
   const call = async (...a) => (await import("../src/broker.mjs")).call(...a);
-  const state = () => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+  const state = () => stateOf(dir);
   const fakeFile = path.join(dir, "fake-codex.json");
   const fake = (obj) => fs.writeFileSync(fakeFile, JSON.stringify(obj));
   const until = (fn, ms = 4000) => waitFor(fn, ms, "", 25);
@@ -60,7 +54,7 @@ export function failureKit(file) {
   const notesFor2 = (who) => state().notes.filter((n) => n.to.id === who.id && !n.deliveredAt);
   const end2 = (who, last, extra = {}) => runHook(who.app, "stop", { session_id: who.id, cwd: work2, last_assistant_message: last, ...extra });
   const everyOn = (who, reviewer, extra = {}) => call("auto_set", { endpoint: who, on: true, everyTurn: true, reviewer, paths: [{ path: work2, fp: null, head: null }], ...extra });
-  const delivered2 = () => fs.readFileSync(path.join(dir, "events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.op === "fake-codex-deliver");
+  const delivered2 = () => eventsOf(dir).filter((e) => e.op === "fake-codex-deliver");
   const readEvents = (d) => (fs.existsSync(path.join(d, "events.jsonl")) ? fs.readFileSync(path.join(d, "events.jsonl"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
   // an owner of its own over a copy of a state file: what it does in its first moments
   async function ownerOver(stateObj, fakeObj, ms = 1500) {
@@ -70,7 +64,7 @@ export function failureKit(file) {
       if (fakeObj) fs.writeFileSync(path.join(d, "fake-codex.json"), JSON.stringify(fakeObj));
       const script = `const b = await import(${JSON.stringify(brokerUrl)}); await b.call("status"); await new Promise((r) => setTimeout(r, ${ms})); process.exit(0);`;
       execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(4) } });
-      return { state: JSON.parse(fs.readFileSync(path.join(d, "state.json"), "utf8")), events: readEvents(d) };
+      return { state: stateOf(d), events: readEvents(d) };
     } finally {
       fs.rmSync(d, { recursive: true, force: true });
     }

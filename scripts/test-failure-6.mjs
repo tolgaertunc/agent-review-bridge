@@ -7,6 +7,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { failureKit } from "./failure-kit.mjs";
+import { eventsOf, stateOf } from "./testkit.mjs";
 
 const { port, dir, brokerUrl, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
 const { call, PROTOCOL } = await import("../src/broker.mjs");
@@ -87,13 +88,7 @@ await call("link_close", { endpoint: { app: "claude", id: "probe" } });
   await everyOn(W, G);
   await end2(W, "First, while open.");
   const first = await until(() => reviewsTo2(G)[0], 10000);
-  const waits = () =>
-    fs
-      .readFileSync(path.join(dir, "events.jsonl"), "utf8")
-      .trim()
-      .split("\n")
-      .map((x) => JSON.parse(x))
-      .filter((e) => e.op === "turn_wait_closed");
+  const waits = () => eventsOf(dir).filter((e) => e.op === "turn_wait_closed");
   const waits0 = waits().length;
   process.env.AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING = "0";
   try {
@@ -177,7 +172,7 @@ await call("link_close", { endpoint: { app: "claude", id: "probe" } });
     assert.equal(out.owner, PROTOCOL, "the new client owns the broker now");
     const events = fs.readFileSync(path.join(d, "events.jsonl"), "utf8");
     assert.match(events, new RegExp(`"op":"broker-step-down","pid":\\d+,"protocol":${older}\\b`), "the old owner stepped down");
-    assert.equal(JSON.parse(fs.readFileSync(path.join(d, "state.json"), "utf8")).auto?.[`claude:${E.id}`]?.on ?? false, false, "auto mode stayed off");
+    assert.equal(stateOf(d).auto?.[`claude:${E.id}`]?.on ?? false, false, "auto mode stayed off");
   } finally {
     old.kill();
     fs.rmSync(d, { recursive: true, force: true });

@@ -11,18 +11,13 @@ import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { ports, sleep, until as untilKit } from "./testkit.mjs";
+import { bridgeEnv, jsonLines, ports, sleep, stateOf, until as untilKit } from "./testkit.mjs";
 
 const port = ports(import.meta.filename);
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-antigravity-"));
 Object.assign(process.env, {
-  AGENT_REVIEW_BRIDGE_DIR: dir,
-  AGENT_REVIEW_BRIDGE_PORT: port(0),
-  AGENT_REVIEW_BRIDGE_CONFIG_DIR: path.join(dir, "config"),
-  AGENT_REVIEW_BRIDGE_FAKE_CODEX: "1",
-  AGENT_REVIEW_BRIDGE_FAKE_DESKTOP: "1",
-  AGENT_REVIEW_BRIDGE_FAKE_CHATGPT_RUNNING: "1",
+  ...bridgeEnv(dir, port(0)),
   AGENT_REVIEW_BRIDGE_FAKE_OPEN: "1",
   AGENT_REVIEW_BRIDGE_AGENTAPI_BIN: path.resolve(import.meta.dirname, "fake-agentapi.mjs"),
   AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR: path.join(dir, "gemini"),
@@ -38,12 +33,12 @@ fs.writeFileSync(path.join(dir, "config", "rules.md"), "RULE-FROM-THE-USER\n");
 const { call, writeOutbox } = await import("../src/broker.mjs");
 const { bridgeMessages, mark, messageKey, transcriptOf, MCP_NAME, SIDECAR } = await import("../src/antigravity.mjs");
 
-const state = () => JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+const state = () => stateOf(dir);
 const until = (fn, ms = 10_000, what = "") => untilKit(fn, ms, what);
 const about = (linkId, kinds = ["review-result", "failed"]) => state().messages.find((m) => m.linkId === linkId && kinds.includes(m.kind));
 const answerTo = (linkId) => until(() => about(linkId), 10_000, `for the answer to ${linkId}`);
 const request = (linkId) => state().messages.find((m) => m.linkId === linkId && m.kind === "review-request");
-const calls = () => (fs.existsSync(path.join(dir, "agentapi.log")) ? fs.readFileSync(path.join(dir, "agentapi.log"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+const calls = () => (fs.existsSync(path.join(dir, "agentapi.log")) ? jsonLines(path.join(dir, "agentapi.log")) : []);
 const sentTimes = (id) => calls().filter((c) => c.text.includes(`request ${id} `)).length;
 const mode = (m, seed = null) => fs.writeFileSync(path.join(dir, "agentapi.json"), JSON.stringify({ mode: m, seed }));
 // the App's settings, and the project it has for the sidecar
@@ -274,12 +269,12 @@ for (const several of [false, true]) {
   const file = path.join(d, "state.json");
   const R = { app: "antigravity", id: crypto.randomUUID() };
   assert.equal(run(`await b.call("link_create", { primary: { app: "claude", id: "c" }, advisor: ${JSON.stringify(R)}, request: "Old."${several ? ', also: [{ advisor: { app: "openai", id: "g" } }]' : ""} })`).status, 0);
-  const s = JSON.parse(fs.readFileSync(file, "utf8"));
+  const s = stateOf(d);
   s.messages[0].unheardAt -= 31 * 60_000;
   fs.writeFileSync(file, JSON.stringify(s));
   const wait = `fs.writeFileSync(b.listenerFile({ app: "antigravity" }), JSON.stringify({ pid: 1, beat: Date.now() })); for (let i = 0; i < 60; i++) { await b.call("ping"); if (JSON.parse(fs.readFileSync(b.STATE_FILE, "utf8")).messages.some((m) => m.toEndpoint.app === "claude")) break; await new Promise((r) => setTimeout(r, 100)); }`;
   assert.equal(run(wait).status, 0);
-  const after = JSON.parse(fs.readFileSync(file, "utf8"));
+  const after = stateOf(d);
   const told = after.messages.find((m) => m.toEndpoint.app === "claude");
   if (several) assert.match(told.text, /hasn't picked up its request m1 in 30 minutes \(Antigravity may be closed\)\. Review L1 stays open: the request reaches that chat once it's open in Antigravity/);
   else assert.match(told.text, /it hasn't picked up the request in 30 minutes \(Antigravity may be closed\)/);
