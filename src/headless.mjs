@@ -12,6 +12,7 @@ import { findAgyCli, findCodexCli, findClaudeCli, commandOf, codexHome, dataDir,
 import { DECISIONS } from "./review-policy.mjs";
 import { readConfig } from "./config.mjs";
 import { resumeCommand } from "./shell.mjs";
+import { errText } from "./common.mjs";
 
 // How long one answer may take
 export const RUN_LIMIT = () => Number(process.env.AGENT_REVIEW_BRIDGE_TEST_RUN_LIMIT) || 60 * 60_000;
@@ -145,7 +146,7 @@ function lacks(name, bin, helpArgs, flags) {
     help = stripVTControlCharacters(execFileSync(cmd, args, { encoding: "utf8", timeout: 30_000, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }));
   } catch (e) {
     // (what a help that failed printed isn't taken as its flags)
-    failed = e.code ?? e.signal ?? (e.status != null ? `exit code ${e.status}` : String(e.message || e).split("\n")[0]);
+    failed = e.code ?? e.signal ?? (e.status != null ? `exit code ${e.status}` : errText(e).split("\n")[0]);
   }
   if (failed || !help.trim()) return `${name} at ${bin} couldn't be checked: its \`${helpArgs.join(" ")}\` ${failed ? `failed (${failed})` : "printed no help"}. Try again; if it keeps happening, the user can run it in a terminal to see why.`;
   const missing = flags.filter((f) => !listed(help, f));

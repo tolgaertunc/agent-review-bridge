@@ -23,7 +23,7 @@ import { openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_I
 import { claudeTurnPaths, autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { chatHost, namedEndpoint, CLAUDE_WHERE } from "./client-capabilities.mjs";
 import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET, openElsewhere } from "./config.mjs";
-import { sameEndpoint, MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
+import { sameEndpoint, MAX_TEXT, REVIEWER_ROLE, sleep, errText } from "./common.mjs";
 import { readJson } from "./files.mjs";
 import { minimalTurnRequest } from "./request.mjs";
 import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, everyTurnRefusal, headlessBin } from "./headless.mjs";
@@ -339,10 +339,10 @@ async function deliverOnce(threadId, text, { clientId, wake }, { current, permis
   const wakeHeld = wake && Date.now() - (heldWakeAt.get(threadId) ?? 0) >= WATCH.heldWake;
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "fail") throw new Error("ChatGPT Desktop not reachable (test)");
-    if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "slow") await new Promise((r) => setTimeout(r, 1500));
+    if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "slow") await sleep(1500);
     const f = readJson(path.join(DATA_DIR, "fake-codex.json"), {});
     // (deliverDelay: the app-server takes that long to come up)
-    if (f.deliverDelay) await new Promise((r) => setTimeout(r, f.deliverDelay));
+    if (f.deliverDelay) await sleep(f.deliverDelay);
     // (settingsFail: ChatGPT refuses the chat's settings; settingsQueued: the
     // chat has something queued, so they aren't set and ChatGPT Desktop may be
     // woken to run it; settingsOpen: another process has the chat open, so they
@@ -350,7 +350,7 @@ async function deliverOnce(threadId, text, { clientId, wake }, { current, permis
     if (permissions) {
       if (!current()) throw new Error("not sent: called off before it was queued");
       logEvent({ op: "fake-codex-settings-start", threadId });
-      if (f.settingsDelay) await new Promise((r) => setTimeout(r, f.settingsDelay));
+      if (f.settingsDelay) await sleep(f.settingsDelay);
       set = f.settingsOpen ? { applied: false, why: openElsewhere(f.settingsOpen) } : { applied: !f.settingsFail && !f.settingsQueued };
       logEvent({ op: "fake-codex-settings", threadId, permissions, ok: set.applied });
       if (f.settingsQueued) {
@@ -366,7 +366,7 @@ async function deliverOnce(threadId, text, { clientId, wake }, { current, permis
     logEvent({ op: "fake-codex-deliver", threadId, text, clientId, wake });
     if (f.deliverHang) await new Promise(() => {});
     if (f.deliverRejectAfter) {
-      await new Promise((r) => setTimeout(r, f.deliverRejectAfter));
+      await sleep(f.deliverRejectAfter);
       throw new Error("no answer from ChatGPT Desktop within 60 s (test)");
     }
     return set;
@@ -379,7 +379,7 @@ async function deliverOnce(threadId, text, { clientId, wake }, { current, permis
     // unless it can't change by itself (no codex CLI): not sent, and said
     set = await setPermissions(threadId, permissions, { wake: wakeHeld, deadlineMs: 60_000 }).catch((e) => {
       if (e.woken) heldWakeAt.set(threadId, Date.now());
-      if (e.definite || String(e.message || e).startsWith(NOT_SET)) throw e;
+      if (e.definite || errText(e).startsWith(NOT_SET)) throw e;
       throw Object.assign(new Error(`${NOT_SET}: ${e.message || e}`), { cause: e });
     });
   }
@@ -402,7 +402,7 @@ function buildTurn(input) {
     try {
       p = spawn(process.execPath, [TURN_JOB], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
     } catch (e) {
-      return resolve({ error: String(e.message || e) });
+      return resolve({ error: errText(e) });
     }
     let out = "";
     const timer = setTimeout(() => {
@@ -412,7 +412,7 @@ function buildTurn(input) {
     p.stdout.on("data", (d) => (out += d));
     p.on("error", (e) => {
       clearTimeout(timer);
-      resolve({ error: String(e.message || e) });
+      resolve({ error: errText(e) });
     });
     p.on("close", () => {
       clearTimeout(timer);
@@ -819,7 +819,7 @@ class BrokerState {
         else if (OUTBOX_OPS.has(op)) this.handle(op, args ?? {}, f);
         else logEvent({ op: "outbox-rejected", file: f, requested: op });
       } catch (e) {
-        logEvent({ op: "outbox-error", file: f, error: String(e.message || e) });
+        logEvent({ op: "outbox-error", file: f, error: errText(e) });
       }
       if (this.unsaved && !this.unsaved.durable) return;
       fs.rmSync(file, { force: true });
@@ -947,7 +947,7 @@ class BrokerState {
           },
           (e) => {
             if (!current()) return;
-            const error = String(e.message || e);
+            const error = errText(e);
             logEvent({ op: "dispatch", id: m.id, to: m.toEndpoint, ok: false, error });
             // its chat's settings couldn't be set: nothing was queued
             if (error.startsWith(NOT_SET)) return this.hold(m, error);
@@ -1037,7 +1037,7 @@ class BrokerState {
     const ask = () => turnOf(m.toEndpoint.id, clientId, { timeoutMs: WATCH.read });
     const r = await ask();
     if (r?.state !== "unknown") return r;
-    await new Promise((resolve) => setTimeout(resolve, WATCH.recheck));
+    await sleep(WATCH.recheck);
     return ask();
   }
 
@@ -1059,7 +1059,7 @@ class BrokerState {
     try {
       r = await this.lookup(m);
     } catch (e) {
-      logEvent({ op: "reconcile", id: m.id, error: String(e.message || e) });
+      logEvent({ op: "reconcile", id: m.id, error: errText(e) });
     }
     if (this.live.get(m.id) === attempt) this.live.delete(m.id);
     if (this.retired || m.dispatch.attempt !== attempt || m.dispatch.state !== "checking") return;
@@ -1115,7 +1115,7 @@ class BrokerState {
         runFault("before");
         const child = spawn(process.execPath, [HEADLESS_RUN, dir], { detached: true, stdio: "ignore", windowsHide: true });
         runFault("after");
-        child.on("error", (e) => logEvent({ op: "run", id: m.id, attempt, error: String(e.message || e) })); // found as never started
+        child.on("error", (e) => logEvent({ op: "run", id: m.id, attempt, error: errText(e) })); // found as never started
         child.on("exit", () => !this.retired && this.collectRuns());
         child.unref();
         logEvent({ op: "run", id: m.id, attempt, to: m.toEndpoint });
@@ -1473,7 +1473,7 @@ class BrokerState {
     try {
       r = await this.lookup(m, w.clientId);
     } catch (e) {
-      error = String(e.message || e);
+      error = errText(e);
     }
     if (this.retired || w.done || m.watch !== w || w.inFlight !== token) return;
     w.inFlight = null;
@@ -1532,7 +1532,7 @@ class BrokerState {
       try {
         await this.checkApproval(m);
       } catch (e) {
-        logEvent({ op: "approval-check", id: m.id, error: String(e.message || e) });
+        logEvent({ op: "approval-check", id: m.id, error: errText(e) });
       }
     if (error) {
       logEvent({ op: "watch", id: m.id, error });
@@ -2067,7 +2067,7 @@ class BrokerState {
       // what a held-back job told its chat is on disk for the hooks
       if (!this.retired && this.s.notes.length !== notes) this.save();
     } catch (e) {
-      logEvent({ op: "turn_jobs", key, error: String(e.message || e) });
+      logEvent({ op: "turn_jobs", key, error: errText(e) });
     }
   }
 
@@ -3597,7 +3597,7 @@ function listen() {
             };
           else out = { ok: true, result: state.handle(op, args || {}) };
         } catch (e) {
-          out = { ok: false, error: String(e.message || e) };
+          out = { ok: false, error: errText(e) };
         }
         res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(out));
         if (stepDown) stepDownNow();
@@ -3707,7 +3707,7 @@ export async function call(op, args = {}) {
     // previous owner is gone or just stepped down; take over
     for (let i = 0; i < 10 && !owner; i++) {
       owner = await listen();
-      if (!owner) await new Promise((r) => setTimeout(r, 100));
+      if (!owner) await sleep(100);
     }
     if (owner) return owner.handle(op, args);
     if (newerState)

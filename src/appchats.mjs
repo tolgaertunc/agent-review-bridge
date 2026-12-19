@@ -9,7 +9,7 @@ import crypto from "node:crypto";
 import { dataDir, antigravityConfigDir } from "./platform.mjs";
 import { tempFolders } from "./headless.mjs";
 import { SIDECAR, CHAT_ID } from "./antigravity.mjs";
-import { REVIEWER_BRIEF, EVERY_TURN_BRIEF } from "./common.mjs";
+import { REVIEWER_BRIEF, EVERY_TURN_BRIEF, sleep, errText } from "./common.mjs";
 import { readJson } from "./files.mjs";
 
 // <uuid>.json asked for, .taken being made, .seed.json its first turn ended,
@@ -64,7 +64,7 @@ export async function keepReadOnly(project) {
     // the chat is told to be read-only all the same
   }
   // (also while another chat or message waits for what it wrote)
-  if (Date.now() < settled) await new Promise((r) => setTimeout(r, settled - Date.now()));
+  if (Date.now() < settled) await sleep(settled - Date.now());
 }
 
 // --------------------------------------------------------- making a chat
@@ -88,7 +88,7 @@ export async function askForChat({ model = null, title, everyTurn = false }) {
     if (r) fs.rmSync(at(".done.json"), { force: true });
     return r;
   };
-  for (const end = Date.now() + ms("CHAT_WAIT_MS", 50_000); Date.now() < end; await new Promise((r) => setTimeout(r, 200))) {
+  for (const end = Date.now() + ms("CHAT_WAIT_MS", 50_000); Date.now() < end; await sleep(200)) {
     const r = done();
     if (r) return r;
   }
@@ -140,7 +140,7 @@ async function make(api, project, uuid) {
   if (!CHAT_ID.test(id)) return { refused: `the Antigravity App didn't make a chat (${r.error ?? "no id came back"}).` };
   put(path.join(MADE, id), { project });
   const seed = path.join(NEW, `${uuid}.seed.json`);
-  for (const end = Date.now() + ms("CHAT_WAIT_MS", 50_000); Date.now() < end; await new Promise((t) => setTimeout(t, 200))) {
+  for (const end = Date.now() + ms("CHAT_WAIT_MS", 50_000); Date.now() < end; await sleep(200)) {
     const s = readJson(seed);
     if (!s) continue;
     if (s.id !== id) return { refused: "the Antigravity App reported another chat." };
@@ -168,7 +168,7 @@ export async function askToDelete(id, token) {
     if (r) fs.rmSync(at(".done.json"), { force: true });
     return r;
   };
-  for (const end = Date.now() + deleteWait(); Date.now() < end; await new Promise((r) => setTimeout(r, 200))) {
+  for (const end = Date.now() + deleteWait(); Date.now() < end; await sleep(200)) {
     const r = done();
     if (r) return r;
   }
@@ -212,7 +212,7 @@ export function deleteChats(remove) {
     }
     const asked = readJson(path.join(DEL, `${id}.taken`));
     (isMade(id) ? remove(id, asked?.token) : Promise.resolve({ error: "it isn't a chat the bridge made" }))
-      .catch((e) => ({ error: String(e.message || e).slice(0, 300) }))
+      .catch((e) => ({ error: errText(e).slice(0, 300) }))
       .then((r) => {
         put(path.join(DEL, `${id}.done.json`), r);
         fs.rmSync(path.join(DEL, `${id}.taken`), { force: true });

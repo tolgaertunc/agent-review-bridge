@@ -14,11 +14,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { commandOf, runEnv } from "./headless.mjs";
+import { sleep, errText } from "./common.mjs";
 
 const dir = process.argv[2];
 const at = (name) => path.join(dir, name);
 // (tests: a process that is slow to get going)
-await new Promise((r) => setTimeout(r, Number(process.env.AGENT_REVIEW_BRIDGE_TEST_RUN_LATE) || 0));
+await sleep(Number(process.env.AGENT_REVIEW_BRIDGE_TEST_RUN_LATE) || 0);
 try {
   fs.writeFileSync(at("claim"), String(process.pid), { flag: "wx", mode: 0o600 });
 } catch {
@@ -42,7 +43,7 @@ try {
     windowsHide: true,
     stdio: [fs.openSync(at("stdin"), "r"), fs.openSync(at("out"), "w", 0o600), fs.openSync(at("err"), "w", 0o600)],
   });
-  child.on("error", (e) => finish({ error: String(e.message || e) }));
+  child.on("error", (e) => finish({ error: errText(e) }));
   child.on("exit", (code) => finish(ended ? { error: ended } : { code }));
   const end = (why) => {
     ended ??= why;
@@ -56,5 +57,5 @@ try {
     clearInterval(timer);
   }, 500);
 } catch (e) {
-  finish({ error: String(e.message || e) });
+  finish({ error: errText(e) });
 }

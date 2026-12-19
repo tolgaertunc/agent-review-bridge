@@ -10,6 +10,7 @@ import { askForChat } from "./appchats.mjs";
 import { remember } from "./made.mjs";
 import { codexPermissions } from "./config.mjs";
 import { antigravityPlugin, dataDir } from "./platform.mjs";
+import { sleep } from "./common.mjs";
 import { readJson } from "./files.mjs";
 
 export const NO_PLUGIN =
@@ -36,7 +37,7 @@ export async function newThread({ model, effort, name, seed, cwd = process.cwd()
     if (fs.existsSync(slow)) {
       const ms = Number(fs.readFileSync(slow, "utf8")) || 0;
       fs.rmSync(slow, { force: true });
-      await new Promise((r) => setTimeout(r, ms));
+      await sleep(ms);
     }
     const file = path.join(dataDir(), "fake-threads.json");
     const made = readJson(file, []);
