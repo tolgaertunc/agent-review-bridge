@@ -6,11 +6,11 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawn, execFile, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { failureKit } from "./failure-kit.mjs";
 import { brokerScript, stateOf } from "./testkit.mjs";
 
-const { port, dir, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
+const { port, sleep, state, fake, until, runHook, reqOf, failedFor, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
 
 // 1. app-server calls never wait for ever: a server that doesn't answer
 // initialize, or that dies during a read, fails the call in time
@@ -117,7 +117,7 @@ const second = spawn(
 const olderLink = (await new Promise((r) => second.stdout.once("data", r))).toString().trim();
 const olderReq = await until(() => reqOf(olderLink)?.dispatch?.clientId && reqOf(olderLink));
 fake({ deliverRejectAfter: 1500, turns: { [olderReq.dispatch.clientId]: { state: "queued" } } });
-const { call, PROTOCOL } = await import("../src/broker.mjs");
+const { call } = await import("../src/broker.mjs");
 await call("status"); // takes over: the older owner steps down
 await sleep(50);
 await call("status"); // the stuck send is checked against the thread

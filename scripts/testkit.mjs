@@ -1,8 +1,8 @@
 // Shared by the test scripts: their broker ports, the environment of a broker
 // under test, reading what it wrote, git in a throwaway repo, a broker or a
 // hook in a process of its own, and waiting for something. Only node: modules
-// are imported here, never src/: that reads the environment when it loads, and
-// a script sets its own first.
+// are imported at the top, never src/: that reads the environment when it
+// loads, and a script sets its own first.
 //
 // Ports: run-tests.mjs runs the scripts at the same time, so each one gets a
 // block of its own (never the live bridge's 7457): ports(import.meta.filename)
@@ -52,8 +52,18 @@ export const gitFor = (dir, options = { stdio: "ignore" }) => (...args) => execF
 
 // node's arguments for a process that runs body with the broker module as b;
 // how it's started, in which environment and how it ends is the caller's
-export const brokerUrl = new URL("../src/broker.mjs", import.meta.url).href;
+const brokerUrl = new URL("../src/broker.mjs", import.meta.url).href;
 export const brokerScript = (body) => ["--input-type=module", "-e", `const b = await import(${JSON.stringify(brokerUrl)}); ${body}`];
+
+// The broker module in this process, which owns the broker from here on, with a
+// state.json written (as the tests before a file's part left one). Called once
+// the script has set the environment: the module is loaded only now.
+export async function ownBroker() {
+  const broker = await import("../src/broker.mjs");
+  await broker.call("link_create", { primary: { app: "claude", id: "probe" }, request: "probe" });
+  await broker.call("link_close", { endpoint: { app: "claude", id: "probe" } });
+  return broker;
+}
 
 // Runs src/hook.mjs as the apps do, with input on stdin exactly as given, and
 // resolves once it has ended, however it did (killAfter: killed after that

@@ -1,17 +1,14 @@
 // End to end over MCP, continued from smoke.mjs.
 // Claude worktrees (5l); shared set-up and helpers in smoke-kit.mjs.
 
-import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { runPosix } from "./reviewer-shell.mjs";
-import { USER_TERMINAL } from "../src/shell.mjs";
 import { smokeKit } from "./smoke-kit.mjs";
 import { gitFor } from "./testkit.mjs";
 
-const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, textOf, sleep, runHook, state, deliveredTo, receiveUntil, turnEnded, claude, openai, done, SESSION, THREAD, REVIEWER, asGpt } = await smokeKit(import.meta.filename);
+const { dir, repo, git, connect, call, textOf, sleep, runHook, state, deliveredTo, openai, done, asGpt } = await smokeKit(import.meta.filename);
 
 // A Claude session moves between linked worktrees while reviews are queued.
 {

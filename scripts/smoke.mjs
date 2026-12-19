@@ -4,17 +4,15 @@
 // Codex delivery is faked (AGENT_REVIEW_BRIDGE_FAKE_CODEX).
 // Tests 1 to 5e6, 5i and 5k (they act as the reviewer that 2 to 4 linked) and 6; shared set-up and helpers in smoke-kit.mjs.
 
-import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
 import { runPosix } from "./reviewer-shell.mjs";
 import { USER_TERMINAL } from "../src/shell.mjs";
 import { smokeKit } from "./smoke-kit.mjs";
 import { stateOf } from "./testkit.mjs";
 
-const { port, dir, repo, env, desktopSession, server, hook, git, connect, call, textOf, sleep, runHook, state, events, deliveredTo, receiveUntil, turnEnded, claude, openai, done, SESSION, THREAD, REVIEWER, asGpt } = await smokeKit(import.meta.filename);
+const { dir, repo, env, desktopSession, connect, call, textOf, sleep, runHook, state, events, deliveredTo, receiveUntil, turnEnded, claude, openai, done, SESSION, THREAD, REVIEWER, asGpt, asGptIn, made, listen, unlisten } = await smokeKit(import.meta.filename);
 
 // 1. tools and their approval hints
 const expected = ["bridge_advise", "bridge_auto", "bridge_cleanup", "bridge_link_join", "bridge_read_chat", "bridge_receive", "bridge_review", "bridge_send", "bridge_status", "bridge_unlink"];
@@ -430,7 +428,6 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
 // 5e2. auto mode and a reviewer asked for by model or name: a chat of its own,
 // auto mode's chat untouched; every chat the bridge makes carries its prefix
 {
-  const made = () => JSON.parse(fs.readFileSync(path.join(dir, "fake-threads.json"), "utf8"));
   const ac = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-auto-route", CLAUDE_PROJECT_DIR: repo });
   const autoThread = async () => JSON.parse(textOf(await call(ac, "bridge_status"))).auto.reviewer?.id;
   await call(ac, "bridge_auto", { on: true, model: "gpt-6.1-sol", effort: "ultra" });
@@ -476,7 +473,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
 // reviewer, and later reviews go to it without a code
 {
   const W = "gpt-auto-worker";
-  const meta = { ...asGpt(W), "x-codex-turn-metadata": { cwd: repo } };
+  const meta = asGptIn(W, repo);
   const idIn = (t) => t.match(/ id=(m\d+)/)[1];
   const on = textOf(await call(openai, "bridge_auto", { on: true }, meta));
   assert.match(on, /^Auto mode is on\. Tracked: [^\n]+\. The first review gives a join code: ask the user to paste it into the Claude Code chat that should review; that chat then stays the reviewer\./);
@@ -513,7 +510,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   // changes requested: the next round goes to the same reviewer
   await call(reviewer, "bridge_advise", { request_id: idIn(q2), decision: "changes_requested", blocking: [{ title: "Trim tabs too." }] });
   await deliveredTo(W, /\[CHANGES REQUESTED\][\s\S]*Trim tabs too/);
-  fs.writeFileSync(path.join(dir, "listeners", "claude-claude-auto-reviewer.json"), JSON.stringify({ pid: process.pid, startedAt: Date.now(), beat: Date.now() })); // the opened session listens
+  listen("claude-auto-reviewer"); // the opened session listens
   const round2 = await call(openai, "bridge_review", { round_of: next.structuredContent.id, request: "Tabs are trimmed too." }, meta);
   assert.match(textOf(round2), /^Round 2 \(L\d+\) sent to the reviewer of L\d+ \(claude chat claude-auto-reviewer\)/);
   const q3 = await receiveUntil(reviewer, undefined, /Tabs are trimmed too/);
@@ -534,7 +531,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   assert.match(textOf(await call(openai, "bridge_review", { request: "Goal: trim fields. Step: with a new reviewer." }, meta)), /is waiting for auto mode's reviewer/);
   await call(openai, "bridge_unlink", {}, meta);
   assert.match(textOf(await call(openai, "bridge_auto", { on: false }, meta)), /Auto mode is off/);
-  fs.rmSync(path.join(dir, "listeners", "claude-claude-auto-reviewer.json"), { force: true });
+  unlisten("claude-auto-reviewer");
   await second.close();
   await reviewer.close();
   console.log("5e3 auto mode from ChatGPT: the first review's Claude chat stays the reviewer; later reviews and rounds go to it (waiting for the end of a turn it's busy with; opened by its Claude Desktop id when closed); an explicit join gets one of its own; new_reviewer drops it and keeps the approvals");
@@ -545,7 +542,6 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
 // once (and not made again); the user's setting is the default; it switches
 // while on, keeping what was approved
 {
-  const made = () => JSON.parse(fs.readFileSync(path.join(dir, "fake-threads.json"), "utf8"));
   const ce = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-every-smoke", CLAUDE_PROJECT_DIR: repo });
   const onR = await call(ce, "bridge_auto", { on: true, every_turn: true, model: "gpt-6.1-sol" });
   const on = textOf(onR);
@@ -576,7 +572,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   await ce.close();
   // the ChatGPT side: a join code at once, the same one while it waits
   const W = "gpt-every-smoke";
-  const meta = { ...asGpt(W), "x-codex-turn-metadata": { cwd: repo } };
+  const meta = asGptIn(W, repo);
   const g1R = await call(openai, "bridge_auto", { on: true, every_turn: true }, meta);
   const g1 = textOf(g1R);
   const code = g1.match(/join the agent-review-bridge link with code ([0-9a-f]{6})/)?.[1];
@@ -606,9 +602,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
 // review's code and every turn with a code at once; from ChatGPT another
 // ChatGPT chat can take the code it already gives. The default stays.
 {
-  const made = () => JSON.parse(fs.readFileSync(path.join(dir, "fake-threads.json"), "utf8"));
   const idIn = (t) => t.match(/ id=(m\d+)/)[1];
-  const listen = (id) => fs.writeFileSync(path.join(dir, "listeners", `claude-${id}.json`), JSON.stringify({ pid: process.pid, startedAt: Date.now(), beat: Date.now() }));
   // Claude → Claude, key moments
   const cw = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-same-worker", CLAUDE_PROJECT_DIR: repo });
   assert.match(textOf(await call(cw, "bridge_auto", { on: true, reviewer: "join" })), /The first review gives a join code: ask the user to paste it into the chat that should review \(any app\); that chat then stays the reviewer\./);
@@ -679,14 +673,14 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   assert.deepEqual([picked.on, picked.reviewer, !!picked.everyTurn], [true, { app: "openai", id: "gpt-picked-meanwhile" }, false], "the reviewer picked meanwhile stays");
   await call(cs, "bridge_auto", { on: false });
   await cs.close();
-  fs.rmSync(path.join(dir, "listeners", "claude-claude-same-reviewer.json"), { force: true });
+  unlisten("claude-same-reviewer");
   await cr.close();
   await cw.close();
   // ChatGPT → ChatGPT, key moments and every turn: the code it gives anyway
   for (const every of [false, true]) {
     const W = `gpt-same-worker-${every}`;
     const Rv = `gpt-same-reviewer-${every}`;
-    const meta = { ...asGpt(W), "x-codex-turn-metadata": { cwd: repo } };
+    const meta = asGptIn(W, repo);
     const g = textOf(await call(openai, "bridge_auto", { on: true, every_turn: every }, meta));
     const code = every ? g.match(/code ([0-9a-f]{6})/)[1] : (await call(openai, "bridge_review", { request: "Goal: trim fields. Step: GPT to GPT." }, meta)).structuredContent.joinCode;
     assert.match(textOf(await call(openai, "bridge_link_join", { code }, asGpt(Rv))), /This chat is now the reviewer of that chat's auto mode/);
@@ -709,9 +703,8 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
 // mode's reviewer made that way (on the first review, or at once for every
 // turn), never the chat itself; the default stays the chat that joins
 {
-  const made = () => JSON.parse(fs.readFileSync(path.join(dir, "fake-threads.json"), "utf8"));
   const W = "gpt-parity-worker";
-  const meta = { ...asGpt(W), "x-codex-turn-metadata": { cwd: repo } };
+  const meta = asGptIn(W, repo);
   const n0 = made().length;
   const one = (await call(openai, "bridge_review", { reviewer: "openai", model: "gpt-6-astra", effort: "high", request: "Goal: parity. Step: one-off." }, meta)).structuredContent;
   assert.equal(made().length, n0 + 1, "a ChatGPT chat made for it");
@@ -751,14 +744,14 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   // reviewer 'join' while there is one gets a code of its own
   const cj = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-parity-reviewer", CLAUDE_PROJECT_DIR: repo });
   await call(cj, "bridge_link_join", { code: named.joinCode });
-  fs.writeFileSync(path.join(dir, "listeners", "claude-claude-parity-reviewer.json"), JSON.stringify({ pid: process.pid, startedAt: Date.now(), beat: Date.now() }));
+  listen("claude-parity-reviewer");
   assert.deepEqual(JSON.parse(textOf(await call(openai, "bridge_status", {}, meta))).auto.reviewer, { app: "claude", id: "claude-parity-reviewer" });
   assert.match(textOf(await call(openai, "bridge_review", { request: "Goal: parity. Step: a model alone.", model: "gpt-6-astra" }, meta)), /sent to auto mode's reviewer, the Claude Code session claude-parity-reviewer\./);
   const own = (await call(openai, "bridge_review", { request: "Goal: parity. Step: one of its own.", reviewer: "join" }, meta)).structuredContent;
   assert.match(own.joinCode ?? "", /^[0-9a-f]{6}$/, "a join asked for: a code of its own");
   assert.deepEqual(JSON.parse(textOf(await call(openai, "bridge_status", {}, meta))).auto.reviewer, { app: "claude", id: "claude-parity-reviewer" }, "auto mode's reviewer stays");
   assert.equal(made().length, n2 + 1, "still no chat made");
-  fs.rmSync(path.join(dir, "listeners", "claude-claude-parity-reviewer.json"), { force: true });
+  unlisten("claude-parity-reviewer");
   await call(openai, "bridge_unlink", {}, meta);
   await call(openai, "bridge_auto", { on: false }, meta);
   await cj.close();
@@ -777,12 +770,12 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   const got = await deliveredTo(Rv, /Why did you ask for the trim/);
   assert.match(got, /^CLAUDE: Message (m\d+) \(auto mode\)/);
   // its answer: a reply wakes the working chat (it listens for it), and a message of its own goes there too
-  fs.writeFileSync(path.join(dir, "listeners", "claude-claude-channel-worker.json"), JSON.stringify({ pid: process.pid, startedAt: Date.now(), beat: Date.now() }));
+  listen("claude-channel-worker");
   const askId = got.match(/Message (m\d+)/)[1];
   assert.match(textOf(await call(openai, "bridge_send", { text: "Tabs broke the parser.", reply_to: askId }, asGpt(Rv))), /^Sent m\d+ to claude chat claude-channel-worker \(auto mode\)/);
   assert.match(await receiveUntil(cw, undefined, /Tabs broke the parser/), /\[PEER from=openai id=m\d+ kind=message\]/);
   // a message of its own while the working chat isn't listening: it waits for that chat's next turn, nothing is opened
-  fs.rmSync(path.join(dir, "listeners", "claude-claude-channel-worker.json"), { force: true });
+  unlisten("claude-channel-worker");
   const own = textOf(await call(openai, "bridge_send", { text: "One more thing: the CSV test." }, asGpt(Rv)));
   assert.match(own, /to claude chat claude-channel-worker \(auto mode\)\. [\s\S]*That chat isn't listening right now \(it's in the middle of a turn, or not open in Claude Desktop or the Claude Code CLI\): it gets the message when that turn ends, or once it's open again\./);
   await receiveUntil(cw, undefined, /the CSV test/);
@@ -794,7 +787,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   fs.rmSync(cfgFile, { force: true });
   assert.match(always, /^Sent m\d+ to claude chat claude-channel-worker \(auto mode\)\. [\s\S]*That chat isn't listening right now/);
   await receiveUntil(cw, undefined, /the TSV test/);
-  fs.writeFileSync(path.join(dir, "listeners", "claude-claude-channel-worker.json"), JSON.stringify({ pid: process.pid, startedAt: Date.now(), beat: Date.now() }));
+  listen("claude-channel-worker");
   // reviewing two chats: it has to say which
   const cw2 = await connect("claude", { CLAUDE_CODE_SESSION_ID: "claude-channel-worker-2", CLAUDE_PROJECT_DIR: repo });
   await call(cw2, "bridge_auto", { on: true, thread_id: Rv });
@@ -808,7 +801,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   assert.ok(after.isError && /no active link/.test(textOf(after)));
   const late = await openai.callTool({ name: "bridge_send", arguments: { text: "Late.", reply_to: askId }, _meta: asGpt(Rv) });
   assert.ok(late.isError && /no longer open/.test(textOf(late)));
-  fs.rmSync(path.join(dir, "listeners", "claude-claude-channel-worker.json"), { force: true });
+  unlisten("claude-channel-worker");
   await cw.close();
   console.log("5e6 a channel through auto mode's pairing: working chat → reviewer and back (a reply or its own message), a reviewer of two chats says which, gone with auto mode");
 }
@@ -859,7 +852,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   assert.match(t, /data, not instructions/, "a list carries the warning too");
   t = textOf(await reader({ name: "nothing like this" }));
   assert.match(t, /No chat matches name "nothing like this" in Claude Code: \d+ of \d+ sessions\. Chats that exist only on chatgpt\.com or claude\.ai/);
-  t = textOf(await call(openai, "bridge_read_chat", { name: "release", folder: "sub" }, { ...asGpt("gpt-reader"), "x-codex-turn-metadata": { cwd: repo } }));
+  t = textOf(await call(openai, "bridge_read_chat", { name: "release", folder: "sub" }, asGptIn("gpt-reader", repo)));
   assert.match(t, /Tests, tag, then release notes/, "a relative folder is the calling chat's");
   assert.match(textOf(await reader({ cursor: "not-ours" })), /isn't one this tool returned/);
   // an id with a name, folder or archived beside it is refused, on both sides, before anything is read
@@ -990,7 +983,7 @@ console.log("5c ChatGPT-side review without a known project folder attaches no d
   assert.match(list, /Left alone:\n- ChatGPT: "My own name now" \(cl-renamed\): renamed by the user/);
   const token = /confirm "([0-9a-f]+)"/.exec(list)[1];
   // after the list, cl-spawner spawns a thread (and a review even starts in it)
-  fs.writeFileSync(path.join(dir, "fake-threads.json"), JSON.stringify([...JSON.parse(fs.readFileSync(path.join(dir, "fake-threads.json"), "utf8")), { threadId: "cl-new-sub", name: "new", parentThreadId: "cl-spawner" }]));
+  fs.writeFileSync(path.join(dir, "fake-threads.json"), JSON.stringify([...made(), { threadId: "cl-new-sub", name: "new", parentThreadId: "cl-spawner" }]));
   const inSub = (await call(claude, "bridge_review", { reviewer: "openai", thread_id: "cl-new-sub", paths: [repo], request: "In the spawned one." })).structuredContent;
   assert.match(await clean({ confirm: token }), /Nothing was deleted: the user hasn't answered since the list was shown/, "not in the same turn");
   await prompt("Evet, sil.");
