@@ -24,6 +24,7 @@ import { claudeTurnPaths, autoKey, reviewerOf, reviewersOf, standingReviewer, pa
 import { chatHost, namedEndpoint, CLAUDE_WHERE } from "./client-capabilities.mjs";
 import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET, openElsewhere } from "./config.mjs";
 import { sameEndpoint, MAX_TEXT, REVIEWER_ROLE } from "./common.mjs";
+import { readJson } from "./files.mjs";
 import { minimalTurnRequest } from "./request.mjs";
 import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, everyTurnRefusal, headlessBin } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
@@ -179,11 +180,7 @@ const safeName = (endpoint) => `${endpoint.app}-${endpoint.id.replace(/[^\w.-]/g
 
 // Read-only view of the broker state for hooks (no broker process needed)
 export function readState() {
-  try {
-    return JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-  } catch {
-    return null;
-  }
+  return readJson(STATE_FILE);
 }
 
 export const activeLinks = (state) => Object.values(state?.links ?? {}).filter((l) => l.active);
@@ -343,12 +340,7 @@ async function deliverOnce(threadId, text, { clientId, wake }, { current, permis
   if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX) {
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "fail") throw new Error("ChatGPT Desktop not reachable (test)");
     if (process.env.AGENT_REVIEW_BRIDGE_FAKE_CODEX === "slow") await new Promise((r) => setTimeout(r, 1500));
-    let f = {};
-    try {
-      f = JSON.parse(fs.readFileSync(path.join(DATA_DIR, "fake-codex.json"), "utf8"));
-    } catch {
-      // no fake settings
-    }
+    const f = readJson(path.join(DATA_DIR, "fake-codex.json"), {});
     // (deliverDelay: the app-server takes that long to come up)
     if (f.deliverDelay) await new Promise((r) => setTimeout(r, f.deliverDelay));
     // (settingsFail: ChatGPT refuses the chat's settings; settingsQueued: the
