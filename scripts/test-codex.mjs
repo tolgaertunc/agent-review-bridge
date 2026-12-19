@@ -231,7 +231,7 @@ console.log("codex: all passed");
     assert.equal(method, "thread/queue/delete");
     deleted.push(params.queuedSubmissionId);
   } };
-  for (data of [[], [other], [notice, notice], [{ ...notice, input: [{ type: "text", text: "edited" }] }], [notice, other]])
+  for (data of [undefined, null, [], [other], [notice, notice], [{ ...notice, input: [{ type: "text", text: "edited" }] }], [notice, other]])
     await removeNoticeOn(s, "t", "c1", prompt);
   assert.deepEqual(deleted, ["q1"]);
 }

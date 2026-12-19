@@ -20,7 +20,8 @@ The installer writes it with the defaults if there is none, and never changes on
   "geminiWebSearch": "on",
   "codexWake": "auto",
   "codexSandbox": "read-only",
-  "codexApprovals": "user"
+  "codexApprovals": "user",
+  "claudeDesktopAutomation": "off"
 }
 ```
 
@@ -41,6 +42,8 @@ The installer writes it with the defaults if there is none, and never changes on
 | | `"auto"` | ChatGPT's own reviewer does ("approve for me") |
 | `readChatsInReviewers` | not set (default) | Chats that review for another chat can't read your other chats |
 | | `"allow"` | They can |
+| `claudeDesktopAutomation` | `"off"` (default) | macOS Claude Desktop UI automation is off; visible Claude chats pair manually with `reviewer: "join"` (existing Desktop sessions can still be named by `thread_id`) |
+| | `"on"` | Enables macOS Claude Desktop automation: creating visible Claude Desktop chats, sending Accessibility connection checks, and background listener recovery |
 
 - **Any other value** counts as the default. For `codexWake`, the last valid value stays; with none, messages for ChatGPT chats wait.
 - **A file that can't be read** (broken JSON, say): the settings last read stay, or the defaults for a process started since, and the bridge doesn't write over it. `npm run doctor` says what's wrong.
@@ -55,6 +58,14 @@ The installer writes it with the defaults if there is none, and never changes on
 - Don't make `"read-only"` absolute: an approved request can still write. With `"auto"`, you aren't asked.
 - Are checked on Windows only (ChatGPT Desktop 26.1123). In a temporary folder not on Codex's trusted list, chats ran read-only whatever was set.
 
+### macOS Claude Desktop automation
+
+`claudeDesktopAutomation` is `"off"` by default because it relies on undocumented Claude Desktop internals (local session records, `claude://resume`, and macOS Accessibility UI actions) that an app update or vendor policy change can affect.
+
+- Set `"claudeDesktopAutomation": "on"` in `config.json` (no restart needed) on macOS to let the bridge create visible Claude Desktop reviewer chats automatically, send connection-check probes, and recover missing listeners in the background.
+- Requires Claude Desktop, Claude Code CLI, Swift (Xcode Command Line Tools), and macOS Accessibility permission for the host app running the bridge (for example ChatGPT Desktop).
+- Leave it `"off"` to keep manual pairing (`reviewer: "join"`) everywhere and avoid any UI automation.
+
 ## Environment variables
 
 Restart the apps after changing one.
@@ -65,7 +76,7 @@ Restart the apps after changing one.
 | `AGENT_REVIEW_BRIDGE_DIR` | Folder of the bridge's own data | [see above](#where-the-files-are) |
 | `AGENT_REVIEW_BRIDGE_PORT` | The bridge's local port; the same for every app | `7457` |
 | `AGENT_REVIEW_BRIDGE_MAX_ROUNDS` | Most review rounds without approval; a whole number above 0 | `6` |
-| `AGENT_REVIEW_BRIDGE_LISTEN_MAX_S` | Seconds an idle Claude session listens for messages; at most the default | `43200` (12 hours) |
+| `AGENT_REVIEW_BRIDGE_LISTEN_MAX_S` | Seconds an idle Claude session listens for messages; at most the default | `2147480` (~24.8 days) |
 | `AGENT_REVIEW_BRIDGE_CODEX_BIN` | Path of `codex` | found by itself |
 | `AGENT_REVIEW_BRIDGE_CLAUDE_BIN` | Path of `claude` | found by itself |
 | `AGENT_REVIEW_BRIDGE_AGY_BIN` | Path of `agy`, the Antigravity CLI | found by itself |

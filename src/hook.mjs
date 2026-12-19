@@ -533,7 +533,7 @@ if (event === "listen") {
     if (rec?.spare || rec?.ambiguous || (IS_MAC && !rec)) process.exit(0);
   }
   const linked = (s) =>
-    (desktop && IS_MAC && (s?.reviewerChats?.[`claude:${endpoint.id}`] || s?.hosts?.[endpoint.id] === hostId)) ||
+    (desktop && IS_MAC && (s?.desktopListeners?.[endpoint.id] === true || s?.desktopListeners?.[endpoint.id] === hostId)) ||
     activeLinks(s).some((l) => sameEndpoint(l.primary, endpoint) || sameEndpoint(l.advisor, endpoint)) ||
     pendingFor(s, endpoint).length > 0 ||
     standingReviewer(s, endpoint) ||

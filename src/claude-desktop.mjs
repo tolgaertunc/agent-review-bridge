@@ -7,6 +7,7 @@ import { execFile, execFileSync, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 import { IS_MAC, dataDir, claudeConfigDir, claudeDesktopSessionsDir, claudeSessionUrl, commandOf, desktopHostOf, findClaudeCli, openUrl } from "./platform.mjs";
+import { readConfig } from "./config.mjs";
 import { runEnv, CLAUDE_USER_ENV, historyOff, jsonLines } from "./headless.mjs";
 import { EVERY_TURN_BRIEF, REVIEWER_BRIEF } from "./common.mjs";
 
@@ -30,30 +31,55 @@ const read = (file) => {
 const manual = "Use reviewer='join' to pair manually.";
 let swiftUntil = 0;
 let swiftAvailable = false;
-export function hasSwift() {
-  if (Date.now() < swiftUntil) return swiftAvailable;
-  if (!IS_MAC) return false;
+let swiftDev = null;
+function swiftToolchain() {
+  if (Date.now() < swiftUntil) return swiftAvailable ? swiftDev : null;
+  if (!IS_MAC) return null;
   try {
     const dev = execFileSync("/usr/bin/xcode-select", ["-p"], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }).trim();
     const found = ["usr/bin/swift", "Toolchains/XcodeDefault.xctoolchain/usr/bin/swift"].some((f) => fs.existsSync(path.join(dev, f)));
     swiftAvailable = found;
+    swiftDev = found ? dev : null;
     swiftUntil = Date.now() + (found ? 60_000 : 15_000);
-    return found;
+    return swiftDev;
   } catch {
     swiftAvailable = false;
+    swiftDev = null;
     swiftUntil = Date.now() + 15_000;
-    return false;
+    return null;
   }
 }
-export const canCreateClaude = () => IS_MAC && !process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN && fs.existsSync(claudeDesktopSessionsDir()) && !!findClaudeCli() && hasSwift();
+export function hasSwift() {
+  return !!swiftToolchain();
+}
+export const claudeAutomationEnabled = () => readConfig().claudeDesktopAutomation === "on";
+export const canCreateClaude = () => IS_MAC && !process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN && claudeAutomationEnabled() && fs.existsSync(claudeDesktopSessionsDir()) && !!findClaudeCli() && hasSwift();
 
 export function seedDirectory(folder, firstPath) {
   const at = folder || firstPath;
   if (!at || !path.isAbsolute(at)) throw new Error("Name an absolute project path for the Claude Desktop reviewer.");
-  const stat = fs.statSync(at);
+  let stat;
+  try {
+    stat = fs.statSync(at);
+  } catch {
+    throw new Error(`Project path not found for the Claude Desktop reviewer: ${at}`);
+  }
   if (stat.isDirectory()) return at;
   if (stat.isFile()) return path.dirname(at);
   throw new Error("Claude Desktop needs a project directory or file.");
+}
+
+// Whether a seeded CLI session actually left a local Desktop record or a
+// Claude Code JSONL transcript on disk.
+export function claudeSessionExists(id) {
+  if (!SESSION.test(id)) return false;
+  if (desktopChat(id)) return true;
+  const projects = path.join(claudeConfigDir(), "projects");
+  const target = id + ".jsonl";
+  for (const project of list(projects)) {
+    if (fs.existsSync(path.join(projects, project, target))) return true;
+  }
+  return false;
 }
 
 // Resolve only a local Desktop record. Never treat an arbitrary transcript
@@ -99,11 +125,67 @@ export function desktopProcess(id, hostId, preferredPid) {
 
 export const activeTurn = (rec) => rec?.status === "busy" && !rec.spare;
 
+let compiledHelper = null;
+function safeExecutable(binDir, file) {
+  try {
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    const ds = fs.lstatSync(binDir);
+    if (!ds.isDirectory() || (ds.mode & 0o022) !== 0 || (uid !== null && ds.uid !== uid)) return false;
+    const fsStat = fs.lstatSync(file);
+    if (!fsStat.isFile() || (fsStat.mode & 0o022) !== 0 || (uid !== null && fsStat.uid !== uid)) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function wakeBinary(helper) {
+  const dev = swiftToolchain();
+  const hasCompiler = !!dev && ["usr/bin/swiftc", "Toolchains/XcodeDefault.xctoolchain/usr/bin/swiftc"].some((f) => fs.existsSync(path.join(dev, f)));
+  if (!hasCompiler) return null;
+  try {
+    const src = fs.readFileSync(helper);
+    const hash = crypto.createHash("sha256").update(src).digest("hex").slice(0, 16);
+    const binDir = path.join(dataDir(), "bin");
+    const out = path.join(binDir, `claude-wake-${hash}`);
+    if (compiledHelper === out && safeExecutable(binDir, out)) return out;
+    if (fs.existsSync(out)) {
+      if (!safeExecutable(binDir, out)) return null;
+      compiledHelper = out;
+      return out;
+    }
+    fs.mkdirSync(binDir, { recursive: true, mode: 0o700 });
+    const ds = fs.lstatSync(binDir);
+    const uid = typeof process.getuid === "function" ? process.getuid() : null;
+    if (!ds.isDirectory() || (ds.mode & 0o022) !== 0 || (uid !== null && ds.uid !== uid)) return null;
+    const tmp = `${out}.tmp.${process.pid}.${crypto.randomBytes(3).toString("hex")}`;
+    try {
+      await run("/usr/bin/swiftc", ["-O", helper, "-o", tmp], { timeout: 30_000 });
+      fs.chmodSync(tmp, 0o700);
+      fs.renameSync(tmp, out);
+      if (!safeExecutable(binDir, out)) return null;
+      compiledHelper = out;
+      for (const name of list(binDir)) {
+        if (name.startsWith("claude-wake-") && !name.includes(".tmp.") && path.join(binDir, name) !== out) {
+          fs.rmSync(path.join(binDir, name), { force: true });
+        }
+      }
+      return out;
+    } catch {
+      fs.rmSync(tmp, { force: true });
+      return null;
+    }
+  } catch {
+    return null;
+  }
+}
+
 async function composer(...args) {
   if (!hasSwift()) throw new Error("Install Swift via Xcode Command Line Tools. " + manual);
   const helper = path.join(import.meta.dirname, "claude-wake.swift");
+  const bin = await wakeBinary(helper);
   try {
-    return (await run("/usr/bin/swift", [helper, ...args], { timeout: 15_000 })).stdout.trim();
+    return (await (bin ? run(bin, args, { timeout: 15_000 }) : run("/usr/bin/swift", [helper, ...args], { timeout: 15_000 }))).stdout.trim();
   } catch (e) {
     if (e.code === 75) throw Object.assign(new Error(e.stderr?.trim() || "Keyboard in use."), { deferred: true });
     throw new Error((e.stderr || e.message).slice(0, 250) + " " + manual);
@@ -132,7 +214,10 @@ export async function seedClaude({ model, effort, name, everyTurn, cwd, allowOpe
   const seed = jsonLines(result.stdout || "").findLast((e) => e?.type === "result");
   if (result.code || seed?.is_error || seed?.session_id !== id) {
     const why = result.killed ? "timed out" : (seed?.is_error && seed.result) || result.stderr || result.code || "unconfirmed session";
-    if (result.killed || result.signal) throw new Error(`Claude Code seed interrupted. Session ${id} is reserved for 30 minutes. Retry the same request to resume it.`);
+    if (result.killed || result.signal) {
+      reserve(id, { interrupted: true });
+      throw new Error(`Claude Code seed interrupted. Session ${id} is reserved for 30 minutes. Retry the same request to resume it.`);
+    }
     reserve(null);
     throw new Error("Claude Code could not start the reviewer: " + String(why).trim().slice(0, 250));
   }
@@ -176,7 +261,9 @@ export function probeHook(id, event, prompt, turnId) {
   // Desktop can prepend a large system-reminder when importing a CLI chat.
   // Match the full random, session-bound challenge inside the wrapped input.
   if (event === "prompt" && fresh && typeof prompt === "string" && probe.prompt && prompt.includes(probe.prompt) && !probe.started) {
-    fs.writeFileSync(file, JSON.stringify({ ...probe, started: true, turnId }));
+    const tmp = `${file}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify({ ...probe, started: true, turnId }), { mode: 0o600 });
+    fs.renameSync(tmp, file);
     return true;
   }
   if (event !== "prompt" && fresh && (!probe.started || (probe.turnId && turnId && probe.turnId !== turnId))) return false;
@@ -186,28 +273,35 @@ export function probeHook(id, event, prompt, turnId) {
 
 export async function activateClaude(id, hostId, ready, options = {}) {
   if (!SESSION.test(id) || !IS_MAC || process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN) throw new Error("Claude Desktop automation requires macOS.");
+  if (!claudeAutomationEnabled()) throw new Error('Claude Desktop automation is off in config.json. Set "claudeDesktopAutomation": "on" to enable it, or use reviewer=\'join\'.');
   return withActivationLock(async () => {
     if (!options.importing && await ready()) return hostId;
     const status = options.background ? await composer("--check-idle") : await checkDesktop();
     if (options.claim && !options.claim()) return hostId;
     if (status !== "running" && !options.allowOpen) throw new Error("Claude Desktop closed before activation. Ask before reopening it.");
     if (!options.importing && await ready()) return hostId;
-    return activate(id, hostId, ready, options);
+    return activate(id, hostId, ready, { ...options, coldLaunch: status !== "running" });
   });
 }
 
-async function activate(id, hostId, ready, { importing, background }) {
-  if (importing) openUrl("claude://resume?session=" + id);
-  else {
+async function activate(id, hostId, ready, { importing, background, coldLaunch }) {
+  if (importing) {
+    try {
+      openUrl("claude://resume?session=" + id);
+    } catch (e) {
+      throw Object.assign(new Error("Claude Desktop did not open session " + id + ": " + (e.message || e)), { notOpened: true });
+    }
+  } else {
     if (!desktopHostOf(id, hostId)) throw new Error("Claude Desktop session changed.");
     openUrl(claudeSessionUrl(hostId));
   }
-  const until = Date.now() + 15_000;
+  const until = Date.now() + (coldLaunch ? 30_000 : 15_000);
   let live;
   while (Date.now() < until) {
     if (importing) hostId = desktopChat(id);
     if (hostId && desktopHostOf(id, hostId)) {
       const rec = desktopProcess(id, hostId);
+      if (rec?.ambiguous) throw new Error("Multiple live Claude Desktop processes match session " + id + ". Close duplicate Claude Desktop instances.");
       if (rec?.status === "idle" || activeTurn(rec)) {
         live = rec;
         break;
@@ -215,7 +309,7 @@ async function activate(id, hostId, ready, { importing, background }) {
     }
     await sleep(300);
   }
-  if (!live) throw new Error("Claude Desktop did not open session " + id);
+  if (!live) throw Object.assign(new Error("Claude Desktop did not open session " + id), { notOpened: true });
   if (await ready()) return hostId;
   if (live.status === "idle") {
     if (!desktopHostOf(id, hostId)) throw new Error("Claude Desktop session changed.");

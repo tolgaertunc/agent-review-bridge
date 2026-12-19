@@ -17,7 +17,7 @@ flowchart LR
     R -- "[APPROVED]" --> W
 ```
 
-Claude Desktop and ChatGPT Desktop can each request and answer reviews. The bridge can create a visible reviewer chat in ChatGPT Desktop or, with the optional bridge plugin, in the Antigravity App. On macOS it can also create a visible Claude Code reviewer in Claude Desktop or connect by session UUID. For a review without opening a chat, the bridge can run Claude, Codex or Gemini through its CLI. See [Compatibility](#compatibility) for interactive terminal sessions.
+Claude Desktop and ChatGPT Desktop can each request and answer reviews. The bridge can create a visible reviewer chat in ChatGPT Desktop or, with the optional bridge plugin, in the Antigravity App. On macOS it can also create a visible Claude Code reviewer in Claude Desktop (opt-in via `"claudeDesktopAutomation": "on"` in [config.json](docs/configuration.md)) or connect by session UUID. For a review without opening a chat, the bridge can run Claude, Codex or Gemini through its CLI. See [Compatibility](#compatibility) for interactive terminal sessions.
 
 > **Status: beta.** One-off reviews and auto mode were tested with the real apps on macOS and Windows, in both directions (October-November 2026). Gemini, both through its CLI and in the Antigravity App, was tested on macOS in December 2026. The Codex side works through parts of ChatGPT Desktop that an app update can change; see [Compatibility](#compatibility).
 
@@ -82,7 +82,7 @@ At user level, so it covers every project:
 
 - *"…with gpt-6.1-sol, high effort."* Picks the model and effort of a new Codex reviewer chat (checked against the models your ChatGPT Desktop offers).
 - *"…and Gemini Neon high as a second reviewer."* Adds Gemini, run by the bridge; *"…in the Antigravity App"* makes it a chat there instead.
-- *"Work with Claude Haiku in Claude Desktop."* On macOS use `bridge_auto` with `reviewer: "claude", model: "haiku"`. Add a Claude Code session UUID as `thread_id` instead of a model to reuse a chat. Then `bridge_send` works between reviews.
+- *"Work with Claude Haiku in Claude Desktop."* On macOS (with `"claudeDesktopAutomation": "on"` in `config.json`), use `bridge_auto` with `reviewer: "claude", model: "haiku"`. Add a Claude Code session UUID as `thread_id` instead of a model to reuse an existing Desktop chat. Then `bridge_send` works between reviews.
 - *"Use the same Codex chat as last time."* The review continues there, with its earlier context.
 - *"Auto mode, and I want two approvals: GPT and another Claude chat."* Keeps several reviewers; the work is approved only once all approve (see [Several reviewers](#several-reviewers)).
 - *"Read my Codex chat 'Release checklist'."* Reads a chat of the other app on this computer, by its name; no review needed.
@@ -121,7 +121,7 @@ Nits (optional, don't block approval):
 
 For working with a second model throughout a task, without reviewing every small step. Turn it on in a chat (*"work with Codex on this"*, or `bridge_auto`) and the agent asks for reviews itself: before settling a direction, when the direction changes, when a step is done and before committing it, when stuck, before anything hard to undo, and before saying the work is done.
 
-- **One reviewer chat for the whole task,** so it remembers what was agreed. From Claude, the bridge makes a Codex chat at the first review. From Codex on a supported Mac, it creates a visible Claude Code chat by default. Elsewhere it gives a join code. You can also ask for a Codex chat. From a Gemini chat in the Antigravity App it works as from Claude. Gemini can be the reviewer too, through its CLI or as a chat in the App.
+- **One reviewer chat for the whole task,** so it remembers what was agreed. From Claude, the bridge makes a Codex chat at the first review. From Codex, the default is a join code for the chat that should review; on a supported Mac with `"claudeDesktopAutomation": "on"` in `config.json`, it creates a visible Claude Code chat by default instead. You can also ask for a Codex chat. From a Gemini chat in the Antigravity App it works as from Claude. Gemini can be the reviewer too, through its CLI or as a chat in the App.
 - **The end-of-turn check:** if the agent tries to end a turn with changes its reviewer hasn't approved, the check pauses it once for those changes and asks it to request a review or explain why it's stopping.
 - **A channel between the two chats** for questions between reviews; a message from the reviewer wakes a Claude chat.
 - Say "auto mode off" to stop; turning it on again starts fresh, with a new reviewer chat.

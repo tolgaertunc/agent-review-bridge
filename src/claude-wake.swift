@@ -30,10 +30,79 @@ func text(_ item: AXUIElement, _ key: String) -> String {
     value(item, key) as? String ?? ""
 }
 
-func find(_ parent: AXUIElement, _ role: String, _ name: String? = nil) -> [AXUIElement] {
-    if text(parent, "AXRole") == role, name == nil || text(parent, "AXTitle") == name { return [parent] }
-    let children = value(parent, "AXChildren") as? [AXUIElement] ?? []
-    return children.flatMap { find($0, role, name) }
+func label(_ item: AXUIElement) -> String {
+    let title = text(item, "AXTitle")
+    return title.isEmpty ? text(item, "AXDescription") : title
+}
+
+func boundedFind<T>(_ parent: T, maxDepth: Int = 40, maxNodes: Int = 4000, children: (T) -> [T], matches: (T) -> Bool) -> (elements: [T], truncated: Bool) {
+    var visited = 0
+    var truncated = false
+    var found: [T] = []
+    func walk(_ node: T, _ depth: Int) {
+        if depth > maxDepth || visited >= maxNodes {
+            truncated = true
+            return
+        }
+        visited += 1
+        if matches(node) {
+            found.append(node)
+            return
+        }
+        for child in children(node) {
+            if visited >= maxNodes {
+                truncated = true
+                break
+            }
+            walk(child, depth + 1)
+        }
+    }
+    walk(parent, 0)
+    return (found, truncated)
+}
+
+func find(_ parent: AXUIElement, _ role: String, _ name: String? = nil, maxDepth: Int = 40, maxNodes: Int = 4000) -> (elements: [AXUIElement], truncated: Bool) {
+    boundedFind(
+        parent,
+        maxDepth: maxDepth,
+        maxNodes: maxNodes,
+        children: { value($0, "AXChildren") as? [AXUIElement] ?? [] },
+        matches: { text($0, "AXRole") == role && (name == nil || label($0) == name) }
+    )
+}
+
+if CommandLine.arguments.dropFirst().elementsEqual(["--self-test"]) {
+    final class Node {
+        let match: Bool
+        let children: [Node]
+        init(_ match: Bool, _ children: [Node] = []) {
+            self.match = match
+            self.children = children
+        }
+    }
+    func unique(_ r: (elements: [Node], truncated: Bool)) -> Bool {
+        !r.truncated && r.elements.count == 1
+    }
+    // 1. Single match within limits passes.
+    let okTree = Node(false, [Node(true), Node(false, [Node(false)])])
+    let rOk = boundedFind(okTree, maxDepth: 4, maxNodes: 10, children: { $0.children }, matches: { $0.match })
+    guard unique(rOk) else { FileHandle.standardError.write(Data("okTree failed".utf8)); exit(1) }
+    // 2. Second match beyond maxDepth is flagged truncated and fails uniqueness.
+    var deepChain = Node(true)
+    for _ in 0..<5 { deepChain = Node(false, [deepChain]) }
+    let depthTree = Node(false, [Node(true), deepChain])
+    let rDepth = boundedFind(depthTree, maxDepth: 3, maxNodes: 100, children: { $0.children }, matches: { $0.match })
+    guard rDepth.truncated && rDepth.elements.count == 1 && !unique(rDepth) else {
+        FileHandle.standardError.write(Data("depthTree failed".utf8)); exit(1)
+    }
+    // 3. Second match beyond maxNodes is flagged truncated and fails uniqueness.
+    let wideTree = Node(false, [Node(true), Node(false), Node(false), Node(false), Node(true)])
+    let rNodes = boundedFind(wideTree, maxDepth: 10, maxNodes: 3, children: { $0.children }, matches: { $0.match })
+    guard rNodes.truncated && rNodes.elements.count == 1 && !unique(rNodes) else {
+        FileHandle.standardError.write(Data("nodesTree failed".utf8)); exit(1)
+    }
+    print("self-test ok")
+    exit(0)
 }
 
 func checkSession(_ cleanup: () -> Void = {}) {
@@ -71,8 +140,9 @@ let root = AXUIElementCreateApplication(app.processIdentifier)
 let expected = "https://claude.ai/epitaxy/" + CommandLine.arguments[1]
 func page() -> AXUIElement? {
     guard let window = element(root, "AXFocusedWindow") else { return nil }
-    let pages = find(window, "AXWebArea")
-    guard pages.count == 1, let page = pages.first, let url = value(page, "AXURL") as? URL,
+    let found = find(window, "AXWebArea")
+    if found.truncated { refuse("Claude window tree exceeded traversal limit; refusing to act on an incomplete view.") }
+    guard found.elements.count == 1, let page = found.elements.first, let url = value(page, "AXURL") as? URL,
           url.absoluteString == expected else { return nil }
     return page
 }
@@ -80,6 +150,18 @@ func page() -> AXUIElement? {
 let background = CommandLine.arguments[3] == "background"
 let prompt = CommandLine.arguments[2]
 guard prompt.hasPrefix("Agent review bridge connection check ["), !prompt.contains("\n") else { refuse("Invalid probe.") }
+
+let promptLabels: Set<String> = [
+    "Prompt", "Message", "Reply",
+    "İstem", "Mesaj", "Yanıt",
+    "Mensaje", "Nachricht", "Messaggio", "Mensagem", "Сообщение",
+    "プロンプト", "メッセージ", "提示", "消息", "메시지"
+]
+let sendLabels: Set<String> = [
+    "Send", "Send message", "Submit",
+    "Gönder", "Enviar", "Senden", "Envoyer", "Invia", "Отправить",
+    "送信", "发送", "전송"
+]
 
 func wake() {
     if background { deferIfTyping() }
@@ -91,9 +173,14 @@ func wake() {
         usleep(150_000)
         checkSession()
         guard app.isActive, let target = page() else { continue }
-        // Fail closed for an unknown translation or an ambiguous composer.
-        let fields = find(target, "AXTextArea").filter { ["Prompt", "İstem", "Mesaj", "Mensaje"].contains(text($0, "AXTitle")) }
-        let buttons = find(target, "AXButton").filter { ["Send", "Gönder", "Enviar"].contains(text($0, "AXTitle")) }
+        // Fail closed for an unknown translation, truncated traversal, or ambiguous composer.
+        let foundFields = find(target, "AXTextArea")
+        let foundButtons = find(target, "AXButton")
+        if foundFields.truncated || foundButtons.truncated {
+            refuse("Claude UI tree exceeded traversal limit; refusing to act on an incomplete view.")
+        }
+        let fields = foundFields.elements.filter { promptLabels.contains(label($0)) }
+        let buttons = foundButtons.elements.filter { sendLabels.contains(label($0)) }
         guard fields.count == 1, buttons.count == 1, let field = fields.first, let send = buttons.first else { continue }
         guard let draft = value(field, "AXValue") as? String, let enabled = value(send, "AXEnabled") as? Bool else { continue }
         guard ["", "\n"].contains(draft), !enabled else {
@@ -112,7 +199,10 @@ func wake() {
               AXUIElementSetAttributeValue(field, "AXValue" as CFString, prompt as CFString) == .success else { refuse("Claude focus changed.") }
         usleep(300_000)
         func clearOwnDraft() {
-            if focused(), [prompt, prompt + "\n", prompt + "\n\n"].contains(text(field, "AXValue")) {
+            // Only clear if the field still holds our exact nonce-bound probe text.
+            // Do not require app.isActive, so a focus switch mid-probe cannot leave
+            // our connection check stuck as a draft.
+            if [prompt, prompt + "\n", prompt + "\n\n"].contains(text(field, "AXValue")) {
                 AXUIElementSetAttributeValue(field, "AXValue" as CFString, "" as CFString)
             }
         }

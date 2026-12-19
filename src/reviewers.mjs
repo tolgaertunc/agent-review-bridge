@@ -2,7 +2,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { withActivationLock, activateClaude, canCreateClaude, desktopChat, seedDirectory, seedClaude, SESSION } from "./claude-desktop.mjs";
+import { withActivationLock, activateClaude, canCreateClaude, claudeAutomationEnabled, claudeSessionExists, desktopChat, seedDirectory, seedClaude, SESSION } from "./claude-desktop.mjs";
 import { call } from "./broker.mjs";
 import { HEADLESS, headlessBin, pickModel } from "./headless.mjs";
 import { chatReviewers, namedEndpoint } from "./client-capabilities.mjs";
@@ -94,22 +94,51 @@ async function modelOf(h, bin, { model, effort }) {
 
 // Keep an imported or partially started session available for a retry by
 // the same requester and reviewer slot. Only hashes go into filenames.
+const PENDING_TTL = 30 * 60_000;
+function prunePendingClaude() {
+  try {
+    const dir = dataDir();
+    const now = Date.now();
+    for (const name of fs.readdirSync(dir)) {
+      if (!name.startsWith("pending-claude-") || name.endsWith(".tmp")) continue;
+      const file = path.join(dir, name);
+      try {
+        const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (!Number.isFinite(saved?.at) || now - saved.at >= PENDING_TTL || !SESSION.test(saved?.id)) fs.rmSync(file, { force: true });
+      } catch {
+        fs.rmSync(file, { force: true });
+      }
+    }
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
 async function provisionClaude(options, owner, slot) {
   const hash = crypto.createHash("sha256").update(JSON.stringify([owner.app, owner.id, slot, { ...options, allowOpen: undefined }])).digest("hex");
   const pending = path.join(dataDir(), "pending-claude-" + hash);
   return withActivationLock(async () => {
+    prunePendingClaude();
     let endpoint;
+    let interrupted = false;
     if (fs.existsSync(pending)) {
-      const saved = JSON.parse(fs.readFileSync(pending, "utf8"));
-      if (Date.now() - saved.at < 30 * 60_000 && SESSION.test(saved.id)) {
-        endpoint = { app: "claude", id: saved.id, desktopCreated: true, model: options.model, effort: options.effort };
+      try {
+        const saved = JSON.parse(fs.readFileSync(pending, "utf8"));
+        if (Date.now() - saved.at < PENDING_TTL && SESSION.test(saved.id)) {
+          endpoint = { app: "claude", id: saved.id, desktopCreated: true, model: options.model, effort: options.effort };
+          interrupted = !!saved.interrupted;
+        } else {
+          fs.rmSync(pending, { force: true });
+        }
+      } catch {
+        fs.rmSync(pending, { force: true });
       }
     }
     if (!endpoint) {
-      endpoint = await seedClaude(options, (id) => {
+      endpoint = await seedClaude(options, (id, meta) => {
         if (!id) return fs.rmSync(pending, { force: true });
         const tmp = pending + ".tmp";
-        fs.writeFileSync(tmp, JSON.stringify({ id, at: Date.now() }), { mode: 0o600 });
+        fs.writeFileSync(tmp, JSON.stringify({ id, at: Date.now(), ...(meta?.interrupted && { interrupted: true }) }), { mode: 0o600 });
         fs.renameSync(tmp, pending);
       });
     }
@@ -117,10 +146,14 @@ async function provisionClaude(options, owner, slot) {
       await call("reviewer_chat", { endpoint });
       const host = desktopChat(endpoint.id);
       const hostId = await activateClaude(endpoint.id, host, async () => (await call("reach", { endpoint })).listening, { importing: !host, allowOpen: options.allowOpen });
-      if (!(await call("host", { endpoint, hostId })).ok) throw new Error("Claude Desktop did not confirm its session.");
-      fs.unlinkSync(pending);
+      if (!(await call("host", { endpoint, hostId, arm: true })).ok) throw new Error("Claude Desktop did not confirm its session.");
+      fs.rmSync(pending, { force: true });
       return { endpoint };
     } catch (e) {
+      if (e.notOpened && interrupted && !claudeSessionExists(endpoint.id)) {
+        fs.rmSync(pending, { force: true });
+        return { refused: `${e.message} The interrupted seed left no saved session, so the reservation was cleared. Repeat the request to create a fresh session.` };
+      }
       return { refused: `${e.message} Session ${endpoint.id} is reserved for a retry. Repeat the same request within 30 minutes.` };
     }
   }, "claude-creation.lock");
@@ -159,10 +192,14 @@ export async function makeNamed(named) {
         if (!SESSION.test(endpoint?.id)) return { refused: "Use the Claude Code session UUID as thread_id." };
         if (x.model || x.effort) return { refused: "An existing Claude chat keeps its own model and effort." };
         const hostId = desktopChat(endpoint.id);
-        if (!hostId || !(await call("host", { endpoint, hostId })).ok) return { refused: "No matching local Claude Desktop chat." };
+        if (!hostId || !(await call("host", { endpoint, hostId, arm: true })).ok) return { refused: "No matching local Claude Desktop chat." };
         x.made = endpoint;
       } else {
-        if (!canCreateClaude()) return { refused: "Creating a visible Claude reviewer requires Claude Desktop, Claude Code and Swift on macOS. Use reviewer='join' elsewhere." };
+        if (!canCreateClaude()) {
+          if (!claudeAutomationEnabled())
+            return { refused: 'Creating a visible Claude Desktop reviewer is off by default. Set "claudeDesktopAutomation": "on" in config.json to enable macOS automation, or use reviewer=\'join\' to pair manually.' };
+          return { refused: "Creating a visible Claude reviewer requires Claude Desktop, Claude Code and Swift on macOS. Use reviewer='join' elsewhere." };
+        }
         if (x.model != null && !/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(x.model)) return { refused: "Use a Claude model id or alias." };
         const choice = HEADLESS["claude-code"].pick(x);
         if (choice.refused) return choice;

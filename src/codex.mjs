@@ -743,7 +743,8 @@ export function listQueue(threadId, opts) {
 // different submission or a notice the user has edited in the queue.
 export async function removeNoticeOn(s, threadId, clientId, prompt) {
   if (!clientId || !prompt) return;
-  const { data } = await s.rpc("thread/queue/list", { threadId });
+  const { data } = (await s.rpc("thread/queue/list", { threadId })) ?? {};
+  if (!Array.isArray(data)) return;
   const matches = data.filter((q) => q.clientUserMessageId === clientId);
   if (matches.length !== 1) return;
   const [{ id, input }] = matches;
@@ -751,7 +752,27 @@ export async function removeNoticeOn(s, threadId, clientId, prompt) {
   await s.rpc("thread/queue/delete", { threadId, queuedSubmissionId: id });
 }
 
-export function removeQueuedNotice(threadId, clientId, prompt) {
+export async function removeQueuedNotice(threadId, clientId, prompt) {
+  const f = fake();
+  if (f) {
+    if (!f.withdraw) return;
+    const logFile = path.join(dataDir(), "fake-withdraw.jsonl");
+    const countFile = path.join(dataDir(), "fake-withdraw-fails-" + clientId);
+    const failCount = Number(f.withdrawFailFirst ?? 0);
+    let failed = 0;
+    try {
+      failed = Number(fs.readFileSync(countFile, "utf8")) || 0;
+    } catch {
+      // first attempt
+    }
+    if (failed < failCount) {
+      fs.writeFileSync(countFile, String(failed + 1));
+      fs.appendFileSync(logFile, JSON.stringify({ threadId, clientId, ok: false, try: failed + 1 }) + "\n");
+      throw new Error("fake withdraw failure");
+    }
+    fs.appendFileSync(logFile, JSON.stringify({ threadId, clientId, ok: true, prompt }) + "\n");
+    return;
+  }
   return withServer((s) => removeNoticeOn(s, threadId, clientId, prompt), { deadlineMs: 5000 });
 }
 

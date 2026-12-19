@@ -19,6 +19,7 @@ child.execFileSync = (bin, args, opts) => {
   const url = new URL(args.at(-1));
   assert.equal(url.protocol, "claude:");
   if (url.hostname === "resume") {
+    if (fs.existsSync(file("fail-open"))) throw new Error("open failed (test)");
     const sessionId = url.searchParams.get("session");
     const hostSessionId = "local_" + crypto.randomUUID();
     write(file("desktop", "account", "org", hostSessionId + ".json"), { sessionId: hostSessionId, cliSessionId: sessionId });
