@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import { execFileSync, spawnSync } from "node:child_process";
-import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerFile, CLAUDE_WHERE } from "../src/broker.mjs";
+import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerFile, listenerAlive, CLAUDE_WHERE } from "../src/broker.mjs";
 import { readRules, MAX_RULES } from "../src/rules.mjs";
 import { readConfig, wakeHere, configFile, SETTINGS, valuesOf } from "../src/config.mjs";
 import { autoKey } from "../src/auto.mjs";
@@ -20,6 +20,7 @@ import {
   defaultDataDir,
   bridgePort,
   SERVER_ENV,
+  APP_HOOKS,
   samePath,
   pidAlive,
   processInfo,
@@ -234,18 +235,7 @@ function runs(cmd, shell) {
   settings.permissions?.allow?.includes("mcp__agent-review-bridge")
     ? ok(A, "tool permission", "mcp__agent-review-bridge allowed")
     : warn(A, "tool permission", "bridge tools will ask for approval", "A woken session can't wait for a click. " + REINSTALL);
-  const want = [
-    ["Stop", "stop", false],
-    ["Stop", "listen", true],
-    ["StopFailure", "stopfail", false],
-    ["SessionStart", "listen", true],
-    ["SessionStart", "start", false],
-    ["UserPromptSubmit", "prompt", false],
-    ["CwdChanged", "cwd", false],
-    ["PostToolUse", "cwd", false, "EnterWorktree|ExitWorktree"],
-    ["Notification", "permission", false, "permission_prompt"],
-  ];
-  for (const [event, kind, rewake, matcher] of want) {
+  for (const { event, kind, wakes, matcher } of APP_HOOKS.claude) {
     const label = `${event} hook (${kind})`;
     const ours = (x) => x.command?.includes("hook.mjs") && x.command.includes(`--event ${kind}`);
     const group = (settings.hooks?.[event] ?? []).find((g) => (g.hooks ?? []).some(ours));
@@ -258,12 +248,12 @@ function runs(cmd, shell) {
       fail(A, label, `matcher is ${JSON.stringify(group.matcher ?? "")}, not "${matcher}"`, REINSTALL);
       continue;
     }
-    if (rewake && !h.asyncRewake) {
+    if (wakes && !h.asyncRewake) {
       fail(A, label, "not asyncRewake, so it can't wake the session", REINSTALL);
       continue;
     }
     if (checkCommand(A, label, h.command) !== true) continue;
-    runs(h.command) ? ok(A, label, rewake ? "asyncRewake, runs" : "runs") : fail(A, label, "command fails", REINSTALL);
+    runs(h.command) ? ok(A, label, wakes ? "asyncRewake, runs" : "runs") : fail(A, label, "command fails", REINSTALL);
   }
 }
 
@@ -439,7 +429,8 @@ function runs(cmd, shell) {
     api
       ? ok(A, "thread queue API", "available (experimental)")
       : fail(A, "thread queue API", "missing in this app version", "This version of ChatGPT Desktop can't be driven; wakes won't work.");
-  for (const [event, kind] of [["stop", "stop"], ["userPromptSubmit", "prompt"], ["sessionStart", "start"]]) {
+  for (const { event: name, kind } of APP_HOOKS.openai) {
+    const event = name[0].toLowerCase() + name.slice(1); // as Codex names it: sessionStart
     const label = `${event} hook`;
     const h = listed.find((x) => x.eventName === event && x.command?.includes("hook.mjs") && x.command.includes(`--event ${kind}`));
     if (!h) {
@@ -481,13 +472,6 @@ for (const h of Object.values(HEADLESS)) {
 }
 
 // --------------------------------------------------------- Antigravity App
-const listening = (ep) => {
-  try {
-    return Date.now() - readJson(listenerFile(ep)).beat < 30_000;
-  } catch {
-    return false;
-  }
-};
 {
   const A = "Antigravity App";
   const plugin = antigravityPlugin();
@@ -517,8 +501,8 @@ const listening = (ep) => {
     } catch {
       // never ran
     }
-    if (on && listening({ app: "antigravity" }) && (beat?.protocol ?? 0) < PROTOCOL) warn(A, "sidecar", "runs an older version of the bridge", "Quit the Antigravity App and open it again.");
-    else if (on) listening({ app: "antigravity" }) ? ok(A, "sidecar", "running") : warn(A, "sidecar", "not running", "Normal while the Antigravity App is closed; otherwise turn the plugin off and on in the App's settings.");
+    if (on && listenerAlive({ app: "antigravity" }) && (beat?.protocol ?? 0) < PROTOCOL) warn(A, "sidecar", "runs an older version of the bridge", "Quit the Antigravity App and open it again.");
+    else if (on) listenerAlive({ app: "antigravity" }) ? ok(A, "sidecar", "running") : warn(A, "sidecar", "not running", "Normal while the Antigravity App is closed; otherwise turn the plugin off and on in the App's settings.");
   }
 }
 
@@ -539,8 +523,8 @@ const listening = (ep) => {
     const problems = [];
     if (l.health && !l.health.ok) problems.push(`last delivery failed: ${l.health.error}`);
     for (const [role, label] of [["primary", "requester"], ["advisor", "reviewer"]])
-      if (l[role]?.app === "claude" && !listening(l[role])) problems.push(`Claude ${label} not listening${desktopHostOf(l[role].id, state?.hosts?.[l[role].id]) ? "" : ", and the bridge can't open it (no Claude Desktop id confirmed by Desktop's own record)"}`);
-    if (l.advisor?.app === "antigravity" && !listening(l.advisor)) problems.push("the Antigravity App isn't open");
+      if (l[role]?.app === "claude" && !listenerAlive(l[role])) problems.push(`Claude ${label} not listening${desktopHostOf(l[role].id, state?.hosts?.[l[role].id]) ? "" : ", and the bridge can't open it (no Claude Desktop id confirmed by Desktop's own record)"}`);
+    if (l.advisor?.app === "antigravity" && !listenerAlive(l.advisor)) problems.push("the Antigravity App isn't open");
     problems.length
       ? warn(A, `${l.id} (${l.mode})`, `${ends}; ${problems.join("; ")}`, `Open the Claude Code session in ${CLAUDE_WHERE} (it re-arms on its next turn or start); check ChatGPT Desktop is installed and signed in; open the Antigravity App for a reviewer there.`)
       : ok(A, `${l.id} (${l.mode})`, ends);
