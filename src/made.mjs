@@ -9,7 +9,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { dataDir } from "./platform.mjs";
-import { readJson } from "./files.mjs";
+import { listed, readJson } from "./files.mjs";
 
 export const KINDS = ["codex", "gemini-cli", "gemini-app"];
 const dirOf = (kind) => path.join(dataDir(), kind === "gemini-app" ? "antigravity-made" : path.join("made", kind));
@@ -35,13 +35,7 @@ export function remember(kind, id, info = {}) {
 
 // { id, name?, project?, at? } for every chat of a kind on record
 export function madeOf(kind) {
-  let names = [];
-  try {
-    names = fs.readdirSync(dirOf(kind));
-  } catch {
-    return [];
-  }
-  return names
+  return listed(dirOf(kind))
     .filter((n) => (kind === "gemini-app" ? /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(n) : n.endsWith(".json")))
     .map((n) => {
       const id = kind === "gemini-app" ? n : n.slice(0, -5);

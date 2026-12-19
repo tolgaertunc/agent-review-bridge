@@ -18,6 +18,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { claudeConfigDir } from "./platform.mjs";
 import { testNumber } from "./common.mjs";
+import { absent } from "./files.mjs";
 import { normalizeName, inFolder, MAX_COMMAND, MAX_MESSAGE, assemble } from "./readchat.mjs";
 import { CHUNK, MAX_RECORD, F, countBetween, fileIdentity, historyDigest, humanQueued, humanText, openIndex, parse, pause, sameFile, sha, textOf } from "./chatindex.mjs";
 
@@ -34,7 +35,6 @@ const MAX_TOOL_LINES = 200;
 const HEADER_MS = 5_000; // for a page's title, if it isn't settled yet
 
 const projectsDir = () => path.join(claudeConfigDir(), "projects");
-const gone = (e) => e.code === "ENOENT" || e.code === "ENOTDIR";
 
 // What goes wrong with a chat the user didn't ask about is reported by count
 // and reason: its path is no business of the agent reading another chat.
@@ -67,7 +67,7 @@ export async function scanSessions({ deadline = Infinity } = {}) {
     try {
       names = (await fs.promises.readdir(dir)).filter((f) => f.endsWith(".jsonl"));
     } catch (e) {
-      if (!gone(e)) problems.push(UNREADABLE);
+      if (!absent(e)) problems.push(UNREADABLE);
       continue;
     }
     for (const f of names) {
@@ -80,7 +80,7 @@ export async function scanSessions({ deadline = Infinity } = {}) {
       try {
         st = await fs.promises.stat(file);
       } catch (e) {
-        if (!gone(e)) problems.push(UNREADABLE);
+        if (!absent(e)) problems.push(UNREADABLE);
         continue;
       }
       if (!st.isFile()) {
@@ -127,7 +127,7 @@ export async function lookupClaude(id, { deadline = Infinity } = {}) {
     try {
       st = await fs.promises.stat(file);
     } catch (e) {
-      if (!gone(e)) partial = true;
+      if (!absent(e)) partial = true;
       continue;
     }
     if (!st.isFile()) partial = true;
@@ -227,7 +227,7 @@ async function readTitleFile(s) {
     return JSON.parse(buf.toString("utf8", 0, bytesRead)).customTitle ?? null;
   } catch (e) {
     // no title file is common; one that can't be read might hold the name asked for
-    if (gone(e)) return null;
+    if (absent(e)) return null;
     throw new Error(UNREADABLE);
   } finally {
     await fh?.close();
@@ -437,7 +437,7 @@ export async function findClaude({ name, folder, add, deadline = Infinity }) {
       add(chat);
     } catch (e) {
       // deleted meanwhile is gone; anything else might have been a match
-      if (!gone(e)) problems.push(UNREADABLE);
+      if (!absent(e)) problems.push(UNREADABLE);
     }
   }
   const reached = looked >= sessions.length && !cutShort;

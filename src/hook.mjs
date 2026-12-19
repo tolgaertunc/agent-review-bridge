@@ -28,6 +28,7 @@
 // state.json and write outbox files.
 
 import { sameEndpoint, sleep, testNumber } from "./common.mjs";
+import { absent } from "./files.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, claudeProjectDir, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
@@ -227,7 +228,7 @@ const gone = (p) => {
     fs.lstatSync(p);
     return false;
   } catch (e) {
-    return e.code === "ENOENT" || e.code === "ENOTDIR";
+    return absent(e);
   }
 };
 

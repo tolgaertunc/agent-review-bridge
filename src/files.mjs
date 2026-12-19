@@ -12,3 +12,17 @@ export function readJson(file, fallback = null) {
     return fallback;
   }
 }
+
+// Does a file error say the path isn't there? (No access, or anything else,
+// says nothing about that.)
+export const absent = (e) => e.code === "ENOENT" || e.code === "ENOTDIR";
+
+// What a folder holds: names, or entries with { withFileTypes: true }. None
+// when it's missing or can't be listed (gone meanwhile, no access).
+export function listed(dir, options) {
+  try {
+    return fs.readdirSync(dir, options);
+  } catch {
+    return [];
+  }
+}
