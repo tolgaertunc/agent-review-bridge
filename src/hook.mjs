@@ -47,7 +47,9 @@ const opt = (name) => {
 };
 const app = opt("--app");
 const event = opt("--event");
-const LISTEN_MAX_MS = Number(process.env.AGENT_REVIEW_BRIDGE_LISTEN_MAX_S || LISTEN_MAX_S) * 1000;
+// leave a 60 s margin so the listener deletes its file before the hook timeout kills it
+const LISTEN_LIMIT_S = LISTEN_MAX_S - 60;
+const LISTEN_MAX_MS = Math.min(Number(process.env.AGENT_REVIEW_BRIDGE_LISTEN_MAX_S || LISTEN_LIMIT_S), LISTEN_LIMIT_S) * 1000;
 
 function hookLog(entry) {
   try {
