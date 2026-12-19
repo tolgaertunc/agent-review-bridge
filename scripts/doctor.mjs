@@ -12,7 +12,9 @@ import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerAlive, 
 import { readRules, MAX_RULES } from "../src/rules.mjs";
 import { readConfig, wakeHere, configFile, SETTINGS, valuesOf } from "../src/config.mjs";
 import { autoKey } from "../src/auto.mjs";
+import { checkDesktop, hasMacOs15Lockf } from "../src/claude-desktop.mjs";
 import {
+  IS_MAC,
   IS_WIN,
   POWERSHELL,
   rulesFile,
@@ -20,6 +22,7 @@ import {
   defaultDataDir,
   bridgePort,
   SERVER_ENV,
+  LISTEN_MAX_S,
   APP_HOOKS,
   samePath,
   pidAlive,
@@ -104,6 +107,10 @@ const REINSTALL = "Run `node scripts/install.mjs` from this checkout, then resta
     },
     codexApprovals: { user: "you approve those chats' requests", auto: "ChatGPT's own reviewer approves those chats' requests for you" },
     readChatsInReviewers: { allow: "chats that review for another chat can read your chats", "not set": "chats that review for another chat can't read your chats" },
+    claudeDesktopAutomation: {
+      off: "macOS Claude Desktop UI automation is off (use reviewer='join', or set to 'on' to create/wake Desktop chats automatically)",
+      on: "macOS Claude Desktop UI automation is enabled (creating chats, connection checks, and background listener recovery)",
+    },
   };
   // (a running bridge keeps what it last read from a file that broke since,
   // which this check, a new process, can't see: no setting is listed then)
@@ -209,6 +216,26 @@ function runs(cmd, shell) {
 // ------------------------------------------------------------- Claude Code
 {
   const A = "Claude Code";
+  if (IS_MAC) {
+    if (readConfig().claudeDesktopAutomation !== "on") {
+      ok(A, "Desktop automation", 'off in config.json (set "claudeDesktopAutomation": "on" to enable)');
+    } else if (!process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN) {
+      try {
+        ok(
+          A,
+          "Desktop automation",
+          "Swift and Accessibility available for this process (the host app running the bridge, e.g. ChatGPT Desktop, must also have Accessibility in macOS System Settings), Claude " + await checkDesktop(),
+        );
+      } catch (e) {
+        warn(
+          A,
+          "Desktop automation",
+          e.message,
+          "Check Swift and macOS Accessibility for the host app running the bridge (e.g. ChatGPT Desktop), or set claudeDesktopAutomation to 'off' and use reviewer='join'.",
+        );
+      }
+    }
+  }
   const cli = findClaudeCli();
   if (!cli) warn(A, "CLI", "not found; registration can't be checked", "Install Claude Code or set AGENT_REVIEW_BRIDGE_CLAUDE_BIN.");
   else {
@@ -248,6 +275,7 @@ function runs(cmd, shell) {
       fail(A, label, `matcher is ${JSON.stringify(group.matcher ?? "")}, not "${matcher}"`, REINSTALL);
       continue;
     }
+    if (wakes && !(h.timeout > 43200 && h.timeout <= LISTEN_MAX_S)) warn(A, label + " timeout", "Listener timeout is outdated or invalid.", REINSTALL);
     if (wakes && !h.asyncRewake) {
       fail(A, label, "not asyncRewake, so it can't wake the session", REINSTALL);
       continue;

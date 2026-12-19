@@ -31,10 +31,11 @@ import { sameEndpoint, onLink, sleep, testNumber } from "./common.mjs";
 import { absent } from "./files.mjs";
 import fs from "node:fs";
 import path from "node:path";
-import { notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, claudeProjectDir, DATA_DIR, PENDING_FILE, HOST_NOTICE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
+import { desktopProcess, probeHook } from "./claude-desktop.mjs";
+import { desktopHostOf, IS_MAC, LISTEN_MAX_S, pidAlive } from "./platform.mjs";
+import { STATE_FILE, notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, claudeProjectDir, DATA_DIR, PENDING_FILE, HOST_NOTICE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
 import { baseline, fingerprint, withinBudget, checkoutFolders } from "./git.mjs";
 import { stampPrompt } from "./made.mjs";
-import { LISTEN_MAX_S } from "./platform.mjs";
 import { autoFor, claudeTurnPaths, AUTO_RULES, AUTO_RULES_SHORT, AUTO_RULES_EVERY, AUTO_RULES_EVERY_SHORT, AUTO_REMINDER, REMIND_AFTER, autoGuard, autoJoinWait, standingReviewer, GUARD_HEAD } from "./auto.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { bridgeMessages, messageKey, MCP_NAME } from "./antigravity.mjs";
@@ -137,6 +138,12 @@ if (app !== "antigravity" && (!endpoint || !["claude", "openai"].includes(app)))
 const t0 = Date.now();
 // The turn this hook runs in, as the app names it (none: unknown)
 const runningTurn = input.turn_id ?? input.prompt_id ?? null;
+// A bridge probe is never a user's word, a reviewable turn or delivery
+// confirmation. The independent Stop listener still arms normally.
+if (app === "claude" && !input.agent_id && probeHook(endpoint.id, event, input.prompt, runningTurn)) {
+  hookLog({ connectionCheck: true });
+  process.exit(0);
+}
 // a turn record that belongs to that turn (one without an id never does)
 const ofRunningTurn = (record) => !!runningTurn && record?.turnId === runningTurn;
 // The bridge keeps its state beside state.json while state.json can't be
@@ -518,7 +525,18 @@ if (event === "listen") {
   // a closed link can still have a last message on the way (a one-off review
   // closes as its answer is posted), so pending messages count as linked; an
   // auto mode's reviewer waits for its next review between them
+  // A Desktop chat can be named before it has ever used a bridge tool.
+  // Keep its host-owned wake hook available even between one-off reviews.
+  const hostId = process.env.CLAUDE_CODE_HOST_SESSION_ID;
+  const desktop = app === "claude" && desktopHostOf(endpoint.id, hostId);
+  // A warmed, unstarted session would acknowledge a message without
+  // running it. Its first actual Stop starts the usable listener.
+  if (desktop && input.hook_event_name === "SessionStart") {
+    const rec = desktopProcess(endpoint.id, hostId, process.ppid);
+    if (rec?.spare || rec?.ambiguous || (IS_MAC && !rec)) process.exit(0);
+  }
   const linked = (s) =>
+    (desktop && IS_MAC && (s?.desktopListeners?.[endpoint.id] === true || s?.desktopListeners?.[endpoint.id] === hostId)) ||
     activeLinks(s).some((l) => onLink(l, endpoint)) ||
     pendingFor(s, endpoint).length > 0 ||
     standingReviewer(s, endpoint) ||
@@ -531,7 +549,8 @@ if (event === "listen") {
   // on meanwhile listens, and decides once it's current)
   if (!stateBehind() && !linked(readState())) process.exit(0);
   const file = listenerFile(endpoint);
-  const me = { pid: process.pid, startedAt: Date.now(), beat: Date.now(), source: input.hook_event_name ?? null };
+  const parent = process.ppid;
+  const me = { parent, ...(desktop && { hostId }), pid: process.pid, startedAt: Date.now(), beat: Date.now(), source: input.hook_event_name ?? null };
   const writeMe = () => fs.writeFileSync(file, JSON.stringify(me));
   writeMe();
   hookLog({ armed: process.pid });
@@ -542,8 +561,15 @@ if (event === "listen") {
       return false;
     }
   };
+  let lastImage;
+  const parentGone = () => parent <= 1 || process.ppid !== parent || !pidAlive(parent);
+  const retire = () => {
+    if (stillMine()) fs.rmSync(file, { force: true });
+    process.exit(0);
+  };
   for (;;) {
     await sleep(1000);
+    if (parentGone()) retire();
     if (!stillMine()) process.exit(0); // a newer listener took over
     // alive, said every few seconds (also while it waits on a state.json
     // that may be behind: it is still listening)
@@ -558,14 +584,28 @@ if (event === "listen") {
     // state.json may be behind what the bridge keeps (a request taken back
     // since, a message already read): nothing is woken from it until it isn't
     if (stateBehind()) continue;
+    let image;
+    if (desktop) {
+      try {
+        const stat = fs.statSync(STATE_FILE);
+        image = [stat.ino, stat.mtimeMs, stat.size].join(":");
+        if (lastImage === image) continue;
+      } catch {
+        continue; // no state yet or temporarily unreadable
+      }
+    }
     const state = readState();
+    if (state) lastImage = image;
     const pending = pendingFor(state, endpoint);
     if (pending.length) {
+      if (parentGone() || !stillMine()) retire();
       fs.rmSync(file, { force: true }); // the woken turn's Stop re-arms
       // the whole message, flushed before exit (stderr to a pipe is
       // asynchronous on macOS and Linux, so a long wake could be cut off),
       // and only then marked read
-      await new Promise((resolve) => process.stderr.write(pending.map(claudeWakeText).join("\n\n"), resolve));
+      process.stderr.once("error", () => process.exit(0));
+      const error = await new Promise((resolve) => process.stderr.write(pending.map(claudeWakeText).join("\n\n"), resolve));
+      if (error || parentGone()) process.exit(0);
       writeOutbox("wake_ack", { ids: pending.map((m) => m.id), at: Date.now() });
       hookLog({ woke: pending.map((m) => m.id) });
       process.exit(2);

@@ -214,3 +214,24 @@ const create = (s, args) => createThreadOn(s, { name: "x", seed: "y", permission
 }
 
 console.log("codex: all passed");
+
+// An answer can arrive before Desktop consumes its permission notice.
+{
+  const { removeNoticeOn } = await import("../src/codex.mjs");
+  const { inlineText } = await import("../src/review-messages.mjs");
+  const prompt = inlineText({ from: "bridge", toEndpoint: { app: "openai" }, kind: "waiting", about: "m1", id: "m2", text: "Permission" });
+  assert.match(prompt, /^❗❗❗ /);
+  const notice = { id: "q1", clientUserMessageId: "c1", input: [{ type: "text", text: prompt }] };
+  const other = { ...notice, id: "q2", clientUserMessageId: "other" };
+  let data;
+  const deleted = [];
+  const s = { async rpc(method, params) {
+    assert.equal(params.threadId, "t");
+    if (method === "thread/queue/list") return { data };
+    assert.equal(method, "thread/queue/delete");
+    deleted.push(params.queuedSubmissionId);
+  } };
+  for (data of [undefined, null, [], [other], [notice, notice], [{ ...notice, input: [{ type: "text", text: "edited" }] }], [notice, other]])
+    await removeNoticeOn(s, "t", "c1", prompt);
+  assert.deepEqual(deleted, ["q1"]);
+}

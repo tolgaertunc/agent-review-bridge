@@ -72,7 +72,9 @@ export const SERVER_ENV = [
 // How long a Claude session's listener waits for a message, in seconds
 // (AGENT_REVIEW_BRIDGE_LISTEN_MAX_S lowers it). Also its hook's time limit, which
 // must never be shorter: the app would stop a listener still waiting
-export const LISTEN_MAX_S = 12 * 3600;
+// Largest whole seconds below the signed 32-bit millisecond timer limit.
+// A lost Desktop listener can also be restarted on demand.
+export const LISTEN_MAX_S = 2_147_483;
 
 // The hooks each app gets, by hook.mjs's --app: install.mjs writes them in
 // this order, and doctor checks them. `event` is the app's, `kind` is
@@ -129,6 +131,7 @@ export function storePrivateCopies(dir) {
 
 // Is a process running (one not ours to signal counts)
 export function pidAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -593,7 +596,7 @@ export function desktopHostState(sessionId, hostId) {
     }
     if (rec?.sessionId !== hostId) continue; // not a record of that id
     const moved = rec.enteredWorktree?.cliSessionId;
-    if (rec.cliSessionId === sessionId && (!moved || moved === sessionId)) return "match";
+    if (!rec.isArchived && rec.cliSessionId === sessionId && (!moved || moved === sessionId)) return "match";
     found = true;
   }
   return found ? "other" : "none";

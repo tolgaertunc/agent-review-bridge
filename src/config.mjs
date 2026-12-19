@@ -30,6 +30,9 @@ export const SETTINGS = {
   codexApprovals: { values: Object.keys(APPROVALS), standard: "user" },
   // may chats that review for another chat read the user's chats
   readChatsInReviewers: { values: ["allow"] },
+  // may the bridge automate Claude Desktop on macOS (creating chats, UI probes,
+  // and background listener recovery)
+  claudeDesktopAutomation: { values: ["off", "on"], standard: "off" },
 };
 export const DEFAULTS = Object.fromEntries(Object.entries(SETTINGS).flatMap(([name, { standard }]) => (standard === undefined ? [] : [[name, standard]])));
 // a setting's values, to name them: "a", "b" or "c"

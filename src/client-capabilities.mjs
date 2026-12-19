@@ -15,7 +15,7 @@ const hosts = {
   claude: {
     name: "Claude Code",
     peer: "openai",
-    namedChat: null, // an existing chat joins with a code
+    namedChat: "claude",
     listener: CLAUDE_WHERE,
     everyTurnRefusal: null,
     reportsFolder: true,
@@ -45,5 +45,5 @@ export const chatReviewers = [...choices];
 // their reviewer host; the Antigravity App accepts UUIDs in either case.
 export function namedEndpoint(app = "openai", id) {
   if (typeof id !== "string" || !id || !chatHost(app)?.namedChat) return null;
-  return { app, id: app === "antigravity" ? id.trim().toLowerCase() : id };
+  return { app, id: app === "antigravity" || app === "claude" ? id.trim().toLowerCase() : id };
 }

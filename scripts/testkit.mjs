@@ -16,7 +16,7 @@ import { execFileSync, spawn } from "node:child_process";
 const FIRST = 7500;
 const BLOCK = 20;
 // order fixes each block: add a script at the end, never in between
-const SCRIPTS = ["smoke", "test-link", "test-failure", "test-config", "test-headless", "test-antigravity", "test-doctor", "test-failure-2", "test-failure-3", "test-failure-4", "test-failure-5", "test-link-2", "test-link-3", "test-failure-6", "smoke-2", "smoke-3", "test-config-2"];
+const SCRIPTS = ["smoke", "test-link", "test-failure", "test-config", "test-headless", "test-antigravity", "test-doctor", "test-failure-2", "test-failure-3", "test-failure-4", "test-failure-5", "test-link-2", "test-link-3", "test-failure-6", "smoke-2", "smoke-3", "test-config-2", "test-claude-desktop"];
 
 export function ports(file) {
   const name = path.basename(file, ".mjs");
