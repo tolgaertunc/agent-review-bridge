@@ -51,11 +51,9 @@ export async function smokeKit(file) {
   const events = () => eventsOf(dir);
   // the ChatGPT chats the bridge made (faked), in order; throws when it made none yet
   const made = () => JSON.parse(fs.readFileSync(path.join(dir, "fake-threads.json"), "utf8"));
-  // a Claude chat listening, as its hook's own file says, until unlisten
   const listenerFile = (id) => path.join(dir, "listeners", `claude-${id}.json`);
   const listen = (id) => fs.writeFileSync(listenerFile(id), JSON.stringify({ pid: process.pid, startedAt: Date.now(), beat: Date.now() }));
   const unlisten = (id) => fs.rmSync(listenerFile(id), { force: true });
-  // what a ChatGPT chat's call carries: which chat it is, and (asGptIn) its turn's folder
   const asGpt = (threadId) => ({ threadId, sessionId: threadId });
   const asGptIn = (threadId, cwd) => ({ ...asGpt(threadId), "x-codex-turn-metadata": { cwd } });
   // what a ChatGPT thread was handed (the whole message, faked delivery)

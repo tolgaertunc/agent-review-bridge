@@ -26,9 +26,6 @@ const put = (f, value) => {
   fs.renameSync(tmp, f);
 };
 
-// Waits for the sidecar's answer (.done.json) to a request just written (.json).
-// Not taken in time, the request is withdrawn and the answer is `notTaken`;
-// taken but not answered, it is `notFinished`.
 async function answered(at, waitMs, notTaken, notFinished) {
   const done = () => {
     const r = readJson(at(".done.json"));
