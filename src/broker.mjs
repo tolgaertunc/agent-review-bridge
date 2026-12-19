@@ -63,7 +63,7 @@ export { HOST_ID };
 const MAX_PROMPT = 6_000;
 // Claude Code's notice that a background task finished, delivered through
 // UserPromptSubmit like a prompt (measured)
-const HOST_NOTICE = /^\s*<task-notification>/;
+export const HOST_NOTICE = /^\s*<task-notification>/;
 // Heads what the user typed while a turn was running, in its review request
 const MID_TURN = "Added by the user while the turn was running:";
 const MAX_ANSWER = 10_000;
@@ -1209,8 +1209,9 @@ class BrokerState {
     if (this.unsaved || this.stateWait) return;
     this.dropPatches();
     const open = new Set(this.s.messages.filter((m) => m.run && !m.run.done).map((m) => m.run.attempt));
+    const work = path.basename(RUN_CWD());
     for (const name of listed(RUNS_DIR))
-      if (name !== "work" && !open.has(name))
+      if (name !== work && !open.has(name))
         try {
           const gone = path.join(RUNS_DIR, name.startsWith("gone-") ? name : `gone-${name}`);
           if (!name.startsWith("gone-")) fs.renameSync(path.join(RUNS_DIR, name), gone);

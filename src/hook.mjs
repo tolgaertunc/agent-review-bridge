@@ -31,7 +31,7 @@ import { sameEndpoint, onLink, sleep, testNumber } from "./common.mjs";
 import { absent } from "./files.mjs";
 import fs from "node:fs";
 import path from "node:path";
-import { notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, claudeProjectDir, DATA_DIR, PENDING_FILE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
+import { notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, claudeProjectDir, DATA_DIR, PENDING_FILE, HOST_NOTICE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
 import { baseline, fingerprint, withinBudget, checkoutFolders } from "./git.mjs";
 import { stampPrompt } from "./made.mjs";
 import { LISTEN_MAX_S } from "./platform.mjs";
@@ -440,7 +440,7 @@ if (event === "prompt") {
   // user wrote: not the app's own notice, one of the bridge's deliveries (a
   // ChatGPT chat runs them as prompts), or the Stop check's own words, which
   // ChatGPT goes on with as a new prompt.
-  const fromUser = (p) => !/^\s*<task-notification>/.test(p) && !p.includes(GUARD_HEAD) && !bridgePrompt(state, endpoint, p);
+  const fromUser = (p) => !HOST_NOTICE.test(p) && !p.includes(GUARD_HEAD) && !bridgePrompt(state, endpoint, p);
   const user = !!input.prompt && fromUser(input.prompt);
   // the cleanup command's check: the user's latest prompt, and whether it was that command
   if (user) stampPrompt(endpoint, input.prompt);
