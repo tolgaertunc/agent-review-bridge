@@ -96,8 +96,11 @@ const quick = (app, event) => ({
 const listener = (app, event) => ({ type: "command", command: hookCmd(app, event), asyncRewake: true, timeout: LISTEN_MAX_S });
 function hookGroups(app) {
   const groups = {};
-  for (const { event, kind, wakes, matcher } of APP_HOOKS[app])
-    (groups[event] ??= { ...(matcher && { matcher }), hooks: [] }).hooks.push(wakes ? listener(app, kind) : quick(app, kind));
+  for (const { event, kind, wakes, matcher } of APP_HOOKS[app]) {
+    const g = (groups[event] ??= { ...(matcher && { matcher }), hooks: [] });
+    if ((g.matcher ?? null) !== (matcher ?? null)) throw new Error(`conflicting matchers for ${app} ${event}`);
+    g.hooks.push(wakes ? listener(app, kind) : quick(app, kind));
+  }
   return groups;
 }
 const CLAUDE_HOOKS = hookGroups("claude");

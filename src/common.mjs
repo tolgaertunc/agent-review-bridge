@@ -44,10 +44,10 @@ export const EVERY_TURN_BRIEF =
 
 export const sameEndpoint = (a, b) => !!a && !!b && a.app === b.app && a.id === b.id;
 export const onLink = (l, e) => sameEndpoint(l.primary, e) || sameEndpoint(l.advisor, e);
-export const hasRepeat = (endpoints) => endpoints.some((e, i) => endpoints.findIndex((o) => sameEndpoint(o, e)) !== i);
+export const hasRepeat = (endpoints) => endpoints.some((e, i) => endpoints.slice(0, i).some((o) => sameEndpoint(o, e)));
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-export const errText = (e) => String(e.message || e);
+export const errText = (e) => String(e?.message || e);
 
 export const testNumber = (name, otherwise) => Number(process.env[`AGENT_REVIEW_BRIDGE_TEST_${name}`]) || otherwise;

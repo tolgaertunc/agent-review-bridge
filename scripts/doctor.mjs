@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
 import { execFileSync, spawnSync } from "node:child_process";
-import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerFile, listenerAlive, CLAUDE_WHERE } from "../src/broker.mjs";
+import { DATA_DIR, OUTBOX_DIR, PROTOCOL, readState, activeLinks, listenerAlive, CLAUDE_WHERE } from "../src/broker.mjs";
 import { readRules, MAX_RULES } from "../src/rules.mjs";
 import { readConfig, wakeHere, configFile, SETTINGS, valuesOf } from "../src/config.mjs";
 import { autoKey } from "../src/auto.mjs";
@@ -495,14 +495,9 @@ for (const h of Object.values(HEADLESS)) {
     }
     const on = cfg.plugins?.[PLUGIN]?.enabled && cfg.sidecars?.[SIDECAR]?.enabled;
     on ? ok(A, "turned on", "plugin and sidecar") : fail(A, "turned on", "the plugin or its sidecar is off in the App's settings", `Turn it on there, or: ${again}`);
-    let beat = null;
-    try {
-      beat = readJson(listenerFile({ app: "antigravity" }));
-    } catch {
-      // never ran
-    }
-    if (on && listenerAlive({ app: "antigravity" }) && (beat?.protocol ?? 0) < PROTOCOL) warn(A, "sidecar", "runs an older version of the bridge", "Quit the Antigravity App and open it again.");
-    else if (on) listenerAlive({ app: "antigravity" }) ? ok(A, "sidecar", "running") : warn(A, "sidecar", "not running", "Normal while the Antigravity App is closed; otherwise turn the plugin off and on in the App's settings.");
+    const beat = on ? listenerAlive({ app: "antigravity" }) : null;
+    if (beat && (beat.protocol ?? 0) < PROTOCOL) warn(A, "sidecar", "runs an older version of the bridge", "Quit the Antigravity App and open it again.");
+    else if (on) beat ? ok(A, "sidecar", "running") : warn(A, "sidecar", "not running", "Normal while the Antigravity App is closed; otherwise turn the plugin off and on in the App's settings.");
   }
 }
 

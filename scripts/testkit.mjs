@@ -63,6 +63,8 @@ export function spawnHook(app, event, input, { env = process.env, killAfter } = 
   return new Promise((resolve) => {
     const t0 = Date.now();
     const p = spawn(process.execPath, [hook, "--app", app, "--event", event], { env });
+    p.stdout.setEncoding("utf8");
+    p.stderr.setEncoding("utf8");
     let out = "";
     let err = "";
     const timer = killAfter && setTimeout(() => p.kill(), killAfter);
@@ -99,6 +101,6 @@ export function watchLoop() {
   }, 5);
   return () => {
     clearInterval(beat);
-    return worst;
+    return Math.max(worst, Date.now() - last);
   };
 }

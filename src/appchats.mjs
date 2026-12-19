@@ -10,7 +10,7 @@ import { dataDir, antigravityConfigDir } from "./platform.mjs";
 import { tempFolders } from "./headless.mjs";
 import { SIDECAR, CHAT_ID } from "./antigravity.mjs";
 import { REVIEWER_BRIEF, EVERY_TURN_BRIEF, sleep, errText, testNumber } from "./common.mjs";
-import { readJson } from "./files.mjs";
+import { absent, readJson } from "./files.mjs";
 
 // <uuid>.json asked for, .taken being made, .seed.json its first turn ended,
 // .done.json made or refused
@@ -26,7 +26,7 @@ const put = (f, value) => {
   fs.renameSync(tmp, f);
 };
 
-async function answered(at, waitMs, notTaken, notFinished) {
+async function answered(at, waitMs, notTaken, notFinished, notWithdrawn) {
   const done = () => {
     const r = readJson(at(".done.json"));
     if (r) fs.rmSync(at(".done.json"), { force: true });
@@ -39,8 +39,8 @@ async function answered(at, waitMs, notTaken, notFinished) {
   try {
     fs.unlinkSync(at(".json")); // not taken: it won't be
     return notTaken;
-  } catch {
-    return done() ?? notFinished;
+  } catch (e) {
+    return done() ?? (absent(e) ? notFinished : notWithdrawn);
   }
 }
 
@@ -105,6 +105,7 @@ export async function askForChat({ model = null, title, everyTurn = false }) {
     testNumber("CHAT_WAIT_MS", 50_000),
     { refused: "the Antigravity App didn't make the chat in time. Is it open, with the bridge's plugin turned on?" },
     { refused: "the Antigravity App began to make the chat but didn't finish in time; that chat isn't used." },
+    { refused: "the Antigravity App didn't answer in time and the request couldn't be withdrawn." },
   );
 }
 
@@ -176,6 +177,7 @@ export async function askToDelete(id, token) {
     deleteWait(),
     { error: "the Antigravity App didn't take the request in time. Is it open, with the bridge's plugin turned on?" },
     { unknown: "the Antigravity App began to delete the chat but didn't say how it went; it may still be deleted" },
+    { unknown: "the Antigravity App didn't answer in time and the delete request couldn't be withdrawn; the chat may still be deleted" },
   );
 }
 const deleteWait = () => testNumber("DELETE_WAIT_MS", 90_000);
