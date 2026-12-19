@@ -26,6 +26,27 @@ const put = (f, value) => {
   fs.renameSync(tmp, f);
 };
 
+// Waits for the sidecar's answer (.done.json) to a request just written (.json).
+// Not taken in time, the request is withdrawn and the answer is `notTaken`;
+// taken but not answered, it is `notFinished`.
+async function answered(at, waitMs, notTaken, notFinished) {
+  const done = () => {
+    const r = readJson(at(".done.json"));
+    if (r) fs.rmSync(at(".done.json"), { force: true });
+    return r;
+  };
+  for (const end = Date.now() + waitMs; Date.now() < end; await sleep(200)) {
+    const r = done();
+    if (r) return r;
+  }
+  try {
+    fs.unlinkSync(at(".json")); // not taken: it won't be
+    return notTaken;
+  } catch {
+    return done() ?? notFinished;
+  }
+}
+
 export const madeIn = (id) => (CHAT_ID.test(id ?? "") ? (readJson(path.join(MADE, id.toLowerCase()))?.project ?? null) : null);
 
 // ------------------------------------------------------------- read-only
@@ -82,21 +103,12 @@ export async function askForChat({ model = null, title, everyTurn = false }) {
   const uuid = crypto.randomUUID();
   const at = (ext) => path.join(NEW, `${uuid}${ext}`);
   put(at(".json"), { model, title, everyTurn });
-  const done = () => {
-    const r = readJson(at(".done.json"));
-    if (r) fs.rmSync(at(".done.json"), { force: true });
-    return r;
-  };
-  for (const end = Date.now() + testNumber("CHAT_WAIT_MS", 50_000); Date.now() < end; await sleep(200)) {
-    const r = done();
-    if (r) return r;
-  }
-  try {
-    fs.unlinkSync(at(".json")); // not taken: it won't be
-    return { refused: "the Antigravity App didn't make the chat in time. Is it open, with the bridge's plugin turned on?" };
-  } catch {
-    return done() ?? { refused: "the Antigravity App began to make the chat but didn't finish in time; that chat isn't used." };
-  }
+  return answered(
+    at,
+    testNumber("CHAT_WAIT_MS", 50_000),
+    { refused: "the Antigravity App didn't make the chat in time. Is it open, with the bridge's plugin turned on?" },
+    { refused: "the Antigravity App began to make the chat but didn't finish in time; that chat isn't used." },
+  );
 }
 
 // From the sidecar, again and again: takes what was asked for and makes it.
@@ -162,21 +174,12 @@ export async function askToDelete(id, token) {
   const at = (ext) => path.join(DEL, `${id}${ext}`);
   fs.rmSync(at(".done.json"), { force: true });
   put(at(".json"), { at: Date.now(), token });
-  const done = () => {
-    const r = readJson(at(".done.json"));
-    if (r) fs.rmSync(at(".done.json"), { force: true });
-    return r;
-  };
-  for (const end = Date.now() + deleteWait(); Date.now() < end; await sleep(200)) {
-    const r = done();
-    if (r) return r;
-  }
-  try {
-    fs.unlinkSync(at(".json")); // not taken: it won't be
-    return { error: "the Antigravity App didn't take the request in time. Is it open, with the bridge's plugin turned on?" };
-  } catch {
-    return done() ?? { unknown: "the Antigravity App began to delete the chat but didn't say how it went; it may still be deleted" };
-  }
+  return answered(
+    at,
+    deleteWait(),
+    { error: "the Antigravity App didn't take the request in time. Is it open, with the bridge's plugin turned on?" },
+    { unknown: "the Antigravity App began to delete the chat but didn't say how it went; it may still be deleted" },
+  );
 }
 const deleteWait = () => testNumber("DELETE_WAIT_MS", 90_000);
 
