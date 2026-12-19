@@ -7,9 +7,9 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { failureKit } from "./failure-kit.mjs";
-import { eventsOf } from "./testkit.mjs";
+import { brokerScript, eventsOf } from "./testkit.mjs";
 
-const { port, dir, brokerUrl, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
+const { port, dir, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
 const { call, PROTOCOL } = await import("../src/broker.mjs");
 // this process owns the broker from the start, with a state.json (as the tests before this part left one)
 await call("link_create", { primary: { app: "claude", id: "probe" }, request: "probe" });
@@ -26,14 +26,14 @@ await call("link_close", { endpoint: { app: "claude", id: "probe" } });
     fs.mkdirSync(path.join(d, "outbox"));
     fs.writeFileSync(path.join(d, "outbox", "1-1-aaaaaa.json"), JSON.stringify({ op: "notes_ack", args: { ids: [] } }));
     const before = fs.readFileSync(path.join(d, "state.json"), "utf8");
-    const script = `const b = await import(${JSON.stringify(brokerUrl)}); try { await b.call("status"); console.log("owned"); } catch (e) { console.log(e.message); } process.exit(0);`;
-    const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(5), AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: "20" }, encoding: "utf8" });
+    const script = brokerScript(`try { await b.call("status"); console.log("owned"); } catch (e) { console.log(e.message); } process.exit(0);`);
+    const out = execFileSync(process.execPath, script, { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(5), AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: "20" }, encoding: "utf8" });
     assert.match(out, /state was last written by a newer version of agent-review-bridge \(protocol 22\) than this app runs \(20\), so nothing was done\. Quit the app fully and open it again/);
     assert.equal(fs.readFileSync(path.join(d, "state.json"), "utf8"), before, "the state untouched");
     assert.ok(fs.existsSync(path.join(d, "outbox", "1-1-aaaaaa.json")), "its outbox untouched");
     assert.ok(!fs.existsSync(path.join(d, "events.jsonl")) || !fs.readFileSync(path.join(d, "events.jsonl"), "utf8").includes("broker-start"), "it never owned it");
     // the same version takes it over as before
-    const same = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(5) }, encoding: "utf8" });
+    const same = execFileSync(process.execPath, script, { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(5) }, encoding: "utf8" });
     assert.match(same, /owned/);
   } finally {
     fs.rmSync(d, { recursive: true, force: true });

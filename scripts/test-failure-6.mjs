@@ -7,9 +7,9 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { failureKit } from "./failure-kit.mjs";
-import { eventsOf, stateOf } from "./testkit.mjs";
+import { brokerScript, eventsOf, stateOf } from "./testkit.mjs";
 
-const { port, dir, brokerUrl, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
+const { port, dir, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
 const { call, PROTOCOL } = await import("../src/broker.mjs");
 // this process owns the broker from the start, with a state.json (as the tests before this part left one)
 await call("link_create", { primary: { app: "claude", id: "probe" }, request: "probe" });
@@ -155,18 +155,19 @@ await call("link_close", { endpoint: { app: "claude", id: "probe" } });
   const env = { ...process.env, AGENT_REVIEW_BRIDGE_DIR: d, AGENT_REVIEW_BRIDGE_PORT: port(7) };
   delete env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL;
   const E = { app: "claude", id: "claude-proto" };
-  const old = spawn(process.execPath, ["--input-type=module", "-e", `const b = await import(${JSON.stringify(brokerUrl)}); await b.call("status"); console.log("owner"); setInterval(() => {}, 1000);`], {
+  const old = spawn(process.execPath, brokerScript(`await b.call("status"); console.log("owner"); setInterval(() => {}, 1000);`), {
     env: { ...env, AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: String(older) },
   });
   try {
     await new Promise((r) => old.stdout.once("data", r));
-    const script =
-      `const b = await import(${JSON.stringify(brokerUrl)}); const E = ${JSON.stringify(E)};` +
+    const script = brokerScript(
+      `const E = ${JSON.stringify(E)};` +
       `const rev = (await b.call("status", { endpoint: E })).autoRev;` +
       `await b.call("auto_set", { endpoint: E, on: false });` +
       `const late = await b.call("auto_set", { endpoint: E, on: true, everyTurn: true, expect: rev });` +
-      `console.log(JSON.stringify({ rev, late, owner: (await b.call("ping")).protocol })); process.exit(0);`;
-    const out = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], { env, encoding: "utf8", timeout: 20_000 }).trim().split("\n").at(-1));
+      `console.log(JSON.stringify({ rev, late, owner: (await b.call("ping")).protocol })); process.exit(0);`,
+    );
+    const out = JSON.parse(execFileSync(process.execPath, script, { env, encoding: "utf8", timeout: 20_000 }).trim().split("\n").at(-1));
     assert.equal(out.rev, 0);
     assert.deepEqual(out.late, { stale: true }, "the expect check applies: the old owner didn't serve it");
     assert.equal(out.owner, PROTOCOL, "the new client owns the broker now");

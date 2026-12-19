@@ -7,8 +7,9 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { failureKit } from "./failure-kit.mjs";
+import { brokerScript } from "./testkit.mjs";
 
-const { port, dir, brokerUrl, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
+const { port, dir, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
 const { call, PROTOCOL } = await import("../src/broker.mjs");
 // this process owns the broker from the start, with a state.json (as the tests before this part left one)
 await call("link_create", { primary: { app: "claude", id: "probe" }, request: "probe" });
@@ -214,7 +215,7 @@ await call("link_close", { endpoint: { app: "claude", id: "probe" } });
   const mainBefore = fs.readFileSync(path.join(dir, "state.json"), "utf8");
   const seqBefore = pendingNow().saveSeq;
   await new Promise((resolve, reject) =>
-    execFile(process.execPath, ["--input-type=module", "-e", `const b = await import(${JSON.stringify(brokerUrl)}); await b.call("ping"); process.exit(0);`], { env: process.env, timeout: 20_000 }, (e) => (e ? reject(e) : resolve())),
+    execFile(process.execPath, brokerScript(`await b.call("ping"); process.exit(0);`), { env: process.env, timeout: 20_000 }, (e) => (e ? reject(e) : resolve())),
   );
   assert.equal(fs.readFileSync(path.join(dir, "state.json"), "utf8"), mainBefore, "state.json untouched");
   assert.ok(pendingNow()?.saveSeq >= seqBefore, "the newer image beside it still there");

@@ -7,9 +7,9 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { failureKit } from "./failure-kit.mjs";
-import { stateOf } from "./testkit.mjs";
+import { brokerScript, stateOf } from "./testkit.mjs";
 
-const { port, dir, brokerUrl, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
+const { port, dir, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
 const { call, PROTOCOL } = await import("../src/broker.mjs");
 // this process owns the broker from the start, with a state.json (as the tests before this part left one)
 await call("link_create", { primary: { app: "claude", id: "probe" }, request: "probe" });
@@ -446,9 +446,8 @@ await call("link_close", { endpoint: { app: "claude", id: "probe" } });
   try {
     const legacy = { seq: 0, messages: [], links: {}, linkSeq: 0, notes: [], endpoints: {}, auto: { "claude:c-old": { on: true, since: 1, paths: {}, turns: 0, thread: "t-old" } } };
     fs.writeFileSync(path.join(old, "state.json"), JSON.stringify(legacy));
-    const brokerUrl = new URL("../src/broker.mjs", import.meta.url).href;
-    const script = `const b = await import(${JSON.stringify(brokerUrl)}); const st = await b.call("status", { endpoint: { app: "claude", id: "c-old" } }); console.log(JSON.stringify(st.auto)); process.exit(0);`;
-    const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: old, AGENT_REVIEW_BRIDGE_PORT: port(2) }, encoding: "utf8" });
+    const script = brokerScript(`const st = await b.call("status", { endpoint: { app: "claude", id: "c-old" } }); console.log(JSON.stringify(st.auto)); process.exit(0);`);
+    const out = execFileSync(process.execPath, script, { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: old, AGENT_REVIEW_BRIDGE_PORT: port(2) }, encoding: "utf8" });
     const migrated = JSON.parse(out.trim().split("\n").at(-1));
     assert.deepEqual(migrated.reviewer, { app: "openai", id: "t-old" }, "the old thread is the reviewer");
     assert.ok(!("thread" in migrated), "and the old field is gone");
@@ -873,9 +872,8 @@ await call("link_close", { endpoint: { app: "claude", id: "probe" } });
       const job = { id: "j1", endpoint: { app: "claude", id: "c-takeover" }, turnId: "t1", generation: 0, startedAt: null, at: Date.now(), prompt: "Left behind.", lastMessage: "Done.", cwd: work, base: null, snap: null, ends: null };
       const entry = { on: true, since: 1, paths: { [work]: { approved: null, base: null } }, turns: 0, everyTurn: true, generation: 0, reviewer: { app: "claude", id: "c-takeover-reviewer" }, jobs: [job] };
       fs.writeFileSync(path.join(old, "state.json"), JSON.stringify({ seq: 5, messages: [], links: {}, linkSeq: 0, notes: [], endpoints: {}, auto: { "claude:c-takeover": entry } }));
-      const brokerUrl = new URL("../src/broker.mjs", import.meta.url).href;
-      const script = `const b = await import(${JSON.stringify(brokerUrl)}); await b.call("status"); await new Promise((r) => setTimeout(r, 4000)); process.exit(0);`;
-      execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: old, AGENT_REVIEW_BRIDGE_PORT: port(3) } });
+      const script = brokerScript(`await b.call("status"); await new Promise((r) => setTimeout(r, 4000)); process.exit(0);`);
+      execFileSync(process.execPath, script, { env: { ...process.env, AGENT_REVIEW_BRIDGE_DIR: old, AGENT_REVIEW_BRIDGE_PORT: port(3) } });
       const after = stateOf(old);
       const req = after.messages.find((x) => x.kind === "review-request" && x.toEndpoint.id === "c-takeover-reviewer");
       assert.match(req?.text ?? "", /User's message:\nLeft behind\./, "the next owner sent it");

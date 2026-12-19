@@ -7,8 +7,9 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, execFile, execFileSync } from "node:child_process";
 import { failureKit } from "./failure-kit.mjs";
+import { brokerScript } from "./testkit.mjs";
 
-const { port, dir, brokerUrl, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
+const { port, dir, sleep, state, fake, until, runHook, reqOf, failedFor, work2, reviewsTo2, notesFor2, end2, everyOn, delivered2, ownerOver, ownerWith, done, CLAUDE, CLAUDE2, GPT, gptPrimary } = failureKit(import.meta.filename);
 const { call, PROTOCOL } = await import("../src/broker.mjs");
 // this process owns the broker from the start, with a state.json (as the tests before this part left one)
 await call("link_create", { primary: { app: "claude", id: "probe" }, request: "probe" });
@@ -317,10 +318,10 @@ await call("link_close", { endpoint: { app: "claude", id: "probe" } });
 // done, and it is told to restart its app
 {
   // a ping is answered (the doctor probes with protocol 0; an old server's keep-alive sees an owner), nothing else
-  const script = `const b = await import(${JSON.stringify(brokerUrl)}); console.log("ping " + JSON.stringify(await b.call("ping"))); try { await b.call("status"); console.log("served"); } catch (e) { console.log(e.message); } process.exit(0);`;
+  const script = brokerScript(`console.log("ping " + JSON.stringify(await b.call("ping"))); try { await b.call("status"); console.log("served"); } catch (e) { console.log(e.message); } process.exit(0);`);
   // (not execFileSync: this process is the owner, and has to answer it)
   const out = await new Promise((resolve, reject) =>
-    execFile(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: "20" }, encoding: "utf8", timeout: 20_000 }, (e, o) => (e ? reject(e) : resolve(o))),
+    execFile(process.execPath, script, { env: { ...process.env, AGENT_REVIEW_BRIDGE_TEST_PROTOCOL: "20" }, encoding: "utf8", timeout: 20_000 }, (e, o) => (e ? reject(e) : resolve(o))),
   );
   assert.match(out, new RegExp(`^ping \\{"pid":\\d+,"protocol":${PROTOCOL}\\}$`, "m"), "a ping is answered");
   assert.match(out, new RegExp(`older version of agent-review-bridge \\(protocol 20\\) than the one running now \\(${PROTOCOL}\\), so nothing was done\\. Quit the app fully and open it again`));
