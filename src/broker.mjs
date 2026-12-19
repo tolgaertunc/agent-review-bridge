@@ -23,7 +23,7 @@ import { openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_I
 import { claudeTurnPaths, autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { chatHost, namedEndpoint, CLAUDE_WHERE } from "./client-capabilities.mjs";
 import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET, openElsewhere } from "./config.mjs";
-import { sameEndpoint, MAX_TEXT, REVIEWER_ROLE, sleep, errText, testNumber } from "./common.mjs";
+import { sameEndpoint, onLink, hasRepeat, MAX_TEXT, REVIEWER_ROLE, sleep, errText, testNumber } from "./common.mjs";
 import { listed, readJson } from "./files.mjs";
 import { minimalTurnRequest } from "./request.mjs";
 import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, everyTurnRefusal, headlessBin } from "./headless.mjs";
@@ -136,6 +136,9 @@ const GIVEN_UP = "given up"; // in a run's claim: an owner took it, nothing was 
 const noTurnReviews = (e) => {
   const refusal = everyTurnRefusal(e);
   if (refusal) throw new Error(refusal);
+};
+const noSelfReview = (chat, reviewers) => {
+  if (reviewers.some((r) => sameEndpoint(r, chat))) throw new Error("a chat can't review itself");
 };
 const onlyReviews = (e) => `the ${HEADLESS[e.app].name} reviewer only answers review requests, not messages: put it in the next round (bridge_review)`;
 // what only reads the state: answered whether or not it can be saved
@@ -1677,14 +1680,14 @@ class BrokerState {
 
   op_status({ endpoint } = {}) {
     const s = this.s;
-    const mine = (l) => !endpoint || sameEndpoint(l.primary, endpoint) || sameEndpoint(l.advisor, endpoint);
+    const mine = (l) => !endpoint || onLink(l, endpoint);
     // open links, and the few that closed in the last hour (a review that
     // was just answered); older ones are only counted
     const all = Object.values(s.links).filter(mine);
     const open = all.filter((l) => l.active);
     // the ChatGPT chats this chat has to do with: itself, the other side of
     // its links, and its auto mode's pairing (asked for no chat: all of them)
-    const concerns = (chat) => !endpoint || sameEndpoint(chat, endpoint) || pairedIn(s, endpoint, chat) || all.some((l) => sameEndpoint(l.primary, chat) || sameEndpoint(l.advisor, chat));
+    const concerns = (chat) => !endpoint || sameEndpoint(chat, endpoint) || pairedIn(s, endpoint, chat) || all.some((l) => onLink(l, chat));
     // (since when each chat's permissions aren't known, as a time)
     const unapplied = Object.entries(s.permsUnapplied ?? {})
       .map(([id, r]) => [id, typeof r === "number" ? r : r?.since])
@@ -1770,8 +1773,8 @@ class BrokerState {
     // one chat can't take two of its reviewer places
     if (on) {
       const all = [reviewer !== undefined ? reviewer : reviewerOf(prevOn), ...(extra ?? prevOn?.extra ?? []).map((x) => x.endpoint)].filter(Boolean);
-      if (all.some((e) => sameEndpoint(e, endpoint))) throw new Error("a chat can't review itself");
-      if (all.some((e, i) => all.findIndex((o) => sameEndpoint(o, e)) !== i)) throw new Error("the same chat can't take two of auto mode's reviewer places");
+      noSelfReview(endpoint, all);
+      if (hasRepeat(all)) throw new Error("the same chat can't take two of auto mode's reviewer places");
     }
     this.bumpAuto(key);
     if (!on) {
@@ -1844,7 +1847,7 @@ class BrokerState {
     const entry = this.s.auto?.[autoKey(endpoint)];
     if (!entry?.on) return { ok: true };
     if (vacant && reviewerOf(entry)) return { ok: true, stale: true };
-    if (sameEndpoint(endpoint, reviewer)) throw new Error("a chat can't review itself");
+    noSelfReview(endpoint, [reviewer]);
     if (entry.everyTurn) noTurnReviews(reviewer);
     entry.reviewer = reviewer;
     this.bumpAuto(autoKey(endpoint));
@@ -1860,7 +1863,7 @@ class BrokerState {
     this.notBeingDeleted(reviewer);
     const x = this.s.auto?.[autoKey(endpoint)]?.on ? this.s.auto[autoKey(endpoint)].extra?.find((e) => e.slot === slot) : null;
     if (!x || x.endpoint) return { ok: true, stale: true };
-    if (sameEndpoint(endpoint, reviewer)) throw new Error("a chat can't review itself");
+    noSelfReview(endpoint, [reviewer]);
     x.endpoint = reviewer;
     if (model && x.model == null) x.model = model;
     this.bumpAuto(autoKey(endpoint));
@@ -2496,8 +2499,8 @@ class BrokerState {
     if (typeof request !== "string" || !request.trim()) throw new Error("a review needs its request");
     if (also.length && (everyTurn || this.everyTurn(primary))) throw new Error(NO_GROUP_EVERY_TURN);
     const named = [advisor, ...also.map((x) => x.advisor)].filter(Boolean);
-    if (named.some((e) => sameEndpoint(e, primary))) throw new Error("a chat can't review itself");
-    if (named.some((e, i) => named.findIndex((o) => sameEndpoint(o, e)) !== i)) throw new Error("the same chat is named twice as a reviewer");
+    noSelfReview(primary, named);
+    if (hasRepeat(named)) throw new Error("the same chat is named twice as a reviewer");
     // auto mode's extra reviewers as the review was set up: still its places,
     // with the same chats, or nothing is sent (they changed meanwhile)
     const places = also.filter((x) => typeof x.autoExtra === "string");
@@ -2662,7 +2665,7 @@ class BrokerState {
     if (!link) throw new Error("no open link with that join code");
     // any chat but the requester itself, in any app (auto mode's reviewer
     // too: a second Claude Code chat can review a Claude Code chat)
-    if (sameEndpoint(link.primary, endpoint)) throw new Error("a chat can't review itself");
+    noSelfReview(link.primary, [endpoint]);
     if (link.group && this.groupOf(link.group).some((l) => sameEndpoint(l.advisor, endpoint))) throw new Error("this chat already reviews this, as another of its reviewers");
     link.advisor = endpoint;
     delete link.joinCode;
@@ -2870,7 +2873,7 @@ class BrokerState {
     const stopped = new Set();
     for (const l of Object.values(this.s.links)) {
       if (!l.active) continue;
-      if (linkId ? l.id === linkId : sameEndpoint(l.primary, endpoint) || sameEndpoint(l.advisor, endpoint)) {
+      if (linkId ? l.id === linkId : onLink(l, endpoint)) {
         Object.assign(l, { active: false, closedAt: Date.now() });
         closed.push(l.id);
         if (l.group) {
@@ -2898,7 +2901,7 @@ class BrokerState {
     }
     // a late answer to a review it already heard had none isn't taken either
     for (const l of Object.values(this.s.links))
-      if (l.lateOk && (linkId ? l.id === linkId : sameEndpoint(l.primary, endpoint) || sameEndpoint(l.advisor, endpoint))) delete l.lateOk;
+      if (l.lateOk && (linkId ? l.id === linkId : onLink(l, endpoint))) delete l.lateOk;
     // a chat that stops its reviews is no longer an auto mode's reviewer
     // either: that auto mode's next review asks for a new one
     const released = [];
@@ -3264,7 +3267,7 @@ class BrokerState {
   // (`channel`: the pairing was the target checked before sending, so a link
   // opened meanwhile doesn't take its place)
   sendTarget(endpoint, linkId, replyTo, channel = false) {
-    const mine = (l) => l.active && l.advisor && !HEADLESS[l.advisor.app] && (sameEndpoint(l.primary, endpoint) || sameEndpoint(l.advisor, endpoint));
+    const mine = (l) => l.active && l.advisor && !HEADLESS[l.advisor.app] && onLink(l, endpoint);
     if (replyTo) {
       const orig = this.s.messages.find((m) => m.id === replyTo && sameEndpoint(m.toEndpoint, endpoint));
       if (!orig) throw new Error(`no message ${replyTo} for this chat to reply to`);
