@@ -11,7 +11,7 @@ import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { dataDir, foundAbove } from "./platform.mjs";
 import { shellArg, shellCommand } from "./shell.mjs";
-import { errText } from "./common.mjs";
+import { errText, testNumber } from "./common.mjs";
 import { readJson } from "./files.mjs";
 
 // file names, and directories whose whole content is excluded
@@ -41,7 +41,7 @@ const outOfTime = () => {
 // (tests: AGENT_REVIEW_BRIDGE_TEST_GIT_DELAY makes each git call that slow)
 const SLEEP = new Int32Array(new SharedArrayBuffer(4));
 function slowGit() {
-  const ms = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_GIT_DELAY) || 0;
+  const ms = testNumber("GIT_DELAY", 0);
   if (ms) Atomics.wait(SLEEP, 0, 0, Math.max(0, Math.min(ms, budgetEnd - Date.now())));
 }
 

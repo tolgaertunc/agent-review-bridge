@@ -12,10 +12,10 @@ import { findAgyCli, findCodexCli, findClaudeCli, commandOf, codexHome, dataDir,
 import { DECISIONS } from "./review-policy.mjs";
 import { readConfig } from "./config.mjs";
 import { resumeCommand } from "./shell.mjs";
-import { errText } from "./common.mjs";
+import { errText, testNumber } from "./common.mjs";
 
 // How long one answer may take
-export const RUN_LIMIT = () => Number(process.env.AGENT_REVIEW_BRIDGE_TEST_RUN_LIMIT) || 60 * 60_000;
+export const RUN_LIMIT = () => testNumber("RUN_LIMIT", 60 * 60_000);
 
 // A folder per run (see headlessrun.mjs), and the empty one every run starts
 // in: no project, so none's own agent rules, settings or hooks load
