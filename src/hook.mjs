@@ -32,7 +32,7 @@ import { absent } from "./files.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { desktopProcess, probeHook } from "./claude-desktop.mjs";
-import { desktopHostOf, IS_MAC, LISTEN_MAX_S, pidAlive } from "./platform.mjs";
+import { desktopHostOf, HOST_ID, IS_MAC, LISTEN_MAX_S, pidAlive } from "./platform.mjs";
 import { STATE_FILE, notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, claudeProjectDir, DATA_DIR, PENDING_FILE, HOST_NOTICE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
 import { baseline, fingerprint, withinBudget, checkoutFolders } from "./git.mjs";
 import { stampPrompt } from "./made.mjs";
@@ -530,10 +530,11 @@ if (event === "listen") {
   const hostId = process.env.CLAUDE_CODE_HOST_SESSION_ID;
   const desktop = app === "claude" && desktopHostOf(endpoint.id, hostId);
   // A warmed, unstarted session would acknowledge a message without
-  // running it. Its first actual Stop starts the usable listener.
-  if (desktop && input.hook_event_name === "SessionStart") {
-    const rec = desktopProcess(endpoint.id, hostId, process.ppid);
-    if (rec?.spare || rec?.ambiguous || (IS_MAC && !rec)) process.exit(0);
+  // running it. Check the process record even if Desktop hasn't finished
+  // writing its session file yet. Its first actual Stop starts the usable listener.
+  if (app === "claude" && input.hook_event_name === "SessionStart") {
+    const rec = desktopProcess(endpoint.id, hostId || null, process.ppid);
+    if (rec?.spare || rec?.ambiguous || (IS_MAC && (desktop || HOST_ID.test(hostId ?? "")) && !rec)) process.exit(0);
   }
   const linked = (s) =>
     (desktop && IS_MAC && (s?.desktopListeners?.[endpoint.id] === true || s?.desktopListeners?.[endpoint.id] === hostId)) ||

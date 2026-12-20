@@ -34,6 +34,10 @@ child.execFile[promisify.custom] = async (bin, args, opts) => {
     log("seed");
     assert.ok(args.includes("--safe-mode"));
     if (fs.existsSync(file("timeout"))) throw Object.assign(new Error("timeout"), { killed: true });
+    if (fs.existsSync(file("fail-seed-match"))) {
+      const target = fs.readFileSync(file("fail-seed-match"), "utf8").trim();
+      if (target && args.includes(target)) throw Object.assign(new Error("seed failed for " + target), { code: 1, stderr: "seed failed for " + target });
+    }
     assert.equal(opts.env.CLAUDE_CODE_MESSAGING_TOKEN, undefined);
     assert.equal(opts.env.CLAUDE_CODE_CHILD_SESSION, undefined);
     assert.equal(opts.env.CLAUDE_PROJECT_DIR, undefined);

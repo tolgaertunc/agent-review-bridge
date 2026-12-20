@@ -28,7 +28,7 @@ The installer writes it with the defaults if there is none, and never changes on
 | Setting | Value | What it does |
 |---|---|---|
 | `openClosedApps` | `"ask"` (default) | Asks you before opening a closed app or session |
-| | `"always"` | Opens it without asking |
+| | `"always"` | Opens it without asking (except running an automated UI connection check on your own existing Claude Desktop chat, which still requires your explicit permission via `open: true`) |
 | `autoReviews` | `"key-moments"` (default) | Auto mode: the agent asks for reviews when it matters |
 | | `"every-turn"` | Auto mode: every turn is reviewed |
 | `geminiWebSearch` | `"on"` (default) | Gemini reviewers can search the web |
@@ -63,7 +63,8 @@ The installer writes it with the defaults if there is none, and never changes on
 `claudeDesktopAutomation` is `"off"` by default because it relies on undocumented Claude Desktop internals (local session records, `claude://resume`, and macOS Accessibility UI actions) that an app update or vendor policy change can affect.
 
 - Set `"claudeDesktopAutomation": "on"` in `config.json` (no restart needed) on macOS to let the bridge create visible Claude Desktop reviewer chats automatically, send connection-check probes, and recover missing listeners in the background.
-- Requires Claude Desktop, Claude Code CLI, Swift (Xcode Command Line Tools), and macOS Accessibility permission for the host app running the bridge (for example ChatGPT Desktop).
+- Requires macOS 15 or newer (`/usr/bin/lockf` fd locking), Claude Desktop, Claude Code CLI, Swift (Xcode Command Line Tools), and macOS Accessibility permission for the host app running the bridge (for example ChatGPT Desktop).
+- Even with `"openClosedApps": "always"`, running an automated UI connection check on one of your own pre-existing Claude Desktop chats still requires your explicit approval (`open: true`) so the bridge never submits UI input into a personal chat unasked.
 - Leave it `"off"` to keep manual pairing (`reviewer: "join"`) everywhere and avoid any UI automation.
 
 ## Environment variables
@@ -83,7 +84,7 @@ Restart the apps after changing one.
 | `AGENT_REVIEW_BRIDGE_DIR` | Folder of the bridge's own data | [see above](#where-the-files-are) |
 | `AGENT_REVIEW_BRIDGE_PORT` | The bridge's local port; the same for every app | `7457` |
 | `AGENT_REVIEW_BRIDGE_MAX_ROUNDS` | Most review rounds without approval; a whole number above 0 | `6` |
-| `AGENT_REVIEW_BRIDGE_LISTEN_MAX_S` | Seconds an idle Claude session listens for messages; at most the default | `2147480` (~24.8 days) |
+| `AGENT_REVIEW_BRIDGE_LISTEN_MAX_S` | Seconds an idle Claude session listens for messages; at most the default | `2147423` (~24.8 days) |
 | `AGENT_REVIEW_BRIDGE_CODEX_BIN` | Path of `codex` | found by itself |
 | `AGENT_REVIEW_BRIDGE_CLAUDE_BIN` | Path of `claude` | found by itself |
 | `AGENT_REVIEW_BRIDGE_AGY_BIN` | Path of `agy`, the Antigravity CLI | found by itself |

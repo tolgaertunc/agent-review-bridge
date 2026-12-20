@@ -35,7 +35,17 @@ func label(_ item: AXUIElement) -> String {
     return title.isEmpty ? text(item, "AXDescription") : title
 }
 
-func boundedFind<T>(_ parent: T, maxDepth: Int = 40, maxNodes: Int = 4000, children: (T) -> [T], matches: (T) -> Bool) -> (elements: [T], truncated: Bool) {
+func readChildren(_ node: AXUIElement) -> (children: [AXUIElement], unreadable: Bool) {
+    var result: CFTypeRef?
+    let err = AXUIElementCopyAttributeValue(node, "AXChildren" as CFString, &result)
+    if err == .attributeUnsupported || err == .noValue { return ([], false) }
+    guard err == .success else { return ([], true) }
+    if result == nil { return ([], false) }
+    guard let list = result as? [AXUIElement] else { return ([], true) }
+    return (list, false)
+}
+
+func boundedFind<T>(_ parent: T, maxDepth: Int = 40, maxNodes: Int = 4000, children: (T) -> (children: [T], unreadable: Bool), matches: (T) -> Bool) -> (elements: [T], truncated: Bool) {
     var visited = 0
     var truncated = false
     var found: [T] = []
@@ -49,7 +59,12 @@ func boundedFind<T>(_ parent: T, maxDepth: Int = 40, maxNodes: Int = 4000, child
             found.append(node)
             return
         }
-        for child in children(node) {
+        let next = children(node)
+        if next.unreadable {
+            truncated = true
+            return
+        }
+        for child in next.children {
             if visited >= maxNodes {
                 truncated = true
                 break
@@ -66,7 +81,7 @@ func find(_ parent: AXUIElement, _ role: String, _ name: String? = nil, maxDepth
         parent,
         maxDepth: maxDepth,
         maxNodes: maxNodes,
-        children: { value($0, "AXChildren") as? [AXUIElement] ?? [] },
+        children: readChildren,
         matches: { text($0, "AXRole") == role && (name == nil || label($0) == name) }
     )
 }
@@ -75,9 +90,11 @@ if CommandLine.arguments.dropFirst().elementsEqual(["--self-test"]) {
     final class Node {
         let match: Bool
         let children: [Node]
-        init(_ match: Bool, _ children: [Node] = []) {
+        let unreadable: Bool
+        init(_ match: Bool, _ children: [Node] = [], unreadable: Bool = false) {
             self.match = match
             self.children = children
+            self.unreadable = unreadable
         }
     }
     func unique(_ r: (elements: [Node], truncated: Bool)) -> Bool {
@@ -85,21 +102,27 @@ if CommandLine.arguments.dropFirst().elementsEqual(["--self-test"]) {
     }
     // 1. Single match within limits passes.
     let okTree = Node(false, [Node(true), Node(false, [Node(false)])])
-    let rOk = boundedFind(okTree, maxDepth: 4, maxNodes: 10, children: { $0.children }, matches: { $0.match })
+    let rOk = boundedFind(okTree, maxDepth: 4, maxNodes: 10, children: { ($0.children, $0.unreadable) }, matches: { $0.match })
     guard unique(rOk) else { FileHandle.standardError.write(Data("okTree failed".utf8)); exit(1) }
     // 2. Second match beyond maxDepth is flagged truncated and fails uniqueness.
     var deepChain = Node(true)
     for _ in 0..<5 { deepChain = Node(false, [deepChain]) }
     let depthTree = Node(false, [Node(true), deepChain])
-    let rDepth = boundedFind(depthTree, maxDepth: 3, maxNodes: 100, children: { $0.children }, matches: { $0.match })
+    let rDepth = boundedFind(depthTree, maxDepth: 3, maxNodes: 100, children: { ($0.children, $0.unreadable) }, matches: { $0.match })
     guard rDepth.truncated && rDepth.elements.count == 1 && !unique(rDepth) else {
         FileHandle.standardError.write(Data("depthTree failed".utf8)); exit(1)
     }
     // 3. Second match beyond maxNodes is flagged truncated and fails uniqueness.
     let wideTree = Node(false, [Node(true), Node(false), Node(false), Node(false), Node(true)])
-    let rNodes = boundedFind(wideTree, maxDepth: 10, maxNodes: 3, children: { $0.children }, matches: { $0.match })
+    let rNodes = boundedFind(wideTree, maxDepth: 10, maxNodes: 3, children: { ($0.children, $0.unreadable) }, matches: { $0.match })
     guard rNodes.truncated && rNodes.elements.count == 1 && !unique(rNodes) else {
         FileHandle.standardError.write(Data("nodesTree failed".utf8)); exit(1)
+    }
+    // 4. Unreadable subtree is flagged truncated and fails uniqueness.
+    let unreadableTree = Node(false, [Node(true), Node(false, [], unreadable: true)])
+    let rUnreadable = boundedFind(unreadableTree, maxDepth: 10, maxNodes: 100, children: { ($0.children, $0.unreadable) }, matches: { $0.match })
+    guard rUnreadable.truncated && !unique(rUnreadable) else {
+        FileHandle.standardError.write(Data("unreadableTree failed".utf8)); exit(1)
     }
     print("self-test ok")
     exit(0)
@@ -212,7 +235,7 @@ func wake() {
             if background { restoreFocus(); exit(75) }
             refuse("Keyboard in use. Check the draft.")
         }
-        guard focused(), text(field, "AXValue") == prompt, value(send, "AXEnabled") as? Bool == true else {
+        guard focused(), [prompt, prompt + "\n"].contains(text(field, "AXValue")), value(send, "AXEnabled") as? Bool == true else {
             clearOwnDraft()
             refuse("Claude composer changed. Check the draft.")
         }
@@ -225,10 +248,10 @@ func wake() {
         }
         for _ in 0..<15 {
             usleep(100_000)
+            if let remaining = value(field, "AXValue") as? String, ["", "\n"].contains(remaining) { return }
             guard app.isActive, let current = page(), CFEqual(current, target) else {
                 refuse("Claude focus changed after Return. Check the draft before retrying.")
             }
-            if let remaining = value(field, "AXValue") as? String, ["", "\n"].contains(remaining) { return }
         }
         clearOwnDraft()
         refuse("Claude did not submit the connection check. Check the Return key setting.")

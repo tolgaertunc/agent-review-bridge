@@ -219,12 +219,19 @@ function runs(cmd, shell) {
   if (IS_MAC) {
     if (readConfig().claudeDesktopAutomation !== "on") {
       ok(A, "Desktop automation", 'off in config.json (set "claudeDesktopAutomation": "on" to enable)');
+    } else if (!hasMacOs15Lockf()) {
+      warn(
+        A,
+        "Desktop automation",
+        "macOS 15 or newer is required (lockf fd support)",
+        "Upgrade to macOS 15+, or set claudeDesktopAutomation to 'off' and use reviewer='join'.",
+      );
     } else if (!process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN) {
       try {
         ok(
           A,
           "Desktop automation",
-          "Swift and Accessibility available for this process (the host app running the bridge, e.g. ChatGPT Desktop, must also have Accessibility in macOS System Settings), Claude " + await checkDesktop(),
+          "Swift and Accessibility available for this process (the host app running the bridge, e.g. ChatGPT Desktop, must also have Accessibility in macOS System Settings), Claude " + await checkDesktop({ compile: false }),
         );
       } catch (e) {
         warn(

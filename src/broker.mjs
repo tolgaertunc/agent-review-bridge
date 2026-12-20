@@ -278,16 +278,18 @@ export function listenerAlive(endpoint) {
 // Its whole text, or, should an app update change it a little (line endings,
 // spacing, a cut), its first line and the fixed agent-message line. Read
 // from the state alone, so hooks can tell too.
+function promptMatches(m, text) {
+  const norm = (s) => s.replace(/\s+/g, " ").trim();
+  const expected = inlineText(m).trim();
+  const head = expected.split("\n")[0];
+  // Pre-upgrade waiting notices lacked the leading ❗❗❗ prefix.
+  const heads = head.startsWith("❗❗❗ ") ? [head, head.replace(/^❗❗❗ /, "")] : [head];
+  return expected === text || (heads.some((h) => norm(text).startsWith(norm(h))) && text.includes(AGENT_LINE));
+}
+
 export function bridgePrompt(state, endpoint, prompt) {
   const text = String(prompt ?? "").trim();
-  const norm = (s) => s.replace(/\s+/g, " ").trim();
-  return (state?.messages ?? []).some(
-    (m) =>
-      m.dispatch &&
-      sameEndpoint(m.toEndpoint, endpoint) &&
-      Date.now() - m.ts < DAY &&
-      (inlineText(m).trim() === text || (norm(text).startsWith(norm(inlineText(m).split("\n")[0])) && text.includes(AGENT_LINE))),
-  );
+  return (state?.messages ?? []).some((m) => m.dispatch && sameEndpoint(m.toEndpoint, endpoint) && Date.now() - m.ts < DAY && promptMatches(m, text));
 }
 
 // Does a prompt queued for a Codex thread also wake ChatGPT Desktop? Only with
@@ -1348,25 +1350,32 @@ class BrokerState {
   }
 
   // ----------------------------------------------------- no answer coming
+  claudeRecoveryEligible(m, ignoreAttempt = false) {
+    const e = m.toEndpoint;
+    if (e?.app !== "claude" || m.readAt || m.wokenAt || m.dropped || m.settledAt || m.answeredAt || (!ignoreAttempt && m.desktopAttempt) || !SESSION.test(e.id)) return false;
+    if (!["review-request", "review-result", "message", "failed"].includes(m.kind) || advisorLeftover(this.s, m)) return false;
+    if (m.kind === "review-request" && !this.s.links[m.linkId]?.active) return false;
+    if (m.kind === "message" && m.linkId && !this.s.links[m.linkId]?.active) return false;
+    if (m.channel && !this.paired(m.fromEndpoint, e)) return false;
+    return true;
+  }
+
   // Includes replies and every-turn reviews, which have no foreground
   // reach check. Never start a turn for a settled or withdrawn request.
   recoverClaude(now) {
-    if (this.activatingClaude || now < this.nextClaudeAttempt) return;
+    if (this.activatingClaude || now < this.nextClaudeAttempt || !canCreateClaude()) return;
     for (const m of this.s.messages) {
+      if (now - m.ts < 5000 || !this.claudeRecoveryEligible(m)) continue;
       const e = m.toEndpoint;
-      if (e?.app !== "claude" || m.readAt || m.wokenAt || m.dropped || m.settledAt || m.answeredAt || m.desktopAttempt || !SESSION.test(e.id) || now - m.ts < 5000) continue;
-      if (!["review-request", "review-result", "message", "failed"].includes(m.kind) || advisorLeftover(this.s, m)) continue;
-      if (m.kind === "review-request" && !this.s.links[m.linkId]?.active) continue;
-      if (m.kind === "message" && m.linkId && !this.s.links[m.linkId]?.active) continue;
-      if (m.channel && !this.paired(m.fromEndpoint, e)) continue;
-      if (listenerAlive(e) || this.busy(e)) continue;
+      if (!this.s.reviewerChats?.[`claude:${e.id}`]) continue;
       if ((this.claudeCooldown?.get(autoKey(e)) ?? 0) > now) continue;
+      if (listenerAlive(e) || this.busy(e)) continue;
       const hostId = this.hostOf(e);
-      if (!hostId || !this.s.reviewerChats?.[`claude:${e.id}`] || !canCreateClaude()) continue;
+      if (!hostId) continue;
       const live = desktopProcess(e.id, hostId);
+      const batch = pendingFor(this.s, e).filter((item) => this.claudeRecoveryEligible(item));
+      if (!batch.includes(m)) continue;
       if (live?.ambiguous) {
-        const batch = pendingFor(this.s, e).filter((item) => !item.desktopAttempt);
-        if (!batch.includes(m)) continue;
         for (const item of batch) item.desktopAttempt = now;
         if (this.save() === true) {
           logEvent({ op: "claude-wake-failed", id: m.id, error: "Multiple live Claude Desktop processes match session." });
@@ -1382,10 +1391,8 @@ class BrokerState {
       }
       if (live ? live.status !== "idle" : readConfig().openClosedApps !== "always") continue;
       // One probe per pending batch, even across broker takeovers.
-      const batch = pendingFor(this.s, e).filter((item) => !item.desktopAttempt);
-      if (!batch.includes(m)) continue;
       this.activatingClaude = true;
-      const done = () => this.retired || !!listenerAlive(e) || !pendingFor(this.s, e).some((item) => batch.includes(item));
+      const done = () => this.retired || !!listenerAlive(e) || !pendingFor(this.s, e).some((item) => batch.includes(item) && this.claudeRecoveryEligible(item, true));
       // Do not rewrite state while the keyboard or locked screen prevents a wake.
       const claim = () => {
         if (done()) return false;
@@ -1692,7 +1699,8 @@ class BrokerState {
     }
     m.failure = { at: Date.now(), why };
     if (m.watch) m.watch.done = true;
-    this.retireWaiting(m.id, "failed", m.kind === "review-request" ? m.linkId : null);
+    if (m.kind === "review-request") this.retireLinkWaits(m.linkId, "failed");
+    else this.retireWaiting(m.id, "failed");
     if (!to) return;
     if (m.kind === "review-request" && link.group) {
       link.failWhy = why;
@@ -1906,15 +1914,12 @@ class BrokerState {
         Object.assign(l, { active: false, closedAt: Date.now() });
         delete l.turn;
         delete l.request;
-        this.dropWaitingNote(l.id);
         for (const m of this.s.messages)
-          if (m.linkId === l.id && ["review-request", "message"].includes(m.kind)) {
-            if (m.kind === "review-request") this.dropUndelivered(m, "auto mode turned off");
-            this.retireWaiting(m.id, "auto mode turned off", l.id);
-          }
+          if (m.linkId === l.id && m.kind === "review-request") this.dropUndelivered(m, "auto mode turned off");
+        this.retireLinkWaits(l.id, "auto mode turned off");
       }
       for (const m of this.s.messages)
-        if (m.kind === "message" && m.channel && (sameEndpoint(m.fromEndpoint, endpoint) || sameEndpoint(m.toEndpoint, endpoint)) && !this.paired(m.fromEndpoint, m.toEndpoint))
+        if (m.kind === "message" && (sameEndpoint(m.fromEndpoint, endpoint) || sameEndpoint(m.toEndpoint, endpoint)) && !this.openFor(m))
           this.retireWaiting(m.id, "auto mode turned off");
       return { on: false };
     }
@@ -1962,6 +1967,9 @@ class BrokerState {
     // paths named when turning it on start from their state at that moment
     for (const p of paths ?? []) entry.paths[p.path] ??= { approved: p.fp, base: p.head ?? null };
     this.s.auto = { ...(this.s.auto ?? {}), [key]: entry };
+    for (const m of this.s.messages)
+      if (m.kind === "message" && (sameEndpoint(m.fromEndpoint, endpoint) || sameEndpoint(m.toEndpoint, endpoint)) && !this.openFor(m))
+        this.retireWaiting(m.id, "reviewer changed");
     return autoView(entry);
   }
 
@@ -2500,8 +2508,9 @@ class BrokerState {
   everyTurnAnswer(link, endpoint, { decision, text, shouldFix, nits }) {
     Object.assign(link, { active: false, closedAt: Date.now(), decision });
     delete link.turn; // answered: it won't be sent again
-    // a note that the answer waited for an approval: not after the answer
-    this.dropWaitingNote(link.id);
+    // a note that the answer waited for an approval: not after the answer,
+    // and any side-message wait whose link/pairing is now closed
+    this.retireLinkWaits(link.id, "answered");
     // the next turn's review can go now (one is out at a time)
     setImmediate(() => this.runJobs());
     // the request that only bound the reviewer: its answer is only that
@@ -2720,12 +2729,9 @@ class BrokerState {
       if (l.active) {
         Object.assign(l, { active: false, closedAt: Date.now(), decision: "closed" });
         delete l.request;
-        this.dropWaitingNote(l.id);
         for (const m of this.s.messages)
-          if (m.linkId === l.id && ["review-request", "message"].includes(m.kind)) {
-            if (m.kind === "review-request") this.dropUndelivered(m, why);
-            this.retireWaiting(m.id, why, l.id);
-          }
+          if (m.linkId === l.id && m.kind === "review-request") this.dropUndelivered(m, why);
+        this.retireLinkWaits(l.id, why);
       }
     this.dropUnheard((w) => w.linkId === gid, why);
     if (this.s.links[gid]) Object.assign(this.s.links[gid], { groupDone: true, groupDecision: "closed" });
@@ -3017,15 +3023,12 @@ class BrokerState {
         }
         // what it closed is taken back: a request not handed to the reviewer
         // yet is never sent (one that was can't be; its answer is refused)
-        this.dropWaitingNote(l.id);
         for (const m of this.s.messages)
-          if (m.linkId === l.id && ["review-request", "message"].includes(m.kind)) {
-            if (m.kind === "review-request") {
-              this.dropUndelivered(m, "the review was closed");
-              this.dropUnheard((w) => w.about === m.id, "the review was closed");
-            }
-            this.retireWaiting(m.id, "the review was closed", l.id);
+          if (m.linkId === l.id && m.kind === "review-request") {
+            this.dropUndelivered(m, "the review was closed");
+            this.dropUnheard((w) => w.about === m.id, "the review was closed");
           }
+        this.retireLinkWaits(l.id, "the review was closed");
         // the reviewer left a turn's review: that turn goes back in line, as
         // it was (no try used up), for the reviewer auto mode gets next. The
         // working chat stopping its own review cancels it.
@@ -3071,7 +3074,7 @@ class BrokerState {
       }
     if (!linkId && endpoint)
       for (const m of this.s.messages)
-        if (m.kind === "message" && m.channel && (sameEndpoint(m.fromEndpoint, endpoint) || sameEndpoint(m.toEndpoint, endpoint)) && !this.paired(m.fromEndpoint, m.toEndpoint))
+        if (m.kind === "message" && (sameEndpoint(m.fromEndpoint, endpoint) || sameEndpoint(m.toEndpoint, endpoint)) && !this.openFor(m))
           this.retireWaiting(m.id, "the review was closed");
     for (const g of stopped) if (this.s.links[g]) Object.assign(this.s.links[g], { groupDone: true, groupDecision: "closed" });
     for (const g of groups) if (!stopped.has(g)) this.settleGroup(g);
@@ -3093,10 +3096,9 @@ class BrokerState {
   fromBridge(endpoint, prompt, at) {
     const text = prompt.trim();
     const pending = this.s.messages.filter((m) => m.dispatch && !m.promptMatched && sameEndpoint(m.toEndpoint, endpoint));
-    const norm = (s) => s.replace(/\s+/g, " ").trim();
     const m =
       pending.find((m) => inlineText(m).trim() === text) ??
-      pending.find((m) => norm(text).startsWith(norm(inlineText(m).split("\n")[0])) && text.includes(AGENT_LINE));
+      pending.find((m) => promptMatches(m, text));
     if (m) m.promptMatched = at ?? Date.now();
     return !!m;
   }
@@ -3162,10 +3164,12 @@ class BrokerState {
     if (link.everyTurn) return this.everyTurnAnswer(link, endpoint, { decision, text: text + from, shouldFix, nits });
     if (link.group) {
       Object.assign(link, { active: false, closedAt: Date.now(), decision });
+      this.retireLinkWaits(link.id, "answered");
       this.settleGroup(link.group);
       return { delivered: "group", text };
     }
     Object.assign(link, { active: false, closedAt: Date.now(), decision, rejections: rejectionsBefore(this.s.links, link) + (decision === "changes_requested" ? 1 : 0) });
+    this.retireLinkWaits(link.id, "answered");
     const { lastRound, softStop } = roundLimits(decision, link.round ?? 1, link.rejections);
     const short = decision === "approved" && this.rosterShort(link);
     if (decision === "approved" && !link.plan && !short) this.approvePaths(link);
@@ -3347,11 +3351,23 @@ class BrokerState {
     this.withdrawTries.set(m, tries + 1);
     import("./codex.mjs")
       .then(({ removeQueuedNotice }) => removeQueuedNotice(m.toEndpoint.id, m.dispatch.clientId, inlineText(m)))
-      .then(() => {
-        this.withdrawn.add(m);
-        if (!this.retired) {
-          m.withdrawnAt = Date.now();
-          this.save();
+      .then((status) => {
+        if (status === "not_found" && m.dispatch?.state !== "sent" && tries + 1 < 2) {
+          logEvent({ op: "withdraw-notice", id: m.id, status, retry: true });
+          if (!this.retired) {
+            const delay = Math.round((tries + 1) * 2000 * WATCH_SCALE);
+            setTimeout(() => !this.retired && this.dispatch(), Math.max(50, delay)).unref();
+          }
+          return;
+        }
+        logEvent({ op: "withdraw-notice", id: m.id, status: status ?? "unknown" });
+        if (status === "deleted" || status === "edited" || status === "ambiguous" || status === "not_found") {
+          this.withdrawn.add(m);
+          if (!this.retired) {
+            m.withdrawnAt = Date.now();
+            m.withdrawStatus = status;
+            this.save();
+          }
         }
       })
       .catch((e) => {
@@ -3362,6 +3378,15 @@ class BrokerState {
         }
       })
       .finally(() => { this.withdrawing.delete(m); });
+  }
+
+  retireLinkWaits(linkId, why) {
+    this.dropWaitingNote(linkId);
+    for (const m of this.s.messages) {
+      if (m.linkId !== linkId) continue;
+      if (m.kind === "review-request") this.retireWaiting(m.id, why, linkId);
+      else if (m.kind === "message" && !this.openFor(m)) this.retireWaiting(m.id, why);
+    }
   }
 
   retireWaiting(id, why, linkId = null) {
@@ -3499,7 +3524,11 @@ class BrokerState {
   op_reviewer_chat({ endpoint }) {
     if (!endpoint?.app || !endpoint?.id) throw new Error("this chat is unknown");
     this.s.reviewerChats = { ...(this.s.reviewerChats ?? {}), [`${endpoint.app}:${endpoint.id}`]: Date.now() };
-    if (endpoint.app === "claude") this.s.desktopListeners = { ...(this.s.desktopListeners ?? {}), [endpoint.id]: true };
+    if (endpoint.app === "claude") {
+      this.s.desktopListeners = { ...(this.s.desktopListeners ?? {}), [endpoint.id]: true };
+      const lkeys = Object.keys(this.s.desktopListeners);
+      if (lkeys.length > 500) delete this.s.desktopListeners[lkeys[0]];
+    }
     return { ok: true };
   }
 
@@ -3629,11 +3658,21 @@ class BrokerState {
   // while it still holds itself. A refusal is never for good (a record
   // Desktop hasn't finished writing can match later), so the server may
   // report it again. Nothing changed: nothing saved.
-  op_host({ endpoint, hostId, arm = false }) {
-    if (endpoint?.app !== "claude" || !HOST_ID.test(hostId ?? "")) throw new Error("not a Claude Desktop session id");
+  op_host({ endpoint, hostId, arm = false, disarm = false }) {
+    if (endpoint?.app !== "claude") throw new Error("not a Claude Desktop session id");
+    if (disarm) {
+      const inUse =
+        Object.values(this.s.links ?? {}).some((l) => l.active && onLink(l, endpoint)) ||
+        Object.values(this.s.auto ?? {}).some((e) => e?.on && reviewersOf(e).some((r) => sameEndpoint(r, endpoint)));
+      if (inUse || !this.s.desktopListeners?.[endpoint.id]) return { ok: true, [UNCHANGED]: true };
+      delete this.s.desktopListeners[endpoint.id];
+      return { ok: true };
+    }
+    if (!HOST_ID.test(hostId ?? "")) throw new Error("not a Claude Desktop session id");
     const verified = desktopHostOf(endpoint.id, hostId);
     const hosts = { ...(this.s.hosts ?? {}) };
     const listeners = { ...(this.s.desktopListeners ?? {}) };
+    const wasArmed = !!listeners[endpoint.id];
     let changed = false;
     if (verified) {
       if (hosts[endpoint.id] !== hostId) {
@@ -3654,12 +3693,16 @@ class BrokerState {
         changed = true;
       }
     }
-    if (!changed) return { ok: verified, [UNCHANGED]: true };
+    const newlyArmed = verified && arm && !wasArmed;
+    const out = { ok: verified, ...(newlyArmed && { newlyArmed: true }) };
+    if (!changed) return { ...out, [UNCHANGED]: true };
     this.s.hosts = hosts;
     this.s.desktopListeners = listeners;
     const keys = Object.keys(this.s.hosts);
     if (keys.length > 500) delete this.s.hosts[keys[0]];
-    return { ok: verified };
+    const lkeys = Object.keys(this.s.desktopListeners);
+    if (lkeys.length > 500) delete this.s.desktopListeners[lkeys[0]];
+    return out;
   }
 
   // The kept Desktop id of a Claude chat, checked again with Desktop's record

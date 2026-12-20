@@ -87,6 +87,12 @@ const good = { openClosedApps: "always", autoReviews: "every-turn", geminiWebSea
 assert.deepEqual(Object.keys(good), Object.keys(SETTINGS), "all of them");
 const fine = put(good);
 assert.equal(fine.get("Settings", "config.json").detail, cfgFile);
+if (process.platform === "darwin") {
+  assert.ok(!fs.existsSync(path.join(env.AGENT_REVIEW_BRIDGE_DIR, "bin")), "doctor stays read-only and does not compile wakeBinary");
+  const oldMac = doctor({ AGENT_REVIEW_BRIDGE_TEST_DARWIN_MAJOR: "23" }).get("Claude Code", "Desktop automation");
+  assert.equal(oldMac.status, "warn");
+  assert.match(oldMac.detail, /macOS 15/);
+}
 for (const [n, row] of Object.entries(settings(fine))) {
   assert.equal(row.status, "ok", n);
   assert.ok(row.detail.startsWith(`${good[n] || "off"} (`) && !/undefined/.test(row.detail), `${n}: ${row.detail}`);

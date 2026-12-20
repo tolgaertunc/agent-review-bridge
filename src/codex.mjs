@@ -736,21 +736,30 @@ export function listQueue(threadId, opts) {
 
 // A queued approval notice can outlive the approval itself. Never touch a
 // different submission or a notice the user has edited in the queue.
+// Returns "deleted" | "not_found" | "ambiguous" | "edited".
 export async function removeNoticeOn(s, threadId, clientId, prompt) {
-  if (!clientId || !prompt) return;
-  const { data } = (await s.rpc("thread/queue/list", { threadId })) ?? {};
-  if (!Array.isArray(data)) return;
-  const matches = data.filter((q) => q.clientUserMessageId === clientId);
-  if (matches.length !== 1) return;
+  if (!clientId || !prompt) return "not_found";
+  const matches = [];
+  let cursor = null;
+  for (let page = 0; page < 10; page++) {
+    const res = (await s.rpc("thread/queue/list", { threadId, ...(cursor && { cursor }) })) ?? {};
+    if (!Array.isArray(res.data)) throw new Error("unexpected thread/queue/list response");
+    for (const q of res.data) if (q.clientUserMessageId === clientId) matches.push(q);
+    if (!res.nextCursor || res.nextCursor === cursor) break;
+    cursor = res.nextCursor;
+  }
+  if (matches.length === 0) return "not_found";
+  if (matches.length > 1) return "ambiguous";
   const [{ id, input }] = matches;
-  if (!id || input?.length !== 1 || input[0].type !== "text" || input[0].text !== prompt || input[0].text_elements?.length) return;
+  if (!id || input?.length !== 1 || input[0].type !== "text" || input[0].text !== prompt || input[0].text_elements?.length) return "edited";
   await s.rpc("thread/queue/delete", { threadId, queuedSubmissionId: id });
+  return "deleted";
 }
 
 export async function removeQueuedNotice(threadId, clientId, prompt) {
   const f = fake();
   if (f) {
-    if (!f.withdraw) return;
+    if (!f.withdraw) return "deleted";
     const logFile = path.join(dataDir(), "fake-withdraw.jsonl");
     const countFile = path.join(dataDir(), "fake-withdraw-fails-" + clientId);
     const failCount = Number(f.withdrawFailFirst ?? 0);
@@ -765,8 +774,9 @@ export async function removeQueuedNotice(threadId, clientId, prompt) {
       fs.appendFileSync(logFile, JSON.stringify({ threadId, clientId, ok: false, try: failed + 1 }) + "\n");
       throw new Error("fake withdraw failure");
     }
-    fs.appendFileSync(logFile, JSON.stringify({ threadId, clientId, ok: true, prompt }) + "\n");
-    return;
+    const status = f.withdrawStatus ?? "deleted";
+    fs.appendFileSync(logFile, JSON.stringify({ threadId, clientId, ok: true, status, prompt }) + "\n");
+    return status;
   }
   return withServer((s) => removeNoticeOn(s, threadId, clientId, prompt), { deadlineMs: 5000 });
 }

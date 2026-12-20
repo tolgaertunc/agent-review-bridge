@@ -213,9 +213,7 @@ const create = (s, args) => createThreadOn(s, { name: "x", seed: "y", permission
   console.log("codex 14 probe script: an unknown or missing --sandbox or --approvals stops it before anything is asked");
 }
 
-console.log("codex: all passed");
-
-// An answer can arrive before Desktop consumes its permission notice.
+// 15 An answer can arrive before Desktop consumes its permission notice.
 {
   const { removeNoticeOn } = await import("../src/codex.mjs");
   const { inlineText } = await import("../src/review-messages.mjs");
@@ -223,15 +221,33 @@ console.log("codex: all passed");
   assert.match(prompt, /^❗❗❗ /);
   const notice = { id: "q1", clientUserMessageId: "c1", input: [{ type: "text", text: prompt }] };
   const other = { ...notice, id: "q2", clientUserMessageId: "other" };
-  let data;
+  let pages = [];
   const deleted = [];
   const s = { async rpc(method, params) {
     assert.equal(params.threadId, "t");
-    if (method === "thread/queue/list") return { data };
+    if (method === "thread/queue/list") return pages.shift();
     assert.equal(method, "thread/queue/delete");
     deleted.push(params.queuedSubmissionId);
   } };
-  for (data of [undefined, null, [], [other], [notice, notice], [{ ...notice, input: [{ type: "text", text: "edited" }] }], [notice, other]])
-    await removeNoticeOn(s, "t", "c1", prompt);
-  assert.deepEqual(deleted, ["q1"]);
+  for (const bad of [{ data: undefined }, { data: null }, null]) {
+    pages = [bad];
+    await assert.rejects(removeNoticeOn(s, "t", "c1", prompt), /unexpected thread\/queue\/list response/);
+  }
+  pages = [{ data: [] }];
+  assert.equal(await removeNoticeOn(s, "t", "c1", prompt), "not_found");
+  pages = [{ data: [other] }];
+  assert.equal(await removeNoticeOn(s, "t", "c1", prompt), "not_found");
+  pages = [{ data: [notice, notice] }];
+  assert.equal(await removeNoticeOn(s, "t", "c1", prompt), "ambiguous");
+  pages = [{ data: [{ ...notice, input: [{ type: "text", text: "edited" }] }] }];
+  assert.equal(await removeNoticeOn(s, "t", "c1", prompt), "edited");
+  pages = [{ data: [notice, other] }];
+  assert.equal(await removeNoticeOn(s, "t", "c1", prompt), "deleted");
+  // Multi-page pagination via nextCursor finds and removes the notice on page 2.
+  pages = [{ data: [other], nextCursor: "p2" }, { data: [notice] }];
+  assert.equal(await removeNoticeOn(s, "t", "c1", prompt), "deleted");
+  assert.deepEqual(deleted, ["q1", "q1"]);
+  console.log("codex 15 queued permission notice removal: distinct statuses, malformed queue rejected, pagination handled");
 }
+
+console.log("codex: all passed");

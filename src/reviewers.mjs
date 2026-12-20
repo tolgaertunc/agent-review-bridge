@@ -2,7 +2,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { withActivationLock, activateClaude, canCreateClaude, claudeAutomationEnabled, claudeSessionExists, desktopChat, seedDirectory, seedClaude, SESSION } from "./claude-desktop.mjs";
+import { withActivationLock, activateClaude, canCreateClaude, claudeAutomationEnabled, claudeSessionExists, desktopChat, hasMacOs15Lockf, seedDirectory, seedClaude, SESSION } from "./claude-desktop.mjs";
 import { call } from "./broker.mjs";
 import { HEADLESS, headlessBin, pickModel } from "./headless.mjs";
 import { chatReviewers, namedEndpoint } from "./client-capabilities.mjs";
@@ -10,8 +10,8 @@ import { CHAT_ID } from "./antigravity.mjs";
 import { askForChat } from "./appchats.mjs";
 import { remember } from "./made.mjs";
 import { codexPermissions } from "./config.mjs";
-import { antigravityPlugin, dataDir } from "./platform.mjs";
-import { sleep } from "./common.mjs";
+import { IS_MAC, antigravityPlugin, dataDir } from "./platform.mjs";
+import { sameEndpoint, sleep } from "./common.mjs";
 import { readJson } from "./files.mjs";
 
 export const NO_PLUGIN =
@@ -111,10 +111,43 @@ function prunePendingClaude() {
   }
 }
 
+export function claudeCreationRefusal() {
+  if (canCreateClaude()) return null;
+  if (!IS_MAC) return "Creating a visible Claude reviewer requires Claude Desktop, Claude Code and Swift on macOS. Use reviewer='join' elsewhere.";
+  if (!claudeAutomationEnabled())
+    return 'Creating a visible Claude Desktop reviewer is off by default. Set "claudeDesktopAutomation": "on" in config.json to enable macOS automation, or use reviewer=\'join\' to pair manually.';
+  if (!hasMacOs15Lockf()) return "Creating a visible Claude reviewer requires macOS 15 or newer (lockf fd support). Use reviewer='join' on older macOS.";
+  return "Creating a visible Claude reviewer requires Claude Desktop, Claude Code and Swift on macOS. Use reviewer='join' elsewhere.";
+}
+
+export async function verifyDesktopHosts(named) {
+  for (const x of named) {
+    if (x.made?.app !== "claude" || !x.hostId) continue;
+    if (!(await call("host", { endpoint: x.made, hostId: x.hostId, arm: false })).ok) return { refused: "No matching local Claude Desktop chat." };
+  }
+  return {};
+}
+
+export async function armDesktopChats(named, newlyArmed = []) {
+  for (const x of named) {
+    if (x.made?.app !== "claude" || !x.hostId) continue;
+    const r = await call("host", { endpoint: x.made, hostId: x.hostId, arm: true });
+    if (!r.ok) return { refused: "No matching local Claude Desktop chat." };
+    if (r.newlyArmed && !newlyArmed.some((e) => sameEndpoint(e, x.made))) newlyArmed.push(x.made);
+  }
+  return {};
+}
+
+export async function disarmDesktopChats(endpoints) {
+  for (const endpoint of endpoints) await call("host", { endpoint, disarm: true }).catch(() => {});
+}
+
 async function provisionClaude(options, owner, slot) {
   const hash = crypto.createHash("sha256").update(JSON.stringify([owner.app, owner.id, slot, { ...options, allowOpen: undefined }])).digest("hex");
   const pending = path.join(dataDir(), "pending-claude-" + hash);
   return withActivationLock(async () => {
+    const whyNoCreate = claudeCreationRefusal();
+    if (whyNoCreate) return { refused: whyNoCreate };
     prunePendingClaude();
     let endpoint;
     let interrupted = false;
@@ -144,8 +177,7 @@ async function provisionClaude(options, owner, slot) {
       const host = desktopChat(endpoint.id);
       const hostId = await activateClaude(endpoint.id, host, async () => (await call("reach", { endpoint })).listening, { importing: !host, allowOpen: options.allowOpen });
       if (!(await call("host", { endpoint, hostId, arm: true })).ok) throw new Error("Claude Desktop did not confirm its session.");
-      fs.rmSync(pending, { force: true });
-      return { endpoint };
+      return { endpoint, commit: () => fs.rmSync(pending, { force: true }) };
     } catch (e) {
       if (e.notOpened && interrupted && !claudeSessionExists(endpoint.id)) {
         fs.rmSync(pending, { force: true });
@@ -189,14 +221,10 @@ export async function makeNamed(named) {
         if (!SESSION.test(endpoint?.id)) return { refused: "Use the Claude Code session UUID as thread_id." };
         if (x.model || x.effort) return { refused: "An existing Claude chat keeps its own model and effort." };
         const hostId = desktopChat(endpoint.id);
-        if (!hostId || !(await call("host", { endpoint, hostId, arm: true })).ok) return { refused: "No matching local Claude Desktop chat." };
+        if (!hostId) return { refused: "No matching local Claude Desktop chat." };
         x.made = endpoint;
+        x.hostId = hostId;
       } else {
-        if (!canCreateClaude()) {
-          if (!claudeAutomationEnabled())
-            return { refused: 'Creating a visible Claude Desktop reviewer is off by default. Set "claudeDesktopAutomation": "on" in config.json to enable macOS automation, or use reviewer=\'join\' to pair manually.' };
-          return { refused: "Creating a visible Claude reviewer requires Claude Desktop, Claude Code and Swift on macOS. Use reviewer='join' elsewhere." };
-        }
         if (x.model != null && !/^[a-z0-9][a-z0-9._-]{0,127}$/i.test(x.model)) return { refused: "Use a Claude model id or alias." };
         const choice = HEADLESS["claude-code"].pick(x);
         if (choice.refused) return choice;
