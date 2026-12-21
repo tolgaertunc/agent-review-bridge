@@ -192,20 +192,29 @@ func wake() {
     if previous != app { restore = previous }
     app.activate()
     defer { restoreFocus() }
-    for _ in 0..<30 {
+    // Ends on its own before the bridge's time limit, so focus is given back.
+    let until = Date().addingTimeInterval(8)
+    while Date() < until {
         usleep(150_000)
         checkSession()
         guard app.isActive, let target = page() else { continue }
         // Fail closed for an unknown translation, truncated traversal, or ambiguous composer.
         let foundFields = find(target, "AXTextArea")
-        let foundButtons = find(target, "AXButton")
-        if foundFields.truncated || foundButtons.truncated {
+        // Desktop shows its voice button in Send's place while the composer is
+        // empty: no Send counts as a disabled one. Unknown (nil): cut short or two.
+        func sendEnabled() -> Bool? {
+            let found = find(target, "AXButton")
+            let sends = found.elements.filter { sendLabels.contains(label($0)) }
+            guard !found.truncated, sends.count <= 1 else { return nil }
+            guard let send = sends.first else { return false }
+            return value(send, "AXEnabled") as? Bool
+        }
+        if foundFields.truncated {
             refuse("Claude UI tree exceeded traversal limit; refusing to act on an incomplete view.")
         }
         let fields = foundFields.elements.filter { promptLabels.contains(label($0)) }
-        let buttons = foundButtons.elements.filter { sendLabels.contains(label($0)) }
-        guard fields.count == 1, buttons.count == 1, let field = fields.first, let send = buttons.first else { continue }
-        guard let draft = value(field, "AXValue") as? String, let enabled = value(send, "AXEnabled") as? Bool else { continue }
+        guard fields.count == 1, let field = fields.first else { continue }
+        guard let draft = value(field, "AXValue") as? String, let enabled = sendEnabled() else { continue }
         guard ["", "\n"].contains(draft), !enabled else {
             // Retrying here would repeatedly take focus while the draft remains.
             refuse("Claude has a draft or attachment. Nothing sent.")
@@ -218,7 +227,7 @@ func wake() {
             return CFEqual(focus, field)
         }
         if background { deferIfTyping() }
-        guard focused(), value(field, "AXValue") as? String == draft, value(send, "AXEnabled") as? Bool == false,
+        guard focused(), value(field, "AXValue") as? String == draft, sendEnabled() == false,
               AXUIElementSetAttributeValue(field, "AXValue" as CFString, prompt as CFString) == .success else { refuse("Claude focus changed.") }
         usleep(300_000)
         func clearOwnDraft() {
@@ -235,7 +244,7 @@ func wake() {
             if background { restoreFocus(); exit(75) }
             refuse("Keyboard in use. Check the draft.")
         }
-        guard focused(), [prompt, prompt + "\n"].contains(text(field, "AXValue")), value(send, "AXEnabled") as? Bool == true else {
+        guard focused(), [prompt, prompt + "\n"].contains(text(field, "AXValue")), sendEnabled() == true else {
             clearOwnDraft()
             refuse("Claude composer changed. Check the draft.")
         }

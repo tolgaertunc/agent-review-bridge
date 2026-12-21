@@ -23,7 +23,10 @@ child.execFileSync = (bin, args, opts) => {
     const sessionId = url.searchParams.get("session");
     const hostSessionId = "local_" + crypto.randomUUID();
     write(file("desktop", "account", "org", hostSessionId + ".json"), { sessionId: hostSessionId, cliSessionId: sessionId });
-    write(record, { pid: process.pid, entrypoint: "claude-desktop", sessionId, hostSessionId, status: "idle" });
+    write(file("shown"), { sessionId, hostSessionId });
+    // a spare until its first turn, with no status yet, as Desktop keeps it;
+    // none at all while it runs as many as it wants to
+    if (!fs.existsSync(file("at-cap"))) write(record, { pid: process.pid, entrypoint: "claude-desktop", sessionId, hostSessionId, spare: true });
     fs.rmSync(file("closed"), { force: true });
   }
 };
@@ -46,6 +49,7 @@ child.execFile[promisify.custom] = async (bin, args, opts) => {
   if (bin === "fixture-claude") {
     log("seed");
     assert.ok(args.includes("--safe-mode"));
+    assert.equal(args.at(-2), "--", "--tools must not take the prompt as a tool");
     if (fs.existsSync(file("timeout"))) throw Object.assign(new Error("timeout"), { killed: true });
     if (fs.existsSync(file("fail-seed-match"))) {
       const target = fs.readFileSync(file("fail-seed-match"), "utf8").trim();
@@ -67,13 +71,14 @@ child.execFile[promisify.custom] = async (bin, args, opts) => {
     }
     return { stdout: "running" };
   }
-  const { sessionId, hostSessionId } = JSON.parse(fs.readFileSync(record));
+  const { sessionId, hostSessionId } = JSON.parse(fs.readFileSync(file("shown")));
   assert.equal(action, hostSessionId);
   assert.match(prompt, /^Agent review bridge connection check /);
   if (fs.existsSync(file("reject-draft"))) {
     log("draft-" + mode);
     throw new Error("draft present");
   }
+  write(record, { pid: process.pid, entrypoint: "claude-desktop", sessionId, hostSessionId, status: "idle" });
   write(file("listeners", "claude-" + sessionId + ".json"), { pid: process.pid, beat: Date.now(), hostId: action });
   log(mode);
   return { stdout: "" };

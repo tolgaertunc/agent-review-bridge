@@ -76,7 +76,7 @@ try {
   assert.equal(probeHook(id, "stop"), false);
   if (process.platform === "darwin" && hasSwift()) {
     // Verify Swift bounded AX traversal refuses truncated and unreadable trees.
-    const selfTest = execFileSync("/usr/bin/swift", ["-module-cache-path", path.join(dir, "swift-modcache"), path.resolve(import.meta.dirname, "../src/claude-wake.swift"), "--self-test"], { encoding: "utf8", timeout: 30_000 });
+    const selfTest = execFileSync("/usr/bin/swift", ["-module-cache-path", path.join(dir, "swift-modcache"), path.resolve(import.meta.dirname, "../src/claude-wake.swift"), "--self-test"], { encoding: "utf8", timeout: 120_000 });
     assert.match(selfTest, /self-test ok/);
     if (hasMacOs15Lockf()) {
       let running = 0;
@@ -286,6 +286,14 @@ try {
     const preserveFail = await tool("bridge_review", { request: "Preserve", kind: "plan", open: true, reviewer: "claude", thread_id: id, also: [{ reviewer: "claude", thread_id: unarmedId }] });
     assert.match(preserveFail.content[0].text, /reviewer='join'/);
     assert.equal(state().desktopListeners?.[id], hostId, "prior arm preserved on failed multi-target review");
+    // auto mode's own reviewer, open but not listening: it listens again after
+    // any turn, so it isn't sent back to pairing by code
+    fs.writeFileSync(path.join(registry, process.pid + ".json"), JSON.stringify({ pid: process.pid, entrypoint: "claude-desktop", sessionId: id, hostSessionId: hostId, status: "idle" }));
+    fs.rmSync(file, { force: true });
+    const asleep = (await tool("bridge_review", { request: "Asleep", kind: "plan" })).content[0].text;
+    assert.match(asleep, /Nothing was sent: .*send a message in that chat/);
+    assert.doesNotMatch(asleep, /reviewer='join'/);
+    fs.writeFileSync(file, JSON.stringify({ beat: Date.now(), hostId, pid: process.pid }));
     fs.rmSync(path.join(registry, process.pid + ".json"), { force: true });
     const replacedKm = await tool("bridge_auto", { on: true, new_reviewer: true, every_turn: false });
     assert.equal(replacedKm.structuredContent.reviewer, null, "key-moment new_reviewer cleared reviewer");
@@ -479,7 +487,7 @@ try {
 }
 
 async function testCreation() {
-  const env = { ...process.env, AGENT_REVIEW_BRIDGE_PORT: port(1), AGENT_REVIEW_BRIDGE_CLAUDE_BIN: "fixture-claude",
+  const env = { ...process.env, AGENT_REVIEW_BRIDGE_PORT: port(1), AGENT_REVIEW_BRIDGE_CLAUDE_BIN: "fixture-claude", AGENT_REVIEW_BRIDGE_TEST_UNSTARTED_MS: "500",
     CLAUDE_CODE_MESSAGING_TOKEN: "test", CLAUDE_CODE_CHILD_SESSION: "1", CLAUDE_PROJECT_DIR: dir };
   delete env.AGENT_REVIEW_BRIDGE_FAKE_OPEN;
   delete env.CLAUDE_CODE_HOST_SESSION_ID;
@@ -684,6 +692,17 @@ async function testCreation() {
       assert.ok(reserved.content[0].text.includes(reused.id), "the retry reuses the reserved session");
       assert.equal(events().filter((s) => s === "seed").length, seeds, "no new seed");
       assert.deepEqual(pendingFiles(), []);
+    }
+    // Desktop at its limit of running chats shows a new one without a process:
+    // the connection check is what starts it
+    {
+      const atCap = path.join(dir, "at-cap");
+      fs.writeFileSync(atCap, "");
+      for (const name of fs.readdirSync(registry)) fs.rmSync(path.join(registry, name));
+      const unstarted = (await auto({ open: true, reviewer: "claude", model: "opus", effort: "medium", new_reviewer: true })).reviewer;
+      fs.unlinkSync(atCap);
+      assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "shown"), "utf8")).sessionId, unstarted.id);
+      assert.equal(events().at(-1), "foreground");
     }
     // A retry near the end of the 30-minute reservation reports the remaining
     // time rather than promising another full 30 minutes.

@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { IS_MAC, dataDir, claudeConfigDir, claudeDesktopSessionsDir, claudeSessionUrl, commandOf, desktopHostOf, findClaudeCli, openUrl } from "./platform.mjs";
 import { readConfig } from "./config.mjs";
 import { runEnv, CLAUDE_USER_ENV, historyOff, jsonLines } from "./headless.mjs";
-import { EVERY_TURN_BRIEF, REVIEWER_BRIEF, errText, sleep } from "./common.mjs";
+import { EVERY_TURN_BRIEF, REVIEWER_BRIEF, errText, sleep, testNumber } from "./common.mjs";
 import { listed, readJson } from "./files.mjs";
 
 const run = promisify(execFile);
@@ -124,6 +124,8 @@ export function desktopProcess(id, hostId, preferredPid) {
 }
 
 export const activeTurn = (rec) => rec?.status === "busy" && !rec.spare;
+// (a spare has no status until its first turn: seen in Claude Code 2.1.354)
+export const idleChat = (rec) => rec?.status === "idle" || (!!rec?.spare && rec.status === undefined);
 
 let compiledHelper = null;
 function writableOnlyByUs(stat) {
@@ -192,7 +194,7 @@ async function composer(args, { compile = true } = {}) {
     return (await (bin ? run(bin, args, { timeout: 15_000 }) : run("/usr/bin/swift", [helper, ...args], { timeout: 15_000 }))).stdout.trim();
   } catch (e) {
     if (e.code === 75) throw Object.assign(new Error(e.stderr?.trim() || "Keyboard in use."), { deferred: true });
-    throw new Error((e.stderr || e.message).slice(0, 250) + " " + manual);
+    throw new Error((e.stderr || (e.killed ? "The Claude Desktop check timed out." : e.message)).slice(0, 250) + " " + manual);
   }
 }
 
@@ -213,11 +215,14 @@ export async function seedClaude({ model, effort, name, everyTurn, cwd, allowOpe
   const args = ["-p", "--output-format", "json", "--session-id", id, "--name", name,
     "--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--tools", "",
     ...(model ? ["--model", model] : []), ...(effort ? ["--effort", effort] : []),
+    "--", // --tools takes every value up to the next flag, the prompt too
     (everyTurn ? EVERY_TURN_BRIEF : REVIEWER_BRIEF) + "\nNo request yet. Reply only READY."];
   const env = runEnv({ drop: ["CLAUDECODE", "CLAUDE_CODE_", "CLAUDE_PROJECT_DIR"], keep: CLAUDE_USER_ENV });
   const [bin, argv] = commandOf(findClaudeCli(), args);
   reserve(id);
-  const result = await run(bin, argv, { cwd, env, timeout: 45_000 }).catch((e) => e);
+  const seeding = run(bin, argv, { cwd, env, timeout: 45_000 });
+  seeding.child?.stdin.end(); // the CLI waits 3 s for input on an open pipe
+  const result = await seeding.catch((e) => e);
   const seed = jsonLines(result.stdout || "").findLast((e) => e?.type === "result");
   if (result.code || seed?.is_error || seed?.session_id !== id) {
     const why = result.killed ? "timed out" : (seed?.is_error && seed.result) || result.stderr || result.code || "unconfirmed session";
@@ -312,6 +317,11 @@ async function activate(id, hostId, ready, { importing, background, coldLaunch }
     openUrl(claudeSessionUrl(hostId));
   }
   const until = Date.now() + (coldLaunch ? 30_000 : 15_000);
+  // With many chats open Desktop shows this one without starting its process;
+  // the first prompt does. The helper checks the page and composer itself.
+  // (an import's record is written once Desktop is up: no longer wait then)
+  const unstartedAfter = coldLaunch && !importing ? 20_000 : testNumber("UNSTARTED_MS", 3_000);
+  let shownAt;
   let live;
   while (Date.now() < until) {
     stillOn();
@@ -319,8 +329,13 @@ async function activate(id, hostId, ready, { importing, background, coldLaunch }
     if (hostId && desktopHostOf(id, hostId)) {
       const rec = desktopProcess(id, hostId);
       if (rec?.ambiguous) throw new Error("Multiple live Claude Desktop processes match session " + id + ". Close duplicate Claude Desktop instances.");
-      if (rec?.status === "idle" || activeTurn(rec)) {
+      if (idleChat(rec) || activeTurn(rec)) {
         live = rec;
+        break;
+      }
+      shownAt ??= Date.now();
+      if (!rec && Date.now() - shownAt >= unstartedAfter) {
+        live = { status: "idle" };
         break;
       }
     }
@@ -328,7 +343,7 @@ async function activate(id, hostId, ready, { importing, background, coldLaunch }
   }
   if (!live) throw Object.assign(new Error("Claude Desktop did not open session " + id), { notOpened: true });
   if (await ready()) return hostId;
-  if (live.status === "idle") {
+  if (idleChat(live)) {
     stillOn();
     if (!desktopHostOf(id, hostId)) throw new Error("Claude Desktop session changed.");
     const pendingProbe = readJson(marker(id));

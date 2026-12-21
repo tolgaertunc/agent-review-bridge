@@ -191,9 +191,12 @@ async function reach(target, { open, remember, gate, onArm, queue }) {
       queue.push(target);
       return null;
     }
+    // (onArm: a chat this call names, not one already paired, which listens
+    // again after any turn)
     return text(
       `Nothing was sent: ${what} is already open in Claude Desktop without an active bridge listener, and automatic UI activation isn't enabled. ` +
-        "Use reviewer='join' to pair it by code (or enable \"claudeDesktopAutomation\": \"on\" in config.json on macOS 15+).",
+        (onArm ? "Use reviewer='join' to pair it by code" : "Ask the user to send a message in that chat (it listens again once that turn ends), then try again") +
+        " (or enable \"claudeDesktopAutomation\": \"on\" in config.json on macOS 15+).",
     );
   }
   if (desktop && !r.created && !open)

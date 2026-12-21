@@ -19,7 +19,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { activateClaude, canCreateClaude, desktopProcess, SESSION } from "./claude-desktop.mjs";
+import { activateClaude, canCreateClaude, desktopProcess, idleChat, SESSION } from "./claude-desktop.mjs";
 import { openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf, pidAlive, bridgePort } from "./platform.mjs";
 import { claudeTurnPaths, autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { chatHost, namedEndpoint, CLAUDE_WHERE } from "./client-capabilities.mjs";
@@ -1444,7 +1444,7 @@ class BrokerState {
         }
         continue;
       }
-      if (live ? live.status !== "idle" : readConfig().openClosedApps !== "always") continue;
+      if (live ? !idleChat(live) : readConfig().openClosedApps !== "always") continue;
       // One probe per pending batch, even across broker takeovers.
       this.activatingClaude = true;
       const done = () => this.retired || !!listenerAlive(e) || !pendingFor(this.s, e).some((item) => batch.includes(item) && this.claudeRecoveryEligible(item, true));
