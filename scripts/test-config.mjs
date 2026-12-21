@@ -19,6 +19,7 @@ try {
   // 1 no file: the defaults, and nothing to report
   let c = readConfig();
   assert.equal(c.openClosedApps, "ask");
+  assert.equal(c.claudeDesktopAutomation, "off");
   assert.equal(c.error, undefined);
   console.log("1 no config.json: the defaults, no error");
 
@@ -93,10 +94,13 @@ try {
   // 2e values the settings don't take are named, next to the default used
   // instead (codexWake's is in the error); valid ones, and a file's own
   // "invalid" or "errorKind" key, aren't
-  put(JSON.stringify({ openClosedApps: "sometimes", geminiWebSearch: false, codexWake: "auto", codexSandbox: null, readChatsInReviewers: true, autoReviews: "every-turn", another: 1 }));
+  put(JSON.stringify({ openClosedApps: "sometimes", geminiWebSearch: false, codexWake: "auto", codexSandbox: null, readChatsInReviewers: true, autoReviews: "every-turn", claudeDesktopAutomation: "yes", another: 1 }));
   c = readConfig();
-  assert.deepEqual(c.invalid, { openClosedApps: "sometimes", codexSandbox: null, readChatsInReviewers: true });
-  assert.deepEqual([c.openClosedApps, c.geminiWebSearch, c.codexSandbox, c.readChatsInReviewers, c.autoReviews, c.another], ["ask", "off", "read-only", undefined, "every-turn", 1]);
+  assert.deepEqual(c.invalid, { openClosedApps: "sometimes", codexSandbox: null, readChatsInReviewers: true, claudeDesktopAutomation: "yes" });
+  assert.deepEqual([c.openClosedApps, c.geminiWebSearch, c.codexSandbox, c.readChatsInReviewers, c.autoReviews, c.claudeDesktopAutomation, c.another], ["ask", "off", "read-only", undefined, "every-turn", "off", 1]);
+  put(JSON.stringify({ claudeDesktopAutomation: "on" }));
+  assert.equal(readConfig().claudeDesktopAutomation, "on");
+  assert.equal(readConfig().invalid, undefined);
   put(JSON.stringify({ openClosedApps: "always", invalid: { codexSandbox: 1 }, errorKind: "json" }));
   assert.deepEqual([readConfig().invalid, readConfig().errorKind], [undefined, undefined]);
   console.log("2e values the settings don't take are named");

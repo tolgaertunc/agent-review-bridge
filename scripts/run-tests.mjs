@@ -46,6 +46,7 @@ const SUITES = {
     ["test-failure-6.mjs", 28],
     ["test-failure-4.mjs", 27],
     ["test-config.mjs", 22],
+    ["test-claude-desktop.mjs", 20],
     ["test-install.mjs", 18],
   ],
 };

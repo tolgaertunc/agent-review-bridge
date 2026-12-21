@@ -31,6 +31,7 @@ const env = {
   AGENT_REVIEW_BRIDGE_TEST_DEFAULT_DIR: path.join(root, "default-data"),
   // the Store apps' private copies of AppData: never the user's own
   AGENT_REVIEW_BRIDGE_TEST_PACKAGES_DIR: path.join(root, "packages"),
+  AGENT_REVIEW_BRIDGE_FAKE_OPEN: "1",
 };
 for (const d of [env.CLAUDE_CONFIG_DIR, env.CODEX_HOME]) fs.mkdirSync(d);
 fs.writeFileSync(path.join(env.CODEX_HOME, "config.toml"), 'model = "x"\n');
@@ -56,6 +57,10 @@ assert.equal(d.get("Claude Code", "Stop hook (stop)").status, "fail");
 assert.equal(d.get("ChatGPT Desktop", "MCP server").status, "fail");
 assert.equal(d.get("Broker", "owner").status, "warn");
 assert.match(d.get("Rules", "rules file").detail, /^none/, "no rules file: reported, not a problem");
+if (process.platform === "darwin") {
+  assert.equal(d.get("Claude Code", "Desktop automation").status, "ok");
+  assert.match(d.get("Claude Code", "Desktop automation").detail, /off in config\.json/);
+}
 // no config.json: each setting's default, nothing to fix
 assert.match(d.get("Settings", "config.json").detail, /^none, so the defaults are used/);
 const settings = (d) => Object.fromEntries(Object.keys(SETTINGS).map((n) => [n, d.get("Settings", n)]));
@@ -78,10 +83,16 @@ assert.match(broken.get("Settings", "config.json").fix, /Fix the file's JSON/);
 assert.ok(Object.values(settings(broken)).every((row) => !row), "no setting listed");
 // valid values: each said, with nothing to fix (false is geminiWebSearch's off)
 const put = (cfg) => (fs.writeFileSync(cfgFile, JSON.stringify(cfg)), doctor());
-const good = { openClosedApps: "always", autoReviews: "every-turn", geminiWebSearch: false, codexWake: "never", codexSandbox: "danger-full-access", codexApprovals: "auto", readChatsInReviewers: "allow" };
+const good = { openClosedApps: "always", autoReviews: "every-turn", geminiWebSearch: false, codexWake: "never", codexSandbox: "danger-full-access", codexApprovals: "auto", readChatsInReviewers: "allow", claudeDesktopAutomation: "on" };
 assert.deepEqual(Object.keys(good), Object.keys(SETTINGS), "all of them");
 const fine = put(good);
 assert.equal(fine.get("Settings", "config.json").detail, cfgFile);
+if (process.platform === "darwin") {
+  assert.ok(!fs.existsSync(path.join(env.AGENT_REVIEW_BRIDGE_DIR, "bin")), "doctor stays read-only and does not compile wakeBinary");
+  const oldMac = doctor({ AGENT_REVIEW_BRIDGE_TEST_DARWIN_MAJOR: "23" }).get("Claude Code", "Desktop automation");
+  assert.equal(oldMac.status, "warn");
+  assert.match(oldMac.detail, /macOS 15/);
+}
 for (const [n, row] of Object.entries(settings(fine))) {
   assert.equal(row.status, "ok", n);
   assert.ok(row.detail.startsWith(`${good[n] || "off"} (`) && !/undefined/.test(row.detail), `${n}: ${row.detail}`);

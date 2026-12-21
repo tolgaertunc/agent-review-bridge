@@ -19,11 +19,12 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { activateClaude, canCreateClaude, desktopProcess, idleChat, SESSION } from "./claude-desktop.mjs";
 import { openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf, pidAlive, bridgePort } from "./platform.mjs";
 import { claudeTurnPaths, autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { chatHost, namedEndpoint, CLAUDE_WHERE } from "./client-capabilities.mjs";
 import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET, openElsewhere } from "./config.mjs";
-import { sameEndpoint, onLink, hasRepeat, MAX_TEXT, REVIEWER_ROLE, sleep, errText, testNumber } from "./common.mjs";
+import { sameEndpoint, onLink, hasRepeat, MAX_TEXT, REVIEWER_ROLE, sleep, errText, testNumber, CLAUDE_RESERVATION_MS } from "./common.mjs";
 import { listed, readJson } from "./files.mjs";
 import { minimalTurnRequest } from "./request.mjs";
 import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, everyTurnRefusal, headlessBin } from "./headless.mjs";
@@ -53,7 +54,7 @@ const TOKEN_FILE = path.join(DATA_DIR, "token");
 const PORT = bridgePort();
 // Bumped whenever ops change. An owner running older code (a long-lived helper
 // left over from before an update) steps down when a newer client calls.
-export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 40);
+export const PROTOCOL = Number(process.env.AGENT_REVIEW_BRIDGE_TEST_PROTOCOL || 41);
 
 export const SIDES = ["claude", "openai"];
 export { CLAUDE_WHERE };
@@ -79,7 +80,7 @@ const PEER_BURST = { count: 60, windowMs: 10 * 60_000 };
 // bridge_receive) counts as still going, until its Stop, for this long after
 // the chat was last active in it (handed one, or answered): a turn the user
 // stopped runs no Stop
-const BUSY_MS = 30 * 60_000;
+export const BUSY_MS = 30 * 60_000;
 // How long the bridge follows a prompt queued for a ChatGPT thread, to tell
 // the waiting side if its turn fails: first checks, then a slower pace, then a
 // deadline. Each read has its own time limit. (Tests scale it down.)
@@ -263,10 +264,63 @@ function logEvent(event) {
 export function listenerAlive(endpoint) {
   try {
     const l = JSON.parse(fs.readFileSync(listenerFile(endpoint), "utf8"));
-    return Date.now() - l.beat < 30_000 ? l : null;
+    if (!Number.isFinite(l.beat) || Date.now() - l.beat >= 30_000) return null;
+    if (endpoint.app === "claude" && (l.hostId || l.parent) && !pidAlive(l.pid)) return null;
+    if (l.parent !== undefined && !pidAlive(l.parent)) return null;
+    return l;
   } catch {
     return null;
   }
+}
+
+// the links of a review sent to several reviewers, in order (from the
+// roster its first link keeps; one no longer kept stands for no answer)
+function groupLinks(links, gid) {
+  const ids = links[gid]?.members;
+  if (!ids) return Object.values(links).filter((l) => l.group === gid);
+  return ids.map((id) => links[id] ?? { id, group: gid, active: false, advisor: null, advisories: [], decision: "failed", failWhy: "the bridge no longer keeps its record" });
+}
+
+// Why a review can't go on to its next round (bridge_review round_of), or null
+function noNextRound(links, prev) {
+  // a review sent to several reviewers goes on as a whole, from its first link
+  if (prev.group) {
+    if (prev.group !== prev.id) return `${prev.id} is one reviewer's part of review ${prev.group}: continue ${prev.group}`;
+    if (!prev.groupDone) return `${prev.id} is still waiting for its answers`;
+    if (prev.groupDecision === "approved") return `${prev.id} was approved; there is nothing to re-review`;
+    if (!["changes_requested", "failed"].includes(prev.groupDecision)) return `${prev.id} was closed, so it can't be continued`;
+    if (prev.continuedBy) return `${prev.id} was already continued by ${prev.continuedBy}`;
+    const lost = groupLinks(links, prev.id).find((l) => !l.advisor);
+    if (lost) return `${lost.id} has no reviewer (no chat joined with its code, or the bridge no longer keeps it): ask for a new review instead`;
+    return null;
+  }
+  if (prev.active) return `${prev.id} is still waiting for its answer`;
+  if (prev.decision === "approved") return `${prev.id} was approved; there is nothing to re-review`;
+  // a review that got no answer can be asked again, as a retry of its round
+  if (!["changes_requested", "failed"].includes(prev.decision)) return `${prev.id} didn't end with changes requested or a failure, so it can't be continued`;
+  if (prev.continuedBy) return `${prev.id} was already continued by ${prev.continuedBy}`;
+  if (!prev.advisor) return `${prev.id} has no reviewer`;
+  return null;
+}
+
+// A reviewer listens for the next round of a review it answered: while the
+// other reviewers of its group still answer, then for a day once that
+// review can go on (a closed link alone would let its listener go). One
+// asked for in auto mode only while that auto mode is still on
+export function awaitsRound(state, endpoint, now = Date.now()) {
+  const links = state?.links ?? {};
+  return Object.values(links).some((l) => {
+    if (l.active || l.mode !== "review" || l.everyTurn || l.advisorLeft || !sameEndpoint(l.advisor, endpoint)) return false;
+    const lead = links[l.group ?? l.id];
+    if (!lead) return false;
+    const auto = state.auto?.[autoKey(lead.primary)];
+    if (lead.autoSince != null && !(auto?.on && auto.since === lead.autoSince)) return false;
+    if (l.group && !lead.groupDone) return true;
+    if (noNextRound(links, lead)) return false;
+    const members = l.group ? groupLinks(links, l.group) : [l];
+    const settled = l.group ? (lead.groupDoneAt ?? lead.closedAt) : l.closedAt;
+    return Math.max(...members.map((m) => nextRound(m).round)) <= maxRounds() && now - (settled ?? 0) < DAY;
+  });
 }
 
 // Is this prompt one of the bridge's own deliveries to this chat in the last
@@ -274,16 +328,18 @@ export function listenerAlive(endpoint) {
 // Its whole text, or, should an app update change it a little (line endings,
 // spacing, a cut), its first line and the fixed agent-message line. Read
 // from the state alone, so hooks can tell too.
+function promptMatches(m, text) {
+  const norm = (s) => s.replace(/\s+/g, " ").trim();
+  const expected = inlineText(m).trim();
+  const head = expected.split("\n")[0];
+  // Pre-upgrade waiting notices lacked the leading ❗❗❗ prefix.
+  const heads = head.startsWith("❗❗❗ ") ? [head, head.replace(/^❗❗❗ /, "")] : [head];
+  return expected === text || (heads.some((h) => norm(text).startsWith(norm(h))) && text.includes(AGENT_LINE));
+}
+
 export function bridgePrompt(state, endpoint, prompt) {
   const text = String(prompt ?? "").trim();
-  const norm = (s) => s.replace(/\s+/g, " ").trim();
-  return (state?.messages ?? []).some(
-    (m) =>
-      m.dispatch &&
-      sameEndpoint(m.toEndpoint, endpoint) &&
-      Date.now() - m.ts < DAY &&
-      (inlineText(m).trim() === text || (norm(text).startsWith(norm(inlineText(m).split("\n")[0])) && text.includes(AGENT_LINE))),
-  );
+  return (state?.messages ?? []).some((m) => m.dispatch && sameEndpoint(m.toEndpoint, endpoint) && Date.now() - m.ts < DAY && promptMatches(m, text));
 }
 
 // Does a prompt queued for a Codex thread also wake ChatGPT Desktop? Only with
@@ -449,6 +505,15 @@ class BrokerState {
         e.reviewer = reviewerOf(e);
         delete e.thread;
       }
+    // Pre-upgrade bridge-created Claude reviewers have reviewerChats but no
+    // desktopListeners entry: seed once so their idle listeners stay armed.
+    if (this.s.desktopListeners === undefined) {
+      const seeded = {};
+      for (const k of Object.keys(this.s.reviewerChats ?? {})) {
+        if (k.startsWith("claude:")) seeded[k.slice(7)] = true;
+      }
+      this.s.desktopListeners = seeded;
+    }
   }
 
   // Advisor links left from before advisor mode was removed (auto mode
@@ -567,12 +632,17 @@ class BrokerState {
     s.messages = fresh.filter((m) => !done(m) || keepRead.has(m));
     s.notes = s.notes.filter((n) => !(n.deliveredAt && now - n.deliveredAt > DAY) && now - n.at < 7 * DAY);
     for (const [k, e] of Object.entries(s.endpoints ?? {})) if (now - Math.max(e.lastOkAt ?? 0, e.lastFailure?.at ?? 0, e.seen?.at ?? 0) > 7 * DAY) delete s.endpoints[k];
+    const dropLinks = [];
     for (const [id, l] of Object.entries(s.links)) {
-      // (a review with several reviewers is kept whole until it settles)
-      const open = l.group && s.links[l.group] && !s.links[l.group].groupDone;
-      if (!l.active && !open && now - (l.closedAt ?? l.createdAt) > 7 * DAY) delete s.links[id];
+      // Keep a group's whole roster while it settles and for a week after
+      // settlement so awaitsRound and round_of never lose an early member.
+      const lead = l.group ? s.links[l.group] : null;
+      const open = !!lead && !lead.groupDone;
+      const settledAt = Math.max(l.closedAt ?? l.createdAt, lead?.groupDoneAt ?? 0);
+      if (!l.active && !open && now - settledAt > 7 * DAY) dropLinks.push(id);
       else l.advisories = (l.advisories ?? []).slice(-50);
     }
+    for (const id of dropLinks) delete s.links[id];
     // the conversation of a reviewer the bridge runs itself, while a review
     // or an auto mode still names it
     const named = new Set([...Object.values(s.links).map((l) => l.advisor), ...Object.values(s.auto ?? {}).flatMap(reviewersOf)].map((e) => e?.id));
@@ -848,6 +918,17 @@ class BrokerState {
     for (const m of this.s.messages)
       if (m.toEndpoint?.app === "openai" && (OPEN_SEND.has(m.dispatch?.state) || this.live.has(m.id))) busy.set(m.toEndpoint.id, [...(busy.get(m.toEndpoint.id) ?? []), m.id]);
     for (const m of this.s.messages) {
+      if (m.kind === "waiting" && m.obsolete) {
+        if (m.toEndpoint?.app === "openai" && OPEN_SEND.has(m.dispatch?.state) && !this.live.has(m.id)) {
+          if (this.dropUndelivered(m, "obsolete")) {
+            changed = true;
+            const list = busy.get(m.toEndpoint.id);
+            if (list) busy.set(m.toEndpoint.id, list.filter((id) => id !== m.id));
+          }
+        }
+        this.withdrawNotice(m);
+        continue;
+      }
       if (m.toEndpoint?.app !== "openai" || m.dropped) continue;
       const d = m.dispatch;
       // a send left behind by an owner that died mid-send (one this owner is
@@ -936,11 +1017,19 @@ class BrokerState {
       deliverOnce(m.toEndpoint.id, inlineText(m), m.dispatch, { current, permissions, queueing: (set) => this.queueing(m, attempt, permissions, set) })
         .then(
           () => {
+            if (this.live.get(m.id) === attempt) this.live.delete(m.id);
+            // If the answer raced queue/add, the original attempt is already
+            // dropped locally, but its notice may just have reached the queue.
+            if (m.obsolete && !this.retired && m.dispatch.attempt === attempt) return this.withdrawNotice(m, true);
             if (!current()) return;
             this.delivered(m);
             this.save();
           },
           (e) => {
+            if (this.live.get(m.id) === attempt) this.live.delete(m.id);
+            if (m.obsolete && !this.retired && m.dispatch.attempt === attempt && m.dispatch.queueing && !e.definite) {
+              return this.withdrawNotice(m, true);
+            }
             if (!current()) return;
             const error = errText(e);
             logEvent({ op: "dispatch", id: m.id, to: m.toEndpoint, ok: false, error });
@@ -1057,7 +1146,13 @@ class BrokerState {
       logEvent({ op: "reconcile", id: m.id, error: errText(e) });
     }
     if (this.live.get(m.id) === attempt) this.live.delete(m.id);
-    if (this.retired || m.dispatch.attempt !== attempt || m.dispatch.state !== "checking") return;
+    if (this.retired || m.dispatch.attempt !== attempt) return;
+    if (m.obsolete && m.kind === "waiting") {
+      if (!r || r.state === "queued" || r.state === "unknown") this.withdrawNotice(m, true);
+      if (managedChat(this.s, m.toEndpoint.id)) setImmediate(() => !this.retired && this.dispatch());
+      return;
+    }
+    if (m.dispatch.state !== "checking") return;
     if (r && r.state !== "unknown") this.delivered(m, r);
     else {
       m.dispatch = { ...m.dispatch, state: "unconfirmed", at: Date.now(), ...(sendError && { error: sendError }) };
@@ -1310,6 +1405,85 @@ class BrokerState {
   }
 
   // ----------------------------------------------------- no answer coming
+  claudeRecoveryEligible(m, ignoreAttempt = false) {
+    const e = m.toEndpoint;
+    if (e?.app !== "claude" || m.readAt || m.wokenAt || m.dropped || m.settledAt || m.answeredAt || (!ignoreAttempt && m.desktopAttempt) || !SESSION.test(e.id)) return false;
+    if (!["review-request", "review-result", "message", "failed"].includes(m.kind) || advisorLeftover(this.s, m)) return false;
+    if (m.kind === "review-request" && !this.s.links[m.linkId]?.active) return false;
+    if (m.kind === "message" && m.linkId && !this.s.links[m.linkId]?.active) return false;
+    if (m.channel && !this.paired(m.fromEndpoint, e)) return false;
+    return true;
+  }
+
+  // Includes replies and every-turn reviews, which have no foreground
+  // reach check. Never start a turn for a settled or withdrawn request.
+  recoverClaude(now) {
+    if (this.activatingClaude || now < this.nextClaudeAttempt || !canCreateClaude()) return;
+    for (const m of this.s.messages) {
+      if (now - m.ts < 5000 || !this.claudeRecoveryEligible(m)) continue;
+      const e = m.toEndpoint;
+      if (!this.s.reviewerChats?.[`claude:${e.id}`]) continue;
+      if ((this.claudeCooldown?.get(autoKey(e)) ?? 0) > now) continue;
+      if (listenerAlive(e) || this.busy(e)) continue;
+      const hostId = this.hostOf(e);
+      if (!hostId) continue;
+      const live = desktopProcess(e.id, hostId);
+      const batch = pendingFor(this.s, e).filter((item) => this.claudeRecoveryEligible(item));
+      if (!batch.includes(m)) continue;
+      if (live?.ambiguous) {
+        for (const item of batch) item.desktopAttempt = now;
+        if (this.save() === true) {
+          logEvent({ op: "claude-wake-failed", id: m.id, error: "Multiple live Claude Desktop processes match session." });
+          const sender = m.fromEndpoint ?? this.s.links[m.linkId]?.primary;
+          if (sender && !sameEndpoint(sender, e)) {
+            this.note(sender, `${m.id}:desktop`, `Claude Desktop could not start delivery of ${m.id}: multiple live Claude Desktop processes match session ${e.id}. Close duplicate instances and open the chat.`);
+            this.save();
+          }
+        } else {
+          for (const item of batch) delete item.desktopAttempt;
+        }
+        continue;
+      }
+      if (live ? !idleChat(live) : readConfig().openClosedApps !== "always") continue;
+      // One probe per pending batch, even across broker takeovers.
+      this.activatingClaude = true;
+      const done = () => this.retired || !!listenerAlive(e) || !pendingFor(this.s, e).some((item) => batch.includes(item) && this.claudeRecoveryEligible(item, true));
+      // Do not rewrite state while the keyboard or locked screen prevents a wake.
+      const claim = () => {
+        if (done()) return false;
+        for (const item of batch) item.desktopAttempt = now;
+        if (this.save() === true) return true;
+        for (const item of batch) delete item.desktopAttempt;
+        return false;
+      };
+      activateClaude(e.id, hostId, done, { background: true, claim, allowOpen: readConfig().openClosedApps === "always" })
+        .then(() => { this.claudeDelay = 0; })
+        .catch((err) => {
+          if (this.retired) return;
+          if (err.deferred) {
+            this.claudeDelay = Math.min(60_000, (this.claudeDelay || 2000) * 2);
+            this.nextClaudeAttempt = Date.now() + this.claudeDelay;
+            if (batch.some((item) => item.desktopAttempt === now)) {
+              for (const item of batch) if (item.desktopAttempt === now) delete item.desktopAttempt;
+              this.save();
+            }
+          } else if (!done() && (m.desktopAttempt === now || claim())) {
+            this.claudeDelay = 0;
+            this.claudeCooldown ??= new Map();
+            this.claudeCooldown.set(autoKey(e), Date.now() + 60_000);
+            logEvent({ op: "claude-wake-failed", id: m.id, error: err.message });
+            const sender = m.fromEndpoint ?? this.s.links[m.linkId]?.primary;
+            if (sender && !sameEndpoint(sender, e)) {
+              this.note(sender, `${m.id}:desktop`, `Claude Desktop could not start delivery of ${m.id}. Open the chat and check its draft and permissions. The message is still pending.`);
+              this.save();
+            }
+          }
+        })
+        .finally(() => { this.activatingClaude = false; });
+      return;
+    }
+  }
+
   // A watched prompt's turn in its ChatGPT thread: checked early, then less
   // often, until it is settled or the deadline passes. The record lives in
   // state.json, so a new owner picks it up; a read never blocks the deadline,
@@ -1352,6 +1526,7 @@ class BrokerState {
       );
     }
     if (this.recoverGroups()) changed = true;
+    if (!this.retired && !this.unsaved && !this.pendingLeft) this.recoverClaude(now);
     for (const m of this.s.messages) {
       const link = this.s.links[m.linkId];
       const app = chatHost(m.toEndpoint?.app)?.listener;
@@ -1454,7 +1629,31 @@ class BrokerState {
         this.readTurn(m);
       }
     }
-    if (changed) this.save();
+    if (this.expireProvisional(now)) changed = true;
+    if (changed && this.save() === true) this.dispatch();
+  }
+
+  claudeTaken(chat) {
+    return (
+      Object.values(this.s.links).some((l) => sameEndpoint(l.advisor, chat)) ||
+      Object.values(this.s.auto ?? {}).some((e) => e?.on && reviewersOf(e).some((r) => sameEndpoint(r, chat)))
+    );
+  }
+
+  claimProvisional(endpoint) {
+    if (endpoint?.app === "claude" && this.s.provisional?.[endpoint.id]) delete this.s.provisional[endpoint.id];
+  }
+
+  // A Claude chat made for a request (see op_reviewer_chat) that no review
+  // or auto mode took by the end of its retry time listens no more
+  expireProvisional(now) {
+    const due = Object.entries(this.s.provisional ?? {}).filter(([, at]) => now - at >= testNumber("RESERVATION_MS", CLAUDE_RESERVATION_MS));
+    for (const [id] of due) {
+      delete this.s.provisional[id];
+      const chat = { app: "claude", id };
+      if (!this.claudeTaken(chat) && this.s.desktopListeners) delete this.s.desktopListeners[id];
+    }
+    return due.length > 0;
   }
 
   async readTurn(m) {
@@ -1579,6 +1778,8 @@ class BrokerState {
     }
     m.failure = { at: Date.now(), why };
     if (m.watch) m.watch.done = true;
+    if (m.kind === "review-request") this.retireLinkWaits(m.linkId, "failed");
+    else this.retireWaiting(m.id, "failed");
     if (!to) return;
     if (m.kind === "review-request" && link.group) {
       link.failWhy = why;
@@ -1792,8 +1993,11 @@ class BrokerState {
         Object.assign(l, { active: false, closedAt: Date.now() });
         delete l.turn;
         delete l.request;
-        for (const m of this.s.messages) if (m.linkId === l.id && m.kind === "review-request") this.dropUndelivered(m, "auto mode turned off");
+        for (const m of this.s.messages)
+          if (m.linkId === l.id && m.kind === "review-request") this.dropUndelivered(m, "auto mode turned off");
+        this.retireLinkWaits(l.id, "auto mode turned off");
       }
+      this.retireChatWaits(endpoint, "auto mode turned off");
       return { on: false };
     }
     const prev = this.s.auto?.[key];
@@ -1840,6 +2044,9 @@ class BrokerState {
     // paths named when turning it on start from their state at that moment
     for (const p of paths ?? []) entry.paths[p.path] ??= { approved: p.fp, base: p.head ?? null };
     this.s.auto = { ...(this.s.auto ?? {}), [key]: entry };
+    this.claimProvisional(reviewerOf(entry));
+    for (const x of entry.extra ?? []) this.claimProvisional(x.endpoint);
+    this.retireChatWaits(endpoint, "reviewer changed");
     return autoView(entry);
   }
 
@@ -1855,6 +2062,7 @@ class BrokerState {
     noSelfReview(endpoint, [reviewer]);
     if (entry.everyTurn) noTurnReviews(reviewer);
     entry.reviewer = reviewer;
+    this.claimProvisional(reviewer);
     this.bumpAuto(autoKey(endpoint));
     this.unpark(entry);
     if (model && entry.model == null) entry.model = model;
@@ -1870,6 +2078,7 @@ class BrokerState {
     if (!x || x.endpoint) return { ok: true, stale: true };
     noSelfReview(endpoint, [reviewer]);
     x.endpoint = reviewer;
+    this.claimProvisional(reviewer);
     if (model && x.model == null) x.model = model;
     this.bumpAuto(autoKey(endpoint));
     return { ok: true };
@@ -2216,7 +2425,7 @@ class BrokerState {
       // if the bridge knows its Desktop id
       const hostId = this.hostOf(reviewer);
       try {
-        if (hostId) openUrl(claudeSessionUrl(hostId));
+        if (hostId && !(SESSION.test(reviewer.id) && canCreateClaude() && this.s.reviewerChats?.[`claude:${reviewer.id}`])) openUrl(claudeSessionUrl(hostId));
       } catch {
         // it gets the request when it is opened
       }
@@ -2378,8 +2587,9 @@ class BrokerState {
   everyTurnAnswer(link, endpoint, { decision, text, shouldFix, nits }) {
     Object.assign(link, { active: false, closedAt: Date.now(), decision });
     delete link.turn; // answered: it won't be sent again
-    // a note that the answer waited for an approval: not after the answer
-    this.dropWaitingNote(link.id);
+    // a note that the answer waited for an approval: not after the answer,
+    // and any side-message wait whose link/pairing is now closed
+    this.retireLinkWaits(link.id, "answered");
     // the next turn's review can go now (one is out at a time)
     setImmediate(() => this.runJobs());
     // the request that only bound the reviewer: its answer is only that
@@ -2570,12 +2780,8 @@ class BrokerState {
     };
   }
 
-  // the links of a review sent to several reviewers, in order (from the
-  // roster its first link keeps; one no longer kept stands for no answer)
   groupOf(gid) {
-    const ids = this.s.links[gid]?.members;
-    if (!ids) return Object.values(this.s.links).filter((l) => l.group === gid);
-    return ids.map((id) => this.s.links[id] ?? { id, group: gid, active: false, advisor: null, advisories: [], decision: "failed", failWhy: "the bridge no longer keeps its record" });
+    return groupLinks(this.s.links, gid);
   }
 
   // Auto mode with extra reviewers: an approval counts (approves its paths,
@@ -2598,7 +2804,9 @@ class BrokerState {
       if (l.active) {
         Object.assign(l, { active: false, closedAt: Date.now(), decision: "closed" });
         delete l.request;
-        for (const m of this.s.messages) if (m.linkId === l.id && m.kind === "review-request") this.dropUndelivered(m, why);
+        for (const m of this.s.messages)
+          if (m.linkId === l.id && m.kind === "review-request") this.dropUndelivered(m, why);
+        this.retireLinkWaits(l.id, why);
       }
     this.dropUnheard((w) => w.linkId === gid, why);
     if (this.s.links[gid]) Object.assign(this.s.links[gid], { groupDone: true, groupDecision: "closed" });
@@ -2627,7 +2835,7 @@ class BrokerState {
     const decision = groupDecision(members);
     if (!decision) return;
     // rejections in a row count the group's verdicts, not its members' rounds
-    Object.assign(lead, { groupDone: true, groupDecision: decision, rejections: rejectionsBefore(this.s.links, lead) + (decision === "changes_requested" ? 1 : 0) });
+    Object.assign(lead, { groupDone: true, groupDoneAt: Date.now(), groupDecision: decision, rejections: rejectionsBefore(this.s.links, lead) + (decision === "changes_requested" ? 1 : 0) });
     this.dropUnheard((w) => w.linkId === gid, "the review ended");
     const short = decision === "approved" && this.rosterShort(lead);
     if (decision === "approved" && !lead.plan && !short) this.approvePaths(lead);
@@ -2714,6 +2922,7 @@ class BrokerState {
   // a link's one request, once its reviewer is known
   sendReviewRequest(link) {
     if (!link.request || !link.advisor) return;
+    this.claimProvisional(link.advisor);
     const many = link.group ? this.groupOf(link.group).length : 0;
     const text = many ? `${link.request}\n\nThis review has ${many} reviewers, each asked on its own: the requester goes on only once all of you approve.` : link.request;
     this.post({ from: link.primary.app, toEndpoint: link.advisor, kind: "review-request", linkId: link.id, text });
@@ -2728,23 +2937,8 @@ class BrokerState {
   roundToContinue(primary, linkId) {
     const prev = this.s.links[linkId];
     if (!prev || prev.mode !== "review" || !sameEndpoint(prev.primary, primary)) throw new Error(`${linkId} is not a review this chat asked for`);
-    // a review sent to several reviewers goes on as a whole, from its first link
-    if (prev.group) {
-      if (prev.group !== prev.id) throw new Error(`${linkId} is one reviewer's part of review ${prev.group}: continue ${prev.group}`);
-      if (!prev.groupDone) throw new Error(`${linkId} is still waiting for its answers`);
-      if (prev.groupDecision === "approved") throw new Error(`${linkId} was approved; there is nothing to re-review`);
-      if (!["changes_requested", "failed"].includes(prev.groupDecision)) throw new Error(`${linkId} was closed, so it can't be continued`);
-      if (prev.continuedBy) throw new Error(`${linkId} was already continued by ${prev.continuedBy}`);
-      const lost = this.groupOf(prev.id).find((l) => !l.advisor);
-      if (lost) throw new Error(`${lost.id} has no reviewer (no chat joined with its code, or the bridge no longer keeps it): ask for a new review instead`);
-      return prev;
-    }
-    if (prev.active) throw new Error(`${linkId} is still waiting for its answer`);
-    if (prev.decision === "approved") throw new Error(`${linkId} was approved; there is nothing to re-review`);
-    // a review that got no answer can be asked again, as a retry of its round
-    if (!["changes_requested", "failed"].includes(prev.decision)) throw new Error(`${linkId} didn't end with changes requested or a failure, so it can't be continued`);
-    if (prev.continuedBy) throw new Error(`${linkId} was already continued by ${prev.continuedBy}`);
-    if (!prev.advisor) throw new Error(`${linkId} has no reviewer`);
+    const why = noNextRound(this.s.links, prev);
+    if (why) throw new Error(why);
     return prev;
   }
 
@@ -2895,6 +3089,7 @@ class BrokerState {
             this.dropUndelivered(m, "the review was closed");
             this.dropUnheard((w) => w.about === m.id, "the review was closed");
           }
+        this.retireLinkWaits(l.id, "the review was closed");
         // the reviewer left a turn's review: that turn goes back in line, as
         // it was (no try used up), for the reviewer auto mode gets next. The
         // working chat stopping its own review cancels it.
@@ -2912,11 +3107,16 @@ class BrokerState {
       if (l.lateOk && (linkId ? l.id === linkId : onLink(l, endpoint))) delete l.lateOk;
     // a chat that stops its reviews is no longer an auto mode's reviewer
     // either: that auto mode's next review asks for a new one
+    if (!linkId && endpoint?.app === "claude" && this.s.desktopListeners?.[endpoint.id]) delete this.s.desktopListeners[endpoint.id];
+    // nor does it wait for the next rounds of the reviews it answered (see awaitsRound)
+    if (!linkId && endpoint) for (const l of Object.values(this.s.links)) if (!l.active && sameEndpoint(l.advisor, endpoint)) l.advisorLeft = true;
     const released = [];
     if (!linkId && endpoint)
       for (const [key, e] of Object.entries(this.s.auto ?? {})) {
         const r = e?.on && reviewerOf(e);
         if (r && sameEndpoint(r, endpoint)) {
+          // A released Claude slot must never silently become a Codex thread.
+          if (r.app === "claude") e.joinReviewer = true;
           e.reviewer = null;
           this.bumpAuto(key);
           this.unpark(e); // set-aside turns wait for the next reviewer
@@ -2925,11 +3125,18 @@ class BrokerState {
         // one of its extra reviewers: the next review gets a new one in its place
         for (const x of (e?.on && e.extra) || [])
           if (sameEndpoint(x.endpoint, endpoint)) {
+            if (x.endpoint.app === "claude") {
+              x.joinReviewer = true;
+              delete x.slug;
+              delete x.reviewer;
+            }
             x.endpoint = null;
             this.bumpAuto(key);
             if (!released.includes(key)) released.push(key);
           }
       }
+    if (!linkId && endpoint)
+      this.retireChatWaits(endpoint, "the review was closed");
     for (const g of stopped) if (this.s.links[g]) Object.assign(this.s.links[g], { groupDone: true, groupDecision: "closed" });
     for (const g of groups) if (!stopped.has(g)) this.settleGroup(g);
     // the chats left without a reviewer are told how to get one at once
@@ -2950,10 +3157,9 @@ class BrokerState {
   fromBridge(endpoint, prompt, at) {
     const text = prompt.trim();
     const pending = this.s.messages.filter((m) => m.dispatch && !m.promptMatched && sameEndpoint(m.toEndpoint, endpoint));
-    const norm = (s) => s.replace(/\s+/g, " ").trim();
     const m =
       pending.find((m) => inlineText(m).trim() === text) ??
-      pending.find((m) => norm(text).startsWith(norm(inlineText(m).split("\n")[0])) && text.includes(AGENT_LINE));
+      pending.find((m) => promptMatches(m, text));
     if (m) m.promptMatched = at ?? Date.now();
     return !!m;
   }
@@ -3019,10 +3225,12 @@ class BrokerState {
     if (link.everyTurn) return this.everyTurnAnswer(link, endpoint, { decision, text: text + from, shouldFix, nits });
     if (link.group) {
       Object.assign(link, { active: false, closedAt: Date.now(), decision });
+      this.retireLinkWaits(link.id, "answered");
       this.settleGroup(link.group);
       return { delivered: "group", text };
     }
     Object.assign(link, { active: false, closedAt: Date.now(), decision, rejections: rejectionsBefore(this.s.links, link) + (decision === "changes_requested" ? 1 : 0) });
+    this.retireLinkWaits(link.id, "answered");
     const { lastRound, softStop } = roundLimits(decision, link.round ?? 1, link.rejections);
     const short = decision === "approved" && this.rosterShort(link);
     if (decision === "approved" && !link.plan && !short) this.approvePaths(link);
@@ -3179,7 +3387,7 @@ class BrokerState {
   // (a plain message to a chat in every-turn mode: a note too, as fail() does)
   tellWaiting(m, to, text, extra = {}) {
     const note = `${text} Tell the user: ${WAIT_LINE}`;
-    if (this.s.links[m.linkId]?.everyTurn) this.note(to, `${m.linkId}:waiting`, note);
+    if (m.kind === "review-request" && this.s.links[m.linkId]?.everyTurn) this.note(to, `${m.linkId}:waiting`, note);
     else if (m.kind === "message" && this.everyTurn(to)) this.note(to, `${m.id}:waiting`, note);
     else this.post({ from: "bridge", toEndpoint: to, kind: "waiting", linkId: m.linkId, text, about: m.id, ...extra });
   }
@@ -3189,13 +3397,82 @@ class BrokerState {
     this.s.notes = this.s.notes.filter((n) => n.deliveredAt || n.key !== `${linkId}:waiting`);
   }
 
+  withdrawNotice(m, settled = false) {
+    if (m.kind !== "waiting" || m.toEndpoint?.app !== "openai" || m.withdrawnAt) return;
+    const mayBeQueued = m.dispatch?.state === "sent" || !!m.dispatch?.queueing;
+    if (!mayBeQueued || !m.dispatch?.clientId) return;
+    if (!settled && this.live.has(m.id)) return;
+    this.withdrawn ??= new WeakSet();
+    this.withdrawing ??= new WeakSet();
+    this.withdrawTries ??= new WeakMap();
+    if (this.withdrawn.has(m) || this.withdrawing.has(m)) return;
+    const tries = this.withdrawTries.get(m) ?? 0;
+    if (tries >= 3) return;
+    this.withdrawing.add(m);
+    this.withdrawTries.set(m, tries + 1);
+    import("./codex.mjs")
+      .then(({ removeQueuedNotice }) => removeQueuedNotice(m.toEndpoint.id, m.dispatch.clientId, inlineText(m)))
+      .then((status) => {
+        if (status === "not_found" && m.dispatch?.state !== "sent" && tries + 1 < 2) {
+          logEvent({ op: "withdraw-notice", id: m.id, status, retry: true });
+          if (!this.retired) {
+            const delay = Math.round((tries + 1) * 2000 * WATCH_SCALE);
+            setTimeout(() => !this.retired && this.dispatch(), Math.max(50, delay)).unref();
+          }
+          return;
+        }
+        logEvent({ op: "withdraw-notice", id: m.id, status: status ?? "unknown" });
+        if (status === "deleted" || status === "edited" || status === "ambiguous" || status === "not_found") {
+          this.withdrawn.add(m);
+          if (!this.retired) {
+            m.withdrawnAt = Date.now();
+            m.withdrawStatus = status;
+            this.save();
+          }
+        }
+      })
+      .catch((e) => {
+        logEvent({ op: "withdraw-notice", id: m.id, error: e.message });
+        if (!this.retired && tries + 1 < 3) {
+          const delay = Math.round((tries + 1) * 2000 * WATCH_SCALE);
+          setTimeout(() => !this.retired && this.dispatch(), Math.max(50, delay)).unref();
+        }
+      })
+      .finally(() => { this.withdrawing.delete(m); });
+  }
+
+  // the waits of a chat's messages, sent or received, that can no longer be answered
+  retireChatWaits(endpoint, why) {
+    for (const m of this.s.messages)
+      if (m.kind === "message" && (sameEndpoint(m.fromEndpoint, endpoint) || sameEndpoint(m.toEndpoint, endpoint)) && !this.openFor(m)) this.retireWaiting(m.id, why);
+  }
+
+  retireLinkWaits(linkId, why) {
+    this.dropWaitingNote(linkId);
+    for (const m of this.s.messages) {
+      if (m.linkId !== linkId) continue;
+      if (m.kind === "review-request") this.retireWaiting(m.id, why, linkId);
+      else if (m.kind === "message" && !this.openFor(m)) this.retireWaiting(m.id, why);
+    }
+  }
+
+  retireWaiting(id, why, linkId = null) {
+    for (const w of this.s.messages) {
+      if (w.kind !== "waiting" || w.about !== id) continue;
+      if (w.toEndpoint?.app === "openai") w.obsolete = true;
+      this.dropUndelivered(w, why);
+    }
+    this.dropWaitingNote(id); // the note form, for a plain message (keyed by its id)
+    if (linkId) this.dropWaitingNote(linkId);
+  }
+
   // The answer to `id` is here: a notice that it waits for an approval, not
   // delivered yet, would only contradict it
   answered(id) {
     // (taken out of delivery too: one held for its chat's settings isn't tried again)
-    for (const w of this.s.messages) if (w.kind === "waiting" && w.about === id && !w.readAt) this.dropUndelivered(w, "answered");
+    const about = this.s.messages.find((m) => m.id === id);
+    this.retireWaiting(id, "answered", about?.kind === "review-request" ? about.linkId : null);
     this.dropUnheard((w) => w.about === id, "answered");
-    this.dropWaitingNote(id); // the note form, for a plain message (keyed by its id)
   }
 
   // A ChatGPT reviewer asked to run a command outside its sandbox and has no
@@ -3311,9 +3588,17 @@ class BrokerState {
 
   // A chat the bridge itself created to review: it stays one after
   // its link closes, so bridge_read_chat can refuse it for good
-  op_reviewer_chat({ endpoint }) {
+  op_reviewer_chat({ endpoint, reservedAt }) {
     if (!endpoint?.app || !endpoint?.id) throw new Error("this chat is unknown");
     this.s.reviewerChats = { ...(this.s.reviewerChats ?? {}), [`${endpoint.app}:${endpoint.id}`]: Date.now() };
+    if (endpoint.app === "claude") {
+      const at = Number.isFinite(reservedAt) ? reservedAt : Date.now();
+      if (!this.claudeTaken(endpoint))
+        this.s.provisional = { ...(this.s.provisional ?? {}), [endpoint.id]: Math.min(this.s.provisional?.[endpoint.id] ?? at, at) };
+      this.s.desktopListeners = { ...(this.s.desktopListeners ?? {}), [endpoint.id]: this.s.desktopListeners?.[endpoint.id] || true };
+      const lkeys = Object.keys(this.s.desktopListeners);
+      if (lkeys.length > 500) delete this.s.desktopListeners[lkeys[0]];
+    }
     return { ok: true };
   }
 
@@ -3443,17 +3728,52 @@ class BrokerState {
   // while it still holds itself. A refusal is never for good (a record
   // Desktop hasn't finished writing can match later), so the server may
   // report it again. Nothing changed: nothing saved.
-  op_host({ endpoint, hostId }) {
-    if (endpoint?.app !== "claude" || !HOST_ID.test(hostId ?? "")) throw new Error("not a Claude Desktop session id");
+  op_host({ endpoint, hostId, arm = false, disarm = false, force = false }) {
+    if (endpoint?.app !== "claude") throw new Error("not a Claude Desktop session id");
+    if (disarm) {
+      const inUse =
+        !force &&
+        (Object.values(this.s.links ?? {}).some((l) => l.active && onLink(l, endpoint)) ||
+          Object.values(this.s.auto ?? {}).some((e) => e?.on && reviewersOf(e).some((r) => sameEndpoint(r, endpoint))));
+      if (inUse || !this.s.desktopListeners?.[endpoint.id]) return { ok: true, [UNCHANGED]: true };
+      delete this.s.desktopListeners[endpoint.id];
+      return { ok: true };
+    }
+    if (!HOST_ID.test(hostId ?? "")) throw new Error("not a Claude Desktop session id");
     const verified = desktopHostOf(endpoint.id, hostId);
     const hosts = { ...(this.s.hosts ?? {}) };
-    if (verified && hosts[endpoint.id] !== hostId) hosts[endpoint.id] = hostId;
-    else if (!verified && hosts[endpoint.id] && !this.hostOf(endpoint)) delete hosts[endpoint.id];
-    else return { ok: verified, [UNCHANGED]: true };
+    const listeners = { ...(this.s.desktopListeners ?? {}) };
+    const wasArmed = !!listeners[endpoint.id];
+    let changed = false;
+    if (verified) {
+      if (hosts[endpoint.id] !== hostId) {
+        hosts[endpoint.id] = hostId;
+        changed = true;
+      }
+      if ((arm || listeners[endpoint.id] === true) && listeners[endpoint.id] !== hostId) {
+        listeners[endpoint.id] = hostId;
+        changed = true;
+      }
+    } else {
+      if (hosts[endpoint.id] && !this.hostOf(endpoint)) {
+        delete hosts[endpoint.id];
+        changed = true;
+      }
+      if (typeof listeners[endpoint.id] === "string" && !desktopHostOf(endpoint.id, listeners[endpoint.id])) {
+        delete listeners[endpoint.id];
+        changed = true;
+      }
+    }
+    const newlyArmed = verified && arm && !wasArmed;
+    const out = { ok: verified, ...(newlyArmed && { newlyArmed: true }) };
+    if (!changed) return { ...out, [UNCHANGED]: true };
     this.s.hosts = hosts;
+    this.s.desktopListeners = listeners;
     const keys = Object.keys(this.s.hosts);
     if (keys.length > 500) delete this.s.hosts[keys[0]];
-    return { ok: verified };
+    const lkeys = Object.keys(this.s.desktopListeners);
+    if (lkeys.length > 500) delete this.s.desktopListeners[lkeys[0]];
+    return out;
   }
 
   // The kept Desktop id of a Claude chat, checked again with Desktop's record
@@ -3475,7 +3795,7 @@ class BrokerState {
     // one from before an update: the App still runs the old version
     if (l && endpoint?.app === "antigravity" && (l.protocol ?? 0) < PROTOCOL) return { listening, old: true };
     // (in Antigravity the listener is there whenever the App is, busy or not)
-    return { listening, busy: !listening && endpoint?.app === "claude" && this.busy(endpoint), hostId: this.hostOf(endpoint), seen: endpoint ? (this.s.endpoints?.[autoKey(endpoint)]?.seen ?? null) : null };
+    return { listening, ...(endpoint?.app === "claude" && this.s.reviewerChats?.[`claude:${endpoint.id}`] && { created: true }), busy: !listening && endpoint?.app === "claude" && this.busy(endpoint), hostId: this.hostOf(endpoint), seen: endpoint ? (this.s.endpoints?.[autoKey(endpoint)]?.seen ?? null) : null };
   }
 
   // Still in a turn the bridge handed a message to (see BUSY_MS)
