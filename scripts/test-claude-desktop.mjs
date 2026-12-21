@@ -441,6 +441,27 @@ try {
   } finally {
     await client.close();
   }
+  // A Claude chat made for a request that no review took listens no more once
+  // its retry time is over (the broker's own tick, no other call); one a
+  // review took keeps listening.
+  try {
+    const { call } = await import("../src/broker.mjs");
+    const unused = { app: "claude", id: "d92bc2a8-0045-4045-900f-4cdf44987419" };
+    const taken = { app: "claude", id: "e92bc2a8-0045-4045-900f-4cdf4498741a" };
+    await call("reviewer_chat", { endpoint: unused });
+    await call("reviewer_chat", { endpoint: taken });
+    await call("link_create", { primary: { app: "openai", id: "requester" }, advisor: taken, request: "Taken.", plan: true });
+    process.env.AGENT_REVIEW_BRIDGE_TEST_RESERVATION_MS = "500";
+    const expired = await until(() => {
+      const s = state();
+      return !s.provisional?.[unused.id] && !s.provisional?.[taken.id] && s;
+    }, 10_000, "for both reservations to expire", 100);
+    assert.ok(!(unused.id in (expired.desktopListeners ?? {})), "an unused chat's arm goes");
+    assert.equal(expired.desktopListeners[taken.id], true, "a chat a review took keeps its arm");
+    assert.deepEqual(state().provisional, {});
+  } finally {
+    delete process.env.AGENT_REVIEW_BRIDGE_TEST_RESERVATION_MS;
+  }
   await testNoticeWithdrawals();
   if (process.platform === "darwin" && hasMacOs15Lockf()) await testCreation();
   console.log("Claude Desktop: record matching, spare, idle listener, scoped delivery passed");

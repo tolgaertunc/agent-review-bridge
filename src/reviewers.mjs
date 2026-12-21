@@ -11,7 +11,7 @@ import { askForChat } from "./appchats.mjs";
 import { remember } from "./made.mjs";
 import { codexPermissions } from "./config.mjs";
 import { IS_MAC, antigravityPlugin, dataDir } from "./platform.mjs";
-import { sameEndpoint, sleep } from "./common.mjs";
+import { CLAUDE_RESERVATION_MS, sameEndpoint, sleep } from "./common.mjs";
 import { absent, listed, readJson } from "./files.mjs";
 
 export const NO_PLUGIN =
@@ -91,7 +91,7 @@ async function modelOf(h, bin, { model, effort }) {
 
 // Keep an imported or partially started session available for a retry by
 // the same requester and reviewer slot. Only hashes go into filenames.
-const PENDING_TTL = 30 * 60_000;
+const PENDING_TTL = CLAUDE_RESERVATION_MS;
 // A reservation file as read now: absent, unreadable for now (kept: a busy
 // file mustn't cost a new seed), or what it holds (null when that isn't JSON)
 function readReservation(file) {

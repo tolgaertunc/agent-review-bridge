@@ -24,7 +24,7 @@ import { openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_I
 import { claudeTurnPaths, autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { chatHost, namedEndpoint, CLAUDE_WHERE } from "./client-capabilities.mjs";
 import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET, openElsewhere } from "./config.mjs";
-import { sameEndpoint, onLink, hasRepeat, MAX_TEXT, REVIEWER_ROLE, sleep, errText, testNumber } from "./common.mjs";
+import { sameEndpoint, onLink, hasRepeat, MAX_TEXT, REVIEWER_ROLE, sleep, errText, testNumber, CLAUDE_RESERVATION_MS } from "./common.mjs";
 import { listed, readJson } from "./files.mjs";
 import { minimalTurnRequest } from "./request.mjs";
 import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, everyTurnRefusal, headlessBin } from "./headless.mjs";
@@ -1624,7 +1624,23 @@ class BrokerState {
         this.readTurn(m);
       }
     }
+    if (this.expireProvisional(now)) changed = true;
     if (changed && this.save() === true) this.dispatch();
+  }
+
+  // A Claude chat made for a request (see op_reviewer_chat) that no review
+  // or auto mode took by the end of its retry time listens no more
+  expireProvisional(now) {
+    const due = Object.entries(this.s.provisional ?? {}).filter(([, at]) => now - at >= testNumber("RESERVATION_MS", CLAUDE_RESERVATION_MS));
+    for (const [id] of due) {
+      delete this.s.provisional[id];
+      const chat = { app: "claude", id };
+      const taken =
+        Object.values(this.s.links).some((l) => sameEndpoint(l.advisor, chat)) ||
+        Object.values(this.s.auto ?? {}).some((e) => e?.on && reviewersOf(e).some((r) => sameEndpoint(r, chat)));
+      if (!taken && this.s.desktopListeners) delete this.s.desktopListeners[id];
+    }
+    return due.length > 0;
   }
 
   async readTurn(m) {
@@ -3558,6 +3574,7 @@ class BrokerState {
     if (!endpoint?.app || !endpoint?.id) throw new Error("this chat is unknown");
     this.s.reviewerChats = { ...(this.s.reviewerChats ?? {}), [`${endpoint.app}:${endpoint.id}`]: Date.now() };
     if (endpoint.app === "claude") {
+      this.s.provisional = { ...(this.s.provisional ?? {}), [endpoint.id]: Date.now() };
       this.s.desktopListeners = { ...(this.s.desktopListeners ?? {}), [endpoint.id]: true };
       const lkeys = Object.keys(this.s.desktopListeners);
       if (lkeys.length > 500) delete this.s.desktopListeners[lkeys[0]];

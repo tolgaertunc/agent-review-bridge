@@ -51,3 +51,7 @@ export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 export const errText = (e) => String(e?.message || e);
 
 export const testNumber = (name, otherwise) => Number(process.env[`AGENT_REVIEW_BRIDGE_TEST_${name}`]) || otherwise;
+
+// How long a Claude Desktop chat the bridge made for a request is kept for a
+// retry of that request, and armed to listen if no review took it
+export const CLAUDE_RESERVATION_MS = 30 * 60_000;
