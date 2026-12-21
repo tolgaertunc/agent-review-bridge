@@ -33,7 +33,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { desktopProcess, probeHook } from "./claude-desktop.mjs";
 import { desktopHostOf, HOST_ID, IS_MAC, LISTEN_MAX_S, pidAlive } from "./platform.mjs";
-import { STATE_FILE, notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, claudeProjectDir, DATA_DIR, PENDING_FILE, HOST_NOTICE, REVIEWER_ROLE, bridgePrompt, advisorNote } from "./broker.mjs";
+import { STATE_FILE, notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, claudeProjectDir, DATA_DIR, PENDING_FILE, HOST_NOTICE, REVIEWER_ROLE, bridgePrompt, advisorNote, awaitsRound } from "./broker.mjs";
 import { baseline, fingerprint, withinBudget, checkoutFolders } from "./git.mjs";
 import { stampPrompt } from "./made.mjs";
 import { autoFor, claudeTurnPaths, AUTO_RULES, AUTO_RULES_SHORT, AUTO_RULES_EVERY, AUTO_RULES_EVERY_SHORT, AUTO_REMINDER, REMIND_AFTER, autoGuard, autoJoinWait, standingReviewer, GUARD_HEAD } from "./auto.mjs";
@@ -541,6 +541,7 @@ if (event === "listen") {
     activeLinks(s).some((l) => onLink(l, endpoint)) ||
     pendingFor(s, endpoint).length > 0 ||
     standingReviewer(s, endpoint) ||
+    awaitsRound(s, endpoint) ||
     // auto mode on: its reviewer can write at any time, an answer to what it
     // asked or a message of its own (and every turn's review is posted after
     // this Stop), so it listens between turns. (Its reviewer listens as a
@@ -563,6 +564,9 @@ if (event === "listen") {
     }
   };
   let lastImage;
+  // (looked at again after a while even unchanged: a reviewer's wait for a
+  // next round runs out with time alone)
+  let recheckAt = 0;
   const parentGone = () => parent <= 1 || process.ppid !== parent || !pidAlive(parent);
   const retire = () => {
     if (stillMine()) fs.rmSync(file, { force: true });
@@ -590,13 +594,16 @@ if (event === "listen") {
       try {
         const stat = fs.statSync(STATE_FILE);
         image = [stat.ino, stat.mtimeMs, stat.size].join(":");
-        if (lastImage === image) continue;
+        if (lastImage === image && Date.now() < recheckAt) continue;
       } catch {
         continue; // no state yet or temporarily unreadable
       }
     }
     const state = readState();
-    if (state) lastImage = image;
+    if (state) {
+      lastImage = image;
+      recheckAt = Date.now() + testNumber("RECHECK_MS", 60_000);
+    }
     const pending = pendingFor(state, endpoint);
     if (pending.length) {
       if (parentGone() || !stillMine()) retire();

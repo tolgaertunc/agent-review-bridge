@@ -15,7 +15,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import path from "node:path";
 import crypto from "node:crypto";
-import { call, keepOwner, HOST_ID, chatName, CLAUDE_WHERE, claudeDirectories, claudeProjectDir } from "./broker.mjs";
+import { BUSY_MS, call, keepOwner, HOST_ID, chatName, CLAUDE_WHERE, claudeDirectories, claudeProjectDir } from "./broker.mjs";
 import { activeTurn, checkCreation, activateClaude, canCreateClaude, desktopProcess, seedDirectory, SESSION } from "./claude-desktop.mjs";
 import { claudeCreationRefusal, hostDesktopChats, makeNamed, newAppChat, newArms, newThread, NO_PLUGIN, REVIEWERS, THREAD_PREFIX } from "./reviewers.mjs";
 import { nextStep, NO_GROUP_EVERY_TURN } from "./review-messages.mjs";
@@ -140,7 +140,7 @@ async function openClaudeByHand(id) {
 // noWake when nothing was asked because ChatGPT Desktop isn't woken here: the
 // op that sends then passes it on, so the broker doesn't wake it either, even
 // if its own read of config.json says otherwise by then (see post there)
-async function reach(target, { open, remember, gate, onArm }) {
+async function reach(target, { open, remember, gate, onArm, queue }) {
   if (open && remember) writeConfig({ openClosedApps: "always" });
   if (!target) return null;
   if (target.app === "claude" && !target.id) {
@@ -185,11 +185,17 @@ async function reach(target, { open, remember, gate, onArm }) {
   if (target.app === "claude" && !r.hostId) return text(`Nothing was sent: ${what} isn't open, and the bridge can't open it itself. Ask the user to ${await openClaudeByHand(target.id)}, then try again.`);
   if (proc?.ambiguous) return text(`Nothing was sent: multiple live Claude Desktop processes match session ${target.id}. Close duplicate Claude Desktop instances or use reviewer='join'.`);
   if (activeTurn(proc)) return null;
-  if (target.app === "claude" && !desktop && proc)
+  if (target.app === "claude" && !desktop && proc) {
+    // a next round can wait for that chat's next turn (the caller says how)
+    if (queue) {
+      queue.push(target);
+      return null;
+    }
     return text(
       `Nothing was sent: ${what} is already open in Claude Desktop without an active bridge listener, and automatic UI activation isn't enabled. ` +
         "Use reviewer='join' to pair it by code (or enable \"claudeDesktopAutomation\": \"on\" in config.json on macOS 15+).",
     );
+  }
   if (desktop && !r.created && !open)
     return text("Nothing was sent. Starting this existing Claude chat may bring it forward and run a connection check. Ask the user first. With permission repeat with open=true.");
   if (!live && !open && readConfig().openClosedApps !== "always")
@@ -218,6 +224,15 @@ async function reach(target, { open, remember, gate, onArm }) {
 // or to a Codex thread nothing opens (see codexNote)
 const sentNote = async (target) =>
   (target?.app === "claude" && target.id && (await call("reach", { endpoint: target })).busy ? " That chat is still busy with a turn: it gets this when that turn ends." : "") + (await codexNote(target));
+
+// Said after a next round went to Claude chats that weren't listening (see
+// reach): one picks it up at its next turn, as a single round only in time
+const waitNote = (chats, linkId) =>
+  chats.length === 0
+    ? ""
+    : linkId
+      ? ` That chat isn't listening right now: ask the user to send a message in it soon, so it picks up this round within ${BUSY_MS / 60_000} minutes. Otherwise this round fails; then continue ${linkId} with round_of to ask again.`
+      : ` Not listening right now: ${chats.map((t) => `the ${chatName(t)}`).join(", ")}. Ask the user to send a message in ${chats.length > 1 ? "each" : "that chat"} so it picks up this round; the review stays open until then.`;
 
 // Said after sending to a Codex thread when ChatGPT Desktop isn't woken
 // (codexWake "never", or "auto" where Desktop wasn't found): nothing opened it, so whoever has it open runs it, and
@@ -636,9 +651,10 @@ server.registerTool(
       const verified = await hostDesktopChats(namedChats);
       if (verified.refused) return text(`Nothing was sent: ${verified.refused}`);
       const gate = {};
+      const queued = [];
       for (const t of targets) {
         const isNamed = namedChats.some((x) => x.hostId && sameEndpoint(x.made, t));
-        const stop = await reach(t, { open, remember, gate, onArm: isNamed ? arms.add : undefined });
+        const stop = await reach(t, { open, remember, gate, onArm: isNamed || round ? arms.add : undefined, queue: round ? queued : undefined });
         if (stop) return stop;
       }
       if (targets.some((t) => t.app === "openai")) {
@@ -652,7 +668,7 @@ server.registerTool(
         committed = true;
         return withRules(
           `Round ${r.round} (${r.group.map((g) => `${g.id}, the ${chatName(g.advisor)}${g.retry ? ", a retry" : ""}`).join("; ")}) sent to all ${r.group.length} reviewers of ${round_of}: ` +
-            `it's approved only once all approve, and their answers arrive together as one result, as a new turn.${await codexNotes(r.group.map((g) => g.advisor))} ${WAIT}`,
+            `it's approved only once all approve, and their answers arrive together as one result, as a new turn.${await codexNotes(r.group.map((g) => g.advisor))}${waitNote(queued)} ${WAIT}`,
           r,
         );
       }
@@ -703,7 +719,7 @@ server.registerTool(
         const r = await handOver("link_continue", { primary, ...gate, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, ...covers });
         committed = true;
         return withRules(
-          `${r.retry ? `Retry of round ${r.round}` : `Round ${r.round}`} (${r.id}) sent to the reviewer of ${round_of} (${["openai", "claude"].includes(r.advisor.app) ? `${r.advisor.app} chat ${r.advisor.id}` : `the ${chatName(r.advisor)}`}).${busy} The answer arrives as a new turn when it's ready. ${WAIT}`,
+          `${r.retry ? `Retry of round ${r.round}` : `Round ${r.round}`} (${r.id}) sent to the reviewer of ${round_of} (${["openai", "claude"].includes(r.advisor.app) ? `${r.advisor.app} chat ${r.advisor.id}` : `the ${chatName(r.advisor)}`}).${busy}${waitNote(queued, r.id)} The answer arrives as a new turn when it's ready. ${WAIT}`,
           r,
         );
       }

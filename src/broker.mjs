@@ -80,7 +80,7 @@ const PEER_BURST = { count: 60, windowMs: 10 * 60_000 };
 // bridge_receive) counts as still going, until its Stop, for this long after
 // the chat was last active in it (handed one, or answered): a turn the user
 // stopped runs no Stop
-const BUSY_MS = 30 * 60_000;
+export const BUSY_MS = 30 * 60_000;
 // How long the bridge follows a prompt queued for a ChatGPT thread, to tell
 // the waiting side if its turn fails: first checks, then a slower pace, then a
 // deadline. Each read has its own time limit. (Tests scale it down.)
@@ -271,6 +271,56 @@ export function listenerAlive(endpoint) {
   } catch {
     return null;
   }
+}
+
+// the links of a review sent to several reviewers, in order (from the
+// roster its first link keeps; one no longer kept stands for no answer)
+function groupLinks(links, gid) {
+  const ids = links[gid]?.members;
+  if (!ids) return Object.values(links).filter((l) => l.group === gid);
+  return ids.map((id) => links[id] ?? { id, group: gid, active: false, advisor: null, advisories: [], decision: "failed", failWhy: "the bridge no longer keeps its record" });
+}
+
+// Why a review can't go on to its next round (bridge_review round_of), or null
+function noNextRound(links, prev) {
+  // a review sent to several reviewers goes on as a whole, from its first link
+  if (prev.group) {
+    if (prev.group !== prev.id) return `${prev.id} is one reviewer's part of review ${prev.group}: continue ${prev.group}`;
+    if (!prev.groupDone) return `${prev.id} is still waiting for its answers`;
+    if (prev.groupDecision === "approved") return `${prev.id} was approved; there is nothing to re-review`;
+    if (!["changes_requested", "failed"].includes(prev.groupDecision)) return `${prev.id} was closed, so it can't be continued`;
+    if (prev.continuedBy) return `${prev.id} was already continued by ${prev.continuedBy}`;
+    const lost = groupLinks(links, prev.id).find((l) => !l.advisor);
+    if (lost) return `${lost.id} has no reviewer (no chat joined with its code, or the bridge no longer keeps it): ask for a new review instead`;
+    return null;
+  }
+  if (prev.active) return `${prev.id} is still waiting for its answer`;
+  if (prev.decision === "approved") return `${prev.id} was approved; there is nothing to re-review`;
+  // a review that got no answer can be asked again, as a retry of its round
+  if (!["changes_requested", "failed"].includes(prev.decision)) return `${prev.id} didn't end with changes requested or a failure, so it can't be continued`;
+  if (prev.continuedBy) return `${prev.id} was already continued by ${prev.continuedBy}`;
+  if (!prev.advisor) return `${prev.id} has no reviewer`;
+  return null;
+}
+
+// A reviewer listens for the next round of a review it answered: while the
+// other reviewers of its group still answer, then for a day once that
+// review can go on (a closed link alone would let its listener go). One
+// asked for in auto mode only while that auto mode is still on
+export function awaitsRound(state, endpoint, now = Date.now()) {
+  const links = state?.links ?? {};
+  return Object.values(links).some((l) => {
+    if (l.active || l.mode !== "review" || l.everyTurn || l.advisorLeft || !sameEndpoint(l.advisor, endpoint)) return false;
+    const lead = links[l.group ?? l.id];
+    if (!lead) return false;
+    const auto = state.auto?.[autoKey(lead.primary)];
+    if (lead.autoSince != null && !(auto?.on && auto.since === lead.autoSince)) return false;
+    if (l.group && !lead.groupDone) return true;
+    if (noNextRound(links, lead)) return false;
+    const members = l.group ? groupLinks(links, l.group) : [l];
+    const settled = l.group ? (lead.groupDoneAt ?? lead.closedAt) : l.closedAt;
+    return Math.max(...members.map((m) => nextRound(m).round)) <= maxRounds() && now - (settled ?? 0) < DAY;
+  });
 }
 
 // Is this prompt one of the bridge's own deliveries to this chat in the last
@@ -2697,12 +2747,8 @@ class BrokerState {
     };
   }
 
-  // the links of a review sent to several reviewers, in order (from the
-  // roster its first link keeps; one no longer kept stands for no answer)
   groupOf(gid) {
-    const ids = this.s.links[gid]?.members;
-    if (!ids) return Object.values(this.s.links).filter((l) => l.group === gid);
-    return ids.map((id) => this.s.links[id] ?? { id, group: gid, active: false, advisor: null, advisories: [], decision: "failed", failWhy: "the bridge no longer keeps its record" });
+    return groupLinks(this.s.links, gid);
   }
 
   // Auto mode with extra reviewers: an approval counts (approves its paths,
@@ -2756,7 +2802,7 @@ class BrokerState {
     const decision = groupDecision(members);
     if (!decision) return;
     // rejections in a row count the group's verdicts, not its members' rounds
-    Object.assign(lead, { groupDone: true, groupDecision: decision, rejections: rejectionsBefore(this.s.links, lead) + (decision === "changes_requested" ? 1 : 0) });
+    Object.assign(lead, { groupDone: true, groupDoneAt: Date.now(), groupDecision: decision, rejections: rejectionsBefore(this.s.links, lead) + (decision === "changes_requested" ? 1 : 0) });
     this.dropUnheard((w) => w.linkId === gid, "the review ended");
     const short = decision === "approved" && this.rosterShort(lead);
     if (decision === "approved" && !lead.plan && !short) this.approvePaths(lead);
@@ -2857,23 +2903,8 @@ class BrokerState {
   roundToContinue(primary, linkId) {
     const prev = this.s.links[linkId];
     if (!prev || prev.mode !== "review" || !sameEndpoint(prev.primary, primary)) throw new Error(`${linkId} is not a review this chat asked for`);
-    // a review sent to several reviewers goes on as a whole, from its first link
-    if (prev.group) {
-      if (prev.group !== prev.id) throw new Error(`${linkId} is one reviewer's part of review ${prev.group}: continue ${prev.group}`);
-      if (!prev.groupDone) throw new Error(`${linkId} is still waiting for its answers`);
-      if (prev.groupDecision === "approved") throw new Error(`${linkId} was approved; there is nothing to re-review`);
-      if (!["changes_requested", "failed"].includes(prev.groupDecision)) throw new Error(`${linkId} was closed, so it can't be continued`);
-      if (prev.continuedBy) throw new Error(`${linkId} was already continued by ${prev.continuedBy}`);
-      const lost = this.groupOf(prev.id).find((l) => !l.advisor);
-      if (lost) throw new Error(`${lost.id} has no reviewer (no chat joined with its code, or the bridge no longer keeps it): ask for a new review instead`);
-      return prev;
-    }
-    if (prev.active) throw new Error(`${linkId} is still waiting for its answer`);
-    if (prev.decision === "approved") throw new Error(`${linkId} was approved; there is nothing to re-review`);
-    // a review that got no answer can be asked again, as a retry of its round
-    if (!["changes_requested", "failed"].includes(prev.decision)) throw new Error(`${linkId} didn't end with changes requested or a failure, so it can't be continued`);
-    if (prev.continuedBy) throw new Error(`${linkId} was already continued by ${prev.continuedBy}`);
-    if (!prev.advisor) throw new Error(`${linkId} has no reviewer`);
+    const why = noNextRound(this.s.links, prev);
+    if (why) throw new Error(why);
     return prev;
   }
 
@@ -3043,6 +3074,8 @@ class BrokerState {
     // a chat that stops its reviews is no longer an auto mode's reviewer
     // either: that auto mode's next review asks for a new one
     if (!linkId && endpoint?.app === "claude" && this.s.desktopListeners?.[endpoint.id]) delete this.s.desktopListeners[endpoint.id];
+    // nor does it wait for the next rounds of the reviews it answered (see awaitsRound)
+    if (!linkId && endpoint) for (const l of Object.values(this.s.links)) if (!l.active && sameEndpoint(l.advisor, endpoint)) l.advisorLeft = true;
     const released = [];
     if (!linkId && endpoint)
       for (const [key, e] of Object.entries(this.s.auto ?? {})) {

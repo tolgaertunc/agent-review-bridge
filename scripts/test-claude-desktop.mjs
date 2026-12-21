@@ -7,7 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { spawn, execFileSync } from "node:child_process";
 import { once } from "node:events";
-import { brokerScript, hook, ports, sleep, stateOf, until } from "./testkit.mjs";
+import { brokerScript, hook, ports, sleep, spawnHook, stateOf, until } from "./testkit.mjs";
 import { server } from "./mcp-kit.mjs";
 
 const port = ports(import.meta.filename);
@@ -30,7 +30,7 @@ Object.assign(process.env, {
   CLAUDE_CODE_HOST_SESSION_ID: hostId,
 });
 const { activeTurn, beginProbe, canCreateClaude, hasMacOs15Lockf, hasSwift, probeHook, safeExecutable, seedDirectory, wakeBinary, withActivationLock, desktopChat, desktopProcess } = await import("../src/claude-desktop.mjs");
-const { bridgePrompt, listenerFile, STATE_FILE } = await import("../src/broker.mjs");
+const { awaitsRound, bridgePrompt, listenerFile, STATE_FILE } = await import("../src/broker.mjs");
 const { claudeCreationRefusal, makeNamed } = await import("../src/reviewers.mjs");
 const file = listenerFile(endpoint);
 let child;
@@ -196,6 +196,19 @@ try {
   }
   await until(() => !fs.existsSync(file), 3000, "for the orphan listener to retire", 60);
   assert.ok(!fs.existsSync(file), "orphan listener retired");
+  // A reviewer that asked for changes listens for the next round for a day,
+  // and stops then even with no change to state.json.
+  process.env.AGENT_REVIEW_BRIDGE_TEST_RECHECK_MS = "200";
+  try {
+    const closedAt = Date.now() - 24 * 3600_000 + 2500;
+    fs.writeFileSync(STATE_FILE, JSON.stringify({ messages: [], links: { L5: { id: "L5", mode: "review", active: false, closedAt, decision: "changes_requested", round: 1, primary: { app: "openai", id: "asker" }, advisor: endpoint } } }));
+    const waiting = listen("Stop");
+    await until(() => fs.existsSync(file), 3000, "for the next round's listener", 60);
+    assert.equal((await waiting)[0], 0, "the wait for a next round ends after a day");
+    assert.ok(!fs.existsSync(file));
+  } finally {
+    delete process.env.AGENT_REVIEW_BRIDGE_TEST_RECHECK_MS;
+  }
   fs.rmSync(STATE_FILE);
   fs.rmSync(path.join(dir, "outbox"), { recursive: true });
   const client = new Client({ name: "desktop-test", version: "1" });
@@ -424,6 +437,7 @@ try {
     const badHost = await call("host", { endpoint: transientEp, hostId: "local_unverified" });
     assert.equal(badHost.ok, false);
     assert.equal(state().desktopListeners[transientEp.id], true, "transient refusal keeps armed reviewer listener");
+    await testNextRounds(tool, call);
   } finally {
     await client.close();
   }
@@ -627,6 +641,79 @@ async function testCreation() {
   } finally {
     await primary.close();
   }
+}
+
+// A reviewer that asked for changes gets the next round (round_of): its
+// listener stays for it, an early one of a group's too while the others
+// answer, and one that isn't listening takes it at its next turn
+async function testNextRounds(tool, call) {
+  const R = "b92bc2a8-0045-4045-900f-4cdf44987417";
+  const host = "local_" + R;
+  const rev = { app: "claude", id: R };
+  const other = { app: "claude", id: "c92bc2a8-0045-4045-900f-4cdf44987418" };
+  const asker = { app: "openai", id: "requester" };
+  fs.writeFileSync(path.join(org, host + ".json"), JSON.stringify({ sessionId: host, cliSessionId: R }));
+  await call("host", { endpoint: rev, hostId: host });
+  const stop = () => spawnHook("claude", "listen", { session_id: R, hook_event_name: "Stop" }, { env: { ...process.env, CLAUDE_CODE_HOST_SESSION_ID: host }, killAfter: 15_000 });
+  const answer = async (linkId, who, decision) => {
+    const req = state().messages.find((m) => m.linkId === linkId && m.kind === "review-request");
+    await call("wake_ack", { ids: [req.id], at: Date.now() });
+    await call("advise", { endpoint: who, requestId: req.id, decision, note: "Noted.", ...(decision === "changes_requested" && { blocking: ["Fix step 2."] }) });
+    await call("turn_ok", { endpoint: who, at: Date.now() });
+  };
+  const next = (round_of, request = "Step 2 fixed.") => tool("bridge_review", { round_of, kind: "plan", request });
+  const stays = async (what) => {
+    await until(() => fs.existsSync(listenerFile(rev)), 3000, "for the reviewer's listener", 60);
+    await sleep(1200);
+    assert.ok(fs.existsSync(listenerFile(rev)), what);
+  };
+
+  const single = await call("link_create", { primary: asker, advisor: rev, request: "Check the plan.", plan: true });
+  await answer(single.id, rev, "changes_requested");
+  const listener = stop();
+  await stays("a reviewer that asked for changes keeps listening");
+  const second = await next(single.id);
+  const woken = await listener;
+  assert.equal(woken.code, 2);
+  assert.match(woken.err, /Step 2 fixed/);
+  await answer(second.structuredContent.id, rev, "approved");
+
+  const group = await call("link_create", { primary: asker, advisor: rev, request: "Check with two.", plan: true, also: [{ advisor: other }] });
+  await answer(group.id, rev, "approved");
+  const early = stop();
+  await stays("an early reviewer of a group keeps listening while the others answer");
+  await answer(group.group[1].id, other, "changes_requested");
+  await stays("and once the group asked for changes");
+  fs.writeFileSync(listenerFile(other), JSON.stringify({ pid: process.pid, beat: Date.now(), parent: process.pid }));
+  assert.match((await next(group.id)).content[0].text, /sent to all 2 reviewers/);
+  fs.rmSync(listenerFile(other), { force: true });
+  const wokenEarly = await early;
+  assert.equal(wokenEarly.code, 2);
+  assert.match(wokenEarly.err, /Step 2 fixed/);
+
+  const queued = await call("link_create", { primary: asker, advisor: rev, request: "Check again.", plan: true });
+  await answer(queued.id, rev, "changes_requested");
+  const open = path.join(registry, process.ppid + ".json");
+  fs.writeFileSync(open, JSON.stringify({ pid: process.ppid, entrypoint: "claude-desktop", sessionId: R, hostSessionId: host, status: "idle" }));
+  try {
+    const sent = await next(queued.id, "Queued round.");
+    assert.match(sent.content[0].text, /isn't listening right now: ask the user to send a message in it soon/);
+    assert.match(sent.content[0].text, new RegExp(`continue ${sent.structuredContent.id} with round_of`));
+    const request = state().messages.find((m) => m.linkId === sent.structuredContent.id && m.kind === "review-request");
+    assert.ok(request && !request.wokenAt && !request.readAt, "the round waits for that chat");
+    const taken = await stop();
+    assert.equal(taken.code, 2, "its next turn's Stop takes the round");
+    assert.match(taken.err, /Queued round\./);
+    assert.ok(taken.err.includes(request.id), taken.err);
+  } finally {
+    fs.rmSync(open, { force: true });
+  }
+
+  const left = await call("link_create", { primary: asker, advisor: rev, request: "Last one.", plan: true });
+  await answer(left.id, rev, "changes_requested");
+  assert.equal(awaitsRound(state(), rev), true);
+  await call("link_close", { endpoint: rev });
+  assert.equal(awaitsRound(state(), rev), false, "a reviewer that left waits for no next round");
 }
 
 // Exercise real broker withdrawal paths (timeout, reconcile close during lookup,
