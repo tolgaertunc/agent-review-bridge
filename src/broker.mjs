@@ -632,12 +632,17 @@ class BrokerState {
     s.messages = fresh.filter((m) => !done(m) || keepRead.has(m));
     s.notes = s.notes.filter((n) => !(n.deliveredAt && now - n.deliveredAt > DAY) && now - n.at < 7 * DAY);
     for (const [k, e] of Object.entries(s.endpoints ?? {})) if (now - Math.max(e.lastOkAt ?? 0, e.lastFailure?.at ?? 0, e.seen?.at ?? 0) > 7 * DAY) delete s.endpoints[k];
+    const dropLinks = [];
     for (const [id, l] of Object.entries(s.links)) {
-      // (a review with several reviewers is kept whole until it settles)
-      const open = l.group && s.links[l.group] && !s.links[l.group].groupDone;
-      if (!l.active && !open && now - (l.closedAt ?? l.createdAt) > 7 * DAY) delete s.links[id];
+      // Keep a group's whole roster while it settles and for a week after
+      // settlement so awaitsRound and round_of never lose an early member.
+      const lead = l.group ? s.links[l.group] : null;
+      const open = !!lead && !lead.groupDone;
+      const settledAt = Math.max(l.closedAt ?? l.createdAt, lead?.groupDoneAt ?? 0);
+      if (!l.active && !open && now - settledAt > 7 * DAY) dropLinks.push(id);
       else l.advisories = (l.advisories ?? []).slice(-50);
     }
+    for (const id of dropLinks) delete s.links[id];
     // the conversation of a reviewer the bridge runs itself, while a review
     // or an auto mode still names it
     const named = new Set([...Object.values(s.links).map((l) => l.advisor), ...Object.values(s.auto ?? {}).flatMap(reviewersOf)].map((e) => e?.id));
@@ -1628,6 +1633,17 @@ class BrokerState {
     if (changed && this.save() === true) this.dispatch();
   }
 
+  claudeTaken(chat) {
+    return (
+      Object.values(this.s.links).some((l) => sameEndpoint(l.advisor, chat)) ||
+      Object.values(this.s.auto ?? {}).some((e) => e?.on && reviewersOf(e).some((r) => sameEndpoint(r, chat)))
+    );
+  }
+
+  claimProvisional(endpoint) {
+    if (endpoint?.app === "claude" && this.s.provisional?.[endpoint.id]) delete this.s.provisional[endpoint.id];
+  }
+
   // A Claude chat made for a request (see op_reviewer_chat) that no review
   // or auto mode took by the end of its retry time listens no more
   expireProvisional(now) {
@@ -1635,10 +1651,7 @@ class BrokerState {
     for (const [id] of due) {
       delete this.s.provisional[id];
       const chat = { app: "claude", id };
-      const taken =
-        Object.values(this.s.links).some((l) => sameEndpoint(l.advisor, chat)) ||
-        Object.values(this.s.auto ?? {}).some((e) => e?.on && reviewersOf(e).some((r) => sameEndpoint(r, chat)));
-      if (!taken && this.s.desktopListeners) delete this.s.desktopListeners[id];
+      if (!this.claudeTaken(chat) && this.s.desktopListeners) delete this.s.desktopListeners[id];
     }
     return due.length > 0;
   }
@@ -2031,6 +2044,8 @@ class BrokerState {
     // paths named when turning it on start from their state at that moment
     for (const p of paths ?? []) entry.paths[p.path] ??= { approved: p.fp, base: p.head ?? null };
     this.s.auto = { ...(this.s.auto ?? {}), [key]: entry };
+    this.claimProvisional(reviewerOf(entry));
+    for (const x of entry.extra ?? []) this.claimProvisional(x.endpoint);
     this.retireChatWaits(endpoint, "reviewer changed");
     return autoView(entry);
   }
@@ -2047,6 +2062,7 @@ class BrokerState {
     noSelfReview(endpoint, [reviewer]);
     if (entry.everyTurn) noTurnReviews(reviewer);
     entry.reviewer = reviewer;
+    this.claimProvisional(reviewer);
     this.bumpAuto(autoKey(endpoint));
     this.unpark(entry);
     if (model && entry.model == null) entry.model = model;
@@ -2062,6 +2078,7 @@ class BrokerState {
     if (!x || x.endpoint) return { ok: true, stale: true };
     noSelfReview(endpoint, [reviewer]);
     x.endpoint = reviewer;
+    this.claimProvisional(reviewer);
     if (model && x.model == null) x.model = model;
     this.bumpAuto(autoKey(endpoint));
     return { ok: true };
@@ -2905,6 +2922,7 @@ class BrokerState {
   // a link's one request, once its reviewer is known
   sendReviewRequest(link) {
     if (!link.request || !link.advisor) return;
+    this.claimProvisional(link.advisor);
     const many = link.group ? this.groupOf(link.group).length : 0;
     const text = many ? `${link.request}\n\nThis review has ${many} reviewers, each asked on its own: the requester goes on only once all of you approve.` : link.request;
     this.post({ from: link.primary.app, toEndpoint: link.advisor, kind: "review-request", linkId: link.id, text });
@@ -3570,12 +3588,14 @@ class BrokerState {
 
   // A chat the bridge itself created to review: it stays one after
   // its link closes, so bridge_read_chat can refuse it for good
-  op_reviewer_chat({ endpoint }) {
+  op_reviewer_chat({ endpoint, reservedAt }) {
     if (!endpoint?.app || !endpoint?.id) throw new Error("this chat is unknown");
     this.s.reviewerChats = { ...(this.s.reviewerChats ?? {}), [`${endpoint.app}:${endpoint.id}`]: Date.now() };
     if (endpoint.app === "claude") {
-      this.s.provisional = { ...(this.s.provisional ?? {}), [endpoint.id]: Date.now() };
-      this.s.desktopListeners = { ...(this.s.desktopListeners ?? {}), [endpoint.id]: true };
+      const at = Number.isFinite(reservedAt) ? reservedAt : Date.now();
+      if (!this.claudeTaken(endpoint))
+        this.s.provisional = { ...(this.s.provisional ?? {}), [endpoint.id]: Math.min(this.s.provisional?.[endpoint.id] ?? at, at) };
+      this.s.desktopListeners = { ...(this.s.desktopListeners ?? {}), [endpoint.id]: this.s.desktopListeners?.[endpoint.id] || true };
       const lkeys = Object.keys(this.s.desktopListeners);
       if (lkeys.length > 500) delete this.s.desktopListeners[lkeys[0]];
     }
@@ -3708,12 +3728,13 @@ class BrokerState {
   // while it still holds itself. A refusal is never for good (a record
   // Desktop hasn't finished writing can match later), so the server may
   // report it again. Nothing changed: nothing saved.
-  op_host({ endpoint, hostId, arm = false, disarm = false }) {
+  op_host({ endpoint, hostId, arm = false, disarm = false, force = false }) {
     if (endpoint?.app !== "claude") throw new Error("not a Claude Desktop session id");
     if (disarm) {
       const inUse =
-        Object.values(this.s.links ?? {}).some((l) => l.active && onLink(l, endpoint)) ||
-        Object.values(this.s.auto ?? {}).some((e) => e?.on && reviewersOf(e).some((r) => sameEndpoint(r, endpoint)));
+        !force &&
+        (Object.values(this.s.links ?? {}).some((l) => l.active && onLink(l, endpoint)) ||
+          Object.values(this.s.auto ?? {}).some((e) => e?.on && reviewersOf(e).some((r) => sameEndpoint(r, endpoint))));
       if (inUse || !this.s.desktopListeners?.[endpoint.id]) return { ok: true, [UNCHANGED]: true };
       delete this.s.desktopListeners[endpoint.id];
       return { ok: true };

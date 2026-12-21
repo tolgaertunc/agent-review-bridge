@@ -448,9 +448,14 @@ try {
     const { call } = await import("../src/broker.mjs");
     const unused = { app: "claude", id: "d92bc2a8-0045-4045-900f-4cdf44987419" };
     const taken = { app: "claude", id: "e92bc2a8-0045-4045-900f-4cdf4498741a" };
-    await call("reviewer_chat", { endpoint: unused });
+    const firstAt = Date.now() - 350;
+    await call("reviewer_chat", { endpoint: unused, reservedAt: firstAt });
+    // A later retry must not extend provisional expiry past the original reservation deadline.
+    await call("reviewer_chat", { endpoint: unused, reservedAt: Date.now() });
+    assert.equal(state().provisional[unused.id], firstAt, "retry keeps original provisional deadline");
     await call("reviewer_chat", { endpoint: taken });
     await call("link_create", { primary: { app: "openai", id: "requester" }, advisor: taken, request: "Taken.", plan: true });
+    assert.ok(!(taken.id in (state().provisional ?? {})), "taken chat cleared from provisional immediately");
     process.env.AGENT_REVIEW_BRIDGE_TEST_RESERVATION_MS = "500";
     const expired = await until(() => {
       const s = state();
@@ -680,6 +685,22 @@ async function testCreation() {
       assert.equal(events().filter((s) => s === "seed").length, seeds, "no new seed");
       assert.deepEqual(pendingFiles(), []);
     }
+    // A retry near the end of the 30-minute reservation reports the remaining
+    // time rather than promising another full 30 minutes.
+    {
+      const ask = { on: true, paths: [dir], open: true, reviewer: "claude", model: "haiku", effort: "low", new_reviewer: true };
+      fs.writeFileSync(reject, "");
+      const firstTry = await tool("bridge_auto", ask);
+      assert.match(firstTry.content[0].text, /within 30 minutes/);
+      const pFile = path.join(dir, pendingFiles()[0]);
+      const saved = JSON.parse(fs.readFileSync(pFile, "utf8"));
+      fs.writeFileSync(pFile, JSON.stringify({ ...saved, at: Date.now() - 28 * 60_000 - 30_000 }));
+      const lateRetry = await tool("bridge_auto", ask);
+      fs.unlinkSync(reject);
+      assert.match(lateRetry.content[0].text, /within 2 minutes/, "retry reports remaining time from original deadline");
+      await auto(ask);
+      assert.deepEqual(pendingFiles(), []);
+    }
   } finally {
     await primary.close();
   }
@@ -750,6 +771,31 @@ async function testNextRounds(tool, call) {
   } finally {
     fs.rmSync(open, { force: true });
   }
+
+  // Reopening a closed, previously unarmed join reviewer via round_of + open=true
+  // must NOT leave it permanently in desktopListeners after approval; a prior arm
+  // on an armed reviewer is preserved.
+  const R2 = "a02bc2a8-0045-4045-900f-4cdf44987420";
+  const host2 = "local_" + R2;
+  const rev2 = { app: "claude", id: R2 };
+  fs.writeFileSync(path.join(org, host2 + ".json"), JSON.stringify({ sessionId: host2, cliSessionId: R2 }));
+  await call("host", { endpoint: rev2, hostId: host2 });
+  const stop2 = () => spawnHook("claude", "listen", { session_id: R2, hook_event_name: "Stop" }, { env: { ...process.env, CLAUDE_CODE_HOST_SESSION_ID: host2 }, killAfter: 15_000 });
+  const reopen = await call("link_create", { primary: asker, advisor: rev2, request: "Reopen join reviewer.", plan: true });
+  await answer(reopen.id, rev2, "changes_requested");
+  assert.ok(!(R2 in (state().desktopListeners ?? {})), "join reviewer starts unarmed");
+  const reopen2 = await tool("bridge_review", { round_of: reopen.id, kind: "plan", request: "Fixed after close.", open: true });
+  assert.ok(!(R2 in (state().desktopListeners ?? {})), "round-only wake arm cleared once link_continue installed active link");
+  await answer(reopen2.structuredContent.id, rev2, "approved");
+  assert.equal((await stop2()).code, 0, "reopened join reviewer exits cleanly after approval");
+  // Prior arm is preserved across round_of + open=true.
+  await call("host", { endpoint: rev2, hostId: host2, arm: true });
+  const keepArm = await call("link_create", { primary: asker, advisor: rev2, request: "Keep prior arm.", plan: true });
+  await answer(keepArm.id, rev2, "changes_requested");
+  const keepArm2 = await tool("bridge_review", { round_of: keepArm.id, kind: "plan", request: "Round 2 armed.", open: true });
+  assert.equal(state().desktopListeners?.[R2], host2, "prior arm preserved across round_of + open=true");
+  await answer(keepArm2.structuredContent.id, rev2, "approved");
+  await call("link_close", { endpoint: rev2 });
 
   const left = await call("link_create", { primary: asker, advisor: rev, request: "Last one.", plan: true });
   await answer(left.id, rev, "changes_requested");
@@ -933,4 +979,38 @@ async function testNoticeWithdrawals() {
       assert.equal(state().messages.find((m) => m.id === "m2").withdrawStatus, ${JSON.stringify(status)});
       process.exit(0);
     `);
+
+  // 5. A group whose first member answered > 7 days ago keeps its whole roster
+  // through settlement so awaitsRound and round_of stay valid after prune().
+  const aged = Date.now() - 8 * 24 * 3600_000;
+  const agedPrimary = { app: "openai", id: "req-aged-group" };
+  const agedRev1 = { app: "claude", id: "f92bc2a8-0045-4045-900f-4cdf4498741b" };
+  const agedRev2 = { app: "claude", id: "f92bc2a8-0045-4045-900f-4cdf4498741c" };
+  await inBroker(7, {
+    fakeCodex: {},
+    seed: {
+      protocol: 41,
+      saveSeq: 1,
+      seq: 5,
+      linkSeq: 2,
+      notes: [],
+      links: {
+        L1: { id: "L1", mode: "review", active: false, createdAt: aged, closedAt: aged, primary: agedPrimary, advisor: agedRev1, advisories: [{ at: aged, decision: "approved", text: "[APPROVED]" }], round: 1, plan: true, decision: "approved", group: "L1", members: ["L1", "L2"] },
+        L2: { id: "L2", mode: "review", active: true, createdAt: aged, primary: agedPrimary, advisor: agedRev2, advisories: [], round: 1, plan: true, group: "L1" },
+      },
+      messages: [
+        { id: "m2", from: "openai", to: "claude", toEndpoint: agedRev2, kind: "review-request", linkId: "L2", text: "Check", ts: aged, readAt: aged, wokenAt: aged },
+      ],
+    },
+  }, `
+    const { awaitsRound } = b;
+    await call("advise", { endpoint: ${JSON.stringify(agedRev2)}, requestId: "m2", decision: "changes_requested", note: "Fix", blocking: ["Fix it"] });
+    const st = state();
+    assert.ok(st.links.L1 && st.links.L2, "early-answered group member retained after settlement prune");
+    assert.equal(awaitsRound(st, ${JSON.stringify(agedRev1)}), true, "aged early member still awaits next round");
+    assert.equal(awaitsRound(st, ${JSON.stringify(agedRev2)}), true, "late member awaits next round");
+    const info = await call("round_info", { primary: ${JSON.stringify(agedPrimary)}, roundOf: "L1" });
+    assert.equal(info.group.length, 2, "round_of succeeds for settled group with aged early answer");
+    process.exit(0);
+  `);
 }

@@ -11,7 +11,7 @@ import { askForChat } from "./appchats.mjs";
 import { remember } from "./made.mjs";
 import { codexPermissions } from "./config.mjs";
 import { IS_MAC, antigravityPlugin, dataDir } from "./platform.mjs";
-import { CLAUDE_RESERVATION_MS, sameEndpoint, sleep } from "./common.mjs";
+import { CLAUDE_RESERVATION_MS, sameEndpoint, sleep, testNumber } from "./common.mjs";
 import { absent, listed, readJson } from "./files.mjs";
 
 export const NO_PLUGIN =
@@ -91,7 +91,7 @@ async function modelOf(h, bin, { model, effort }) {
 
 // Keep an imported or partially started session available for a retry by
 // the same requester and reviewer slot. Only hashes go into filenames.
-const PENDING_TTL = CLAUDE_RESERVATION_MS;
+const pendingTtl = () => testNumber("RESERVATION_MS", CLAUDE_RESERVATION_MS);
 // A reservation file as read now: absent, unreadable for now (kept: a busy
 // file mustn't cost a new seed), or what it holds (null when that isn't JSON)
 function readReservation(file) {
@@ -117,7 +117,7 @@ function prunePendingClaude() {
       const file = path.join(dir, name);
       const { saved, unreadable } = readReservation(file);
       if (unreadable) continue;
-      if (!Number.isFinite(saved?.at) || now - saved.at >= PENDING_TTL || !SESSION.test(saved?.id)) fs.rmSync(file, { force: true });
+      if (!Number.isFinite(saved?.at) || now - saved.at >= pendingTtl() || !SESSION.test(saved?.id)) fs.rmSync(file, { force: true });
     }
   } catch {
     // ignore cleanup failures
@@ -152,8 +152,8 @@ export function newArms() {
     add: (endpoint) => {
       if (!armed.some((e) => sameEndpoint(e, endpoint))) armed.push(endpoint);
     },
-    async release() {
-      for (const endpoint of armed) await call("host", { endpoint, disarm: true }).catch(() => {});
+    async release({ force = false } = {}) {
+      for (const endpoint of armed.splice(0)) await call("host", { endpoint, disarm: true, ...(force && { force: true }) }).catch(() => {});
     },
   };
 }
@@ -167,25 +167,29 @@ async function provisionClaude(options, owner, slot) {
     prunePendingClaude();
     let endpoint;
     let interrupted = false;
+    let reservedAt = null;
+    const ttl = pendingTtl();
     const kept = readReservation(pending);
     if (kept.unreadable) return { refused: "The saved Claude Desktop session reservation can't be read right now. Repeat the same request shortly." };
     const { saved } = kept;
-    if (saved && Date.now() - saved.at < PENDING_TTL && SESSION.test(saved.id)) {
+    if (saved && Number.isFinite(saved.at) && Date.now() - saved.at < ttl && SESSION.test(saved.id)) {
       endpoint = { app: "claude", id: saved.id, desktopCreated: true, model: options.model, effort: options.effort };
       interrupted = !!saved.interrupted;
+      reservedAt = saved.at;
     } else if (!kept.absent) {
       fs.rmSync(pending, { force: true });
     }
     if (!endpoint) {
       endpoint = await seedClaude(options, (id, meta) => {
         if (!id) return fs.rmSync(pending, { force: true });
+        reservedAt ??= Date.now();
         const tmp = pending + ".tmp";
-        fs.writeFileSync(tmp, JSON.stringify({ id, at: Date.now(), ...(meta?.interrupted && { interrupted: true }) }), { mode: 0o600 });
+        fs.writeFileSync(tmp, JSON.stringify({ id, at: reservedAt, ...(meta?.interrupted && { interrupted: true }) }), { mode: 0o600 });
         fs.renameSync(tmp, pending);
       });
     }
     try {
-      await call("reviewer_chat", { endpoint });
+      await call("reviewer_chat", { endpoint, reservedAt });
       const host = desktopChat(endpoint.id);
       const hostId = await activateClaude(endpoint.id, host, async () => (await call("reach", { endpoint })).listening, { importing: !host, allowOpen: options.allowOpen });
       if (!(await call("host", { endpoint, hostId, arm: true })).ok) throw new Error("Claude Desktop did not confirm its session.");
@@ -195,7 +199,13 @@ async function provisionClaude(options, owner, slot) {
         fs.rmSync(pending, { force: true });
         return { refused: `${e.message} The interrupted seed left no saved session, so the reservation was cleared. Repeat the request to create a fresh session.` };
       }
-      return { refused: `${e.message} Session ${endpoint.id} is reserved for a retry. Repeat the same request within 30 minutes.` };
+      const leftMs = Math.max(0, (reservedAt ?? Date.now()) + ttl - Date.now());
+      if (leftMs <= 0) {
+        fs.rmSync(pending, { force: true });
+        return { refused: `${e.message} The reservation for session ${endpoint.id} has expired. Repeat the request to create a fresh session.` };
+      }
+      const leftMin = Math.max(1, Math.ceil(leftMs / 60_000));
+      return { refused: `${e.message} Session ${endpoint.id} is reserved for a retry. Repeat the same request within ${leftMin} ${leftMin === 1 ? "minute" : "minutes"}.` };
     }
   }, "claude-creation.lock");
 }

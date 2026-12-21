@@ -665,6 +665,8 @@ server.registerTool(
       // 4. Sent
       if (round?.group) {
         const r = await handOver("link_continue", { primary, ...gate, roundOf: round_of, requests: reqs, plan: kind ? plan : undefined, threadId: thread_id, ...covers });
+        // A round-only wake arm only bridges reach() until link_continue installs the active link.
+        await arms.release({ force: true });
         committed = true;
         return withRules(
           `Round ${r.round} (${r.group.map((g) => `${g.id}, the ${chatName(g.advisor)}${g.retry ? ", a retry" : ""}`).join("; ")}) sent to all ${r.group.length} reviewers of ${round_of}: ` +
@@ -717,6 +719,8 @@ server.registerTool(
       const guard = toAuto && extras.some((x) => x.autoExtra != null);
       if (round) {
         const r = await handOver("link_continue", { primary, ...gate, roundOf: round_of, request: req.text, plan: kind ? plan : undefined, threadId: thread_id, ...covers });
+        // A round-only wake arm only bridges reach() until link_continue installs the active link.
+        await arms.release({ force: true });
         committed = true;
         return withRules(
           `${r.retry ? `Retry of round ${r.round}` : `Round ${r.round}`} (${r.id}) sent to the reviewer of ${round_of} (${["openai", "claude"].includes(r.advisor.app) ? `${r.advisor.app} chat ${r.advisor.id}` : `the ${chatName(r.advisor)}`}).${busy}${waitNote(queued, r.id)} The answer arrives as a new turn when it's ready. ${WAIT}`,
