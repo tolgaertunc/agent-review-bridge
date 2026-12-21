@@ -27,6 +27,19 @@ child.execFileSync = (bin, args, opts) => {
     fs.rmSync(file("closed"), { force: true });
   }
 };
+// The n-th text read of a pending-claude- reservation fails once (EBUSY), n
+// being what the file "busy-pending" holds (tracking the data folder reads
+// them too, as bytes)
+const readFile = fs.readFileSync;
+let pendingReads = 0;
+fs.readFileSync = (name, ...rest) => {
+  if (rest[0] === "utf8" && String(name).includes("pending-claude-") && fs.existsSync(file("busy-pending")) && ++pendingReads === Number(readFile(file("busy-pending"), "utf8"))) {
+    fs.rmSync(file("busy-pending"));
+    pendingReads = 0;
+    throw Object.assign(new Error("busy (test)"), { code: "EBUSY" });
+  }
+  return readFile(name, ...rest);
+};
 const run = promisify(child.execFile);
 child.execFile = child.execFile.bind(child);
 child.execFile[promisify.custom] = async (bin, args, opts) => {

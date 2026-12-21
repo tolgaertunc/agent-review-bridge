@@ -12,7 +12,7 @@ import { remember } from "./made.mjs";
 import { codexPermissions } from "./config.mjs";
 import { IS_MAC, antigravityPlugin, dataDir } from "./platform.mjs";
 import { sameEndpoint, sleep } from "./common.mjs";
-import { readJson } from "./files.mjs";
+import { absent, listed, readJson } from "./files.mjs";
 
 export const NO_PLUGIN =
   "the bridge isn't set up in the Antigravity App. The user can set it up with `node scripts/install.mjs --antigravity` in the bridge's folder (the App must be installed and signed in).";
@@ -92,19 +92,32 @@ async function modelOf(h, bin, { model, effort }) {
 // Keep an imported or partially started session available for a retry by
 // the same requester and reviewer slot. Only hashes go into filenames.
 const PENDING_TTL = 30 * 60_000;
+// A reservation file as read now: absent, unreadable for now (kept: a busy
+// file mustn't cost a new seed), or what it holds (null when that isn't JSON)
+function readReservation(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (e) {
+    return absent(e) ? { absent: true } : { unreadable: true };
+  }
+  try {
+    return { saved: JSON.parse(text) };
+  } catch {
+    return { saved: null };
+  }
+}
+
 function prunePendingClaude() {
   try {
     const dir = dataDir();
     const now = Date.now();
-    for (const name of fs.readdirSync(dir)) {
+    for (const name of listed(dir)) {
       if (!name.startsWith("pending-claude-") || name.endsWith(".tmp")) continue;
       const file = path.join(dir, name);
-      try {
-        const saved = JSON.parse(fs.readFileSync(file, "utf8"));
-        if (!Number.isFinite(saved?.at) || now - saved.at >= PENDING_TTL || !SESSION.test(saved?.id)) fs.rmSync(file, { force: true });
-      } catch {
-        fs.rmSync(file, { force: true });
-      }
+      const { saved, unreadable } = readReservation(file);
+      if (unreadable) continue;
+      if (!Number.isFinite(saved?.at) || now - saved.at >= PENDING_TTL || !SESSION.test(saved?.id)) fs.rmSync(file, { force: true });
     }
   } catch {
     // ignore cleanup failures
@@ -154,18 +167,14 @@ async function provisionClaude(options, owner, slot) {
     prunePendingClaude();
     let endpoint;
     let interrupted = false;
-    if (fs.existsSync(pending)) {
-      try {
-        const saved = JSON.parse(fs.readFileSync(pending, "utf8"));
-        if (Date.now() - saved.at < PENDING_TTL && SESSION.test(saved.id)) {
-          endpoint = { app: "claude", id: saved.id, desktopCreated: true, model: options.model, effort: options.effort };
-          interrupted = !!saved.interrupted;
-        } else {
-          fs.rmSync(pending, { force: true });
-        }
-      } catch {
-        fs.rmSync(pending, { force: true });
-      }
+    const kept = readReservation(pending);
+    if (kept.unreadable) return { refused: "The saved Claude Desktop session reservation can't be read right now. Repeat the same request shortly." };
+    const { saved } = kept;
+    if (saved && Date.now() - saved.at < PENDING_TTL && SESSION.test(saved.id)) {
+      endpoint = { app: "claude", id: saved.id, desktopCreated: true, model: options.model, effort: options.effort };
+      interrupted = !!saved.interrupted;
+    } else if (!kept.absent) {
+      fs.rmSync(pending, { force: true });
     }
     if (!endpoint) {
       endpoint = await seedClaude(options, (id, meta) => {

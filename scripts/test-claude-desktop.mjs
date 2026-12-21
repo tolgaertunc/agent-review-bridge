@@ -638,6 +638,27 @@ async function testCreation() {
     assert.equal(events().filter((s) => s === "seed").length, seedsAfterMultiFail + 1, "retry reused chat 1 reservation and seeded only chat 2");
     assert.ok(events().filter((s) => s === "seed").length >= seedsBeforeMulti + 2);
     assert.deepEqual(pendingFiles(), [], "all pending reservations committed after multi-chat auto_set");
+    // A reservation that can't be read for a moment is kept, never seeded anew:
+    // the prune pass (read 1) skips it, the retry's own read (read 2) refuses
+    for (const [read, model] of [["1", "opus"], ["2", "sonnet"]]) {
+      const ask = { on: true, paths: [dir], open: true, reviewer: "claude", model, new_reviewer: true };
+      fs.writeFileSync(reject, "");
+      const reserved = await tool("bridge_auto", ask);
+      fs.unlinkSync(reject);
+      assert.match(reserved.content[0].text, /reserved for a retry/);
+      assert.equal(pendingFiles().length, 1);
+      const seeds = events().filter((s) => s === "seed").length;
+      fs.writeFileSync(path.join(dir, "busy-pending"), read);
+      if (read === "2") {
+        assert.match((await tool("bridge_auto", ask)).content[0].text, /can't be read right now/);
+        assert.equal(pendingFiles().length, 1, "an unreadable reservation is kept");
+      }
+      const reused = (await auto(ask)).reviewer;
+      assert.ok(!fs.existsSync(path.join(dir, "busy-pending")), "the busy read happened");
+      assert.ok(reserved.content[0].text.includes(reused.id), "the retry reuses the reserved session");
+      assert.equal(events().filter((s) => s === "seed").length, seeds, "no new seed");
+      assert.deepEqual(pendingFiles(), []);
+    }
   } finally {
     await primary.close();
   }
