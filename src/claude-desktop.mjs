@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { IS_MAC, dataDir, claudeConfigDir, claudeDesktopSessionsDir, claudeSessionUrl, commandOf, desktopHostOf, findClaudeCli, openUrl } from "./platform.mjs";
 import { readConfig } from "./config.mjs";
 import { runEnv, CLAUDE_USER_ENV, historyOff, jsonLines } from "./headless.mjs";
-import { EVERY_TURN_BRIEF, REVIEWER_BRIEF, sleep } from "./common.mjs";
+import { EVERY_TURN_BRIEF, REVIEWER_BRIEF, errText, sleep } from "./common.mjs";
 import { listed, readJson } from "./files.mjs";
 
 const run = promisify(execFile);
@@ -47,6 +47,11 @@ export function hasMacOs15Lockf() {
   return Number.isFinite(major) && major >= 24;
 }
 export const claudeAutomationEnabled = () => readConfig().claudeDesktopAutomation === "on";
+const AUTOMATION_OFF = 'Claude Desktop automation is off in config.json. Set "claudeDesktopAutomation": "on" to enable it, or use reviewer=\'join\'.';
+const NEEDS_MACOS_15 = "Claude Desktop automation requires macOS 15 or newer. " + manual;
+function stillOn() {
+  if (!claudeAutomationEnabled()) throw new Error("Claude Desktop automation was turned off in config.json.");
+}
 export const canCreateClaude = () =>
   IS_MAC && !process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN && claudeAutomationEnabled() && hasMacOs15Lockf() && fs.existsSync(claudeDesktopSessionsDir()) && !!findClaudeCli() && hasSwift();
 
@@ -121,14 +126,19 @@ export function desktopProcess(id, hostId, preferredPid) {
 export const activeTurn = (rec) => rec?.status === "busy" && !rec.spare;
 
 let compiledHelper = null;
+function writableOnlyByUs(stat) {
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  return (stat.mode & 0o022) === 0 && (uid === null || stat.uid === uid);
+}
+const safeDir = (dir) => {
+  const stat = fs.lstatSync(dir);
+  return stat.isDirectory() && writableOnlyByUs(stat);
+};
 export function safeExecutable(binDir, file) {
   try {
-    const uid = typeof process.getuid === "function" ? process.getuid() : null;
-    const ds = fs.lstatSync(binDir);
-    if (!ds.isDirectory() || (ds.mode & 0o022) !== 0 || (uid !== null && ds.uid !== uid)) return false;
-    const fsStat = fs.lstatSync(file);
-    if (!fsStat.isFile() || (fsStat.mode & 0o022) !== 0 || (uid !== null && fsStat.uid !== uid)) return false;
-    return true;
+    if (!safeDir(binDir)) return false;
+    const stat = fs.lstatSync(file);
+    return stat.isFile() && writableOnlyByUs(stat);
   } catch {
     return false;
   }
@@ -151,9 +161,7 @@ export async function wakeBinary(helper, { compile = true } = {}) {
     }
     if (!compile) return null;
     fs.mkdirSync(binDir, { recursive: true, mode: 0o700 });
-    const ds = fs.lstatSync(binDir);
-    const uid = typeof process.getuid === "function" ? process.getuid() : null;
-    if (!ds.isDirectory() || (ds.mode & 0o022) !== 0 || (uid !== null && ds.uid !== uid)) return null;
+    if (!safeDir(binDir)) return null;
     const tmp = `${out}.tmp.${process.pid}.${crypto.randomBytes(3).toString("hex")}`;
     try {
       await run("/usr/bin/swiftc", ["-O", helper, "-o", tmp], { timeout: 30_000 });
@@ -190,9 +198,8 @@ async function composer(args, { compile = true } = {}) {
 
 export const checkDesktop = (opts) => composer(["--check"], opts);
 export async function checkCreation(allowOpen) {
-  if (!claudeAutomationEnabled())
-    throw new Error('Claude Desktop automation is off in config.json. Set "claudeDesktopAutomation": "on" to enable it, or use reviewer=\'join\'.');
-  if (!hasMacOs15Lockf()) throw new Error("Claude Desktop automation requires macOS 15 or newer. " + manual);
+  if (!claudeAutomationEnabled()) throw new Error(AUTOMATION_OFF);
+  if (!hasMacOs15Lockf()) throw new Error(NEEDS_MACOS_15);
   const off = historyOff("Claude Desktop");
   if (off) throw new Error(off);
   if (await checkDesktop() !== "running" && !allowOpen)
@@ -201,8 +208,7 @@ export async function checkCreation(allowOpen) {
 
 export async function seedClaude({ model, effort, name, everyTurn, cwd, allowOpen }, reserve) {
   await checkCreation(allowOpen);
-  if (!claudeAutomationEnabled())
-    throw new Error('Claude Desktop automation is off in config.json. Set "claudeDesktopAutomation": "on" to enable it, or use reviewer=\'join\'.');
+  if (!claudeAutomationEnabled()) throw new Error(AUTOMATION_OFF);
   const id = crypto.randomUUID();
   const args = ["-p", "--output-format", "json", "--session-id", id, "--name", name,
     "--safe-mode", "--strict-mcp-config", "--disable-slash-commands", "--tools", "",
@@ -279,13 +285,13 @@ export function probeHook(id, event, prompt, turnId) {
 
 export async function activateClaude(id, hostId, ready, options = {}) {
   if (!SESSION.test(id) || !IS_MAC || process.env.AGENT_REVIEW_BRIDGE_FAKE_OPEN) throw new Error("Claude Desktop automation requires macOS.");
-  if (!claudeAutomationEnabled()) throw new Error('Claude Desktop automation is off in config.json. Set "claudeDesktopAutomation": "on" to enable it, or use reviewer=\'join\'.');
-  if (!hasMacOs15Lockf()) throw new Error("Claude Desktop automation requires macOS 15 or newer. " + manual);
+  if (!claudeAutomationEnabled()) throw new Error(AUTOMATION_OFF);
+  if (!hasMacOs15Lockf()) throw new Error(NEEDS_MACOS_15);
   return withActivationLock(async () => {
-    if (!claudeAutomationEnabled()) throw new Error('Claude Desktop automation was turned off in config.json.');
+    stillOn();
     if (!options.importing && await ready()) return hostId;
     const status = options.background ? await composer(["--check-idle"]) : await checkDesktop();
-    if (!claudeAutomationEnabled()) throw new Error('Claude Desktop automation was turned off in config.json.');
+    stillOn();
     if (options.claim && !options.claim()) return hostId;
     if (status !== "running" && !options.allowOpen) throw new Error("Claude Desktop closed before activation. Ask before reopening it.");
     if (!options.importing && await ready()) return hostId;
@@ -294,12 +300,12 @@ export async function activateClaude(id, hostId, ready, options = {}) {
 }
 
 async function activate(id, hostId, ready, { importing, background, coldLaunch }) {
-  if (!claudeAutomationEnabled()) throw new Error('Claude Desktop automation was turned off in config.json.');
+  stillOn();
   if (importing) {
     try {
       openUrl("claude://resume?session=" + id);
     } catch (e) {
-      throw Object.assign(new Error("Claude Desktop did not open session " + id + ": " + (e.message || e)), { notOpened: true });
+      throw Object.assign(new Error("Claude Desktop did not open session " + id + ": " + errText(e)), { notOpened: true });
     }
   } else {
     if (!desktopHostOf(id, hostId)) throw new Error("Claude Desktop session changed.");
@@ -308,7 +314,7 @@ async function activate(id, hostId, ready, { importing, background, coldLaunch }
   const until = Date.now() + (coldLaunch ? 30_000 : 15_000);
   let live;
   while (Date.now() < until) {
-    if (!claudeAutomationEnabled()) throw new Error('Claude Desktop automation was turned off in config.json.');
+    stillOn();
     if (importing) hostId = desktopChat(id);
     if (hostId && desktopHostOf(id, hostId)) {
       const rec = desktopProcess(id, hostId);
@@ -323,7 +329,7 @@ async function activate(id, hostId, ready, { importing, background, coldLaunch }
   if (!live) throw Object.assign(new Error("Claude Desktop did not open session " + id), { notOpened: true });
   if (await ready()) return hostId;
   if (live.status === "idle") {
-    if (!claudeAutomationEnabled()) throw new Error('Claude Desktop automation was turned off in config.json.');
+    stillOn();
     if (!desktopHostOf(id, hostId)) throw new Error("Claude Desktop session changed.");
     const pendingProbe = readJson(marker(id));
     if (pendingProbe?.started && Date.now() - pendingProbe.at < 120_000)
