@@ -120,26 +120,29 @@ export function claudeCreationRefusal() {
   return "Creating a visible Claude reviewer requires Claude Desktop, Claude Code and Swift on macOS. Use reviewer='join' elsewhere.";
 }
 
-export async function verifyDesktopHosts(named) {
+// The Claude Desktop chats a call names, checked against Desktop's record
+// (and armed with arm=true)
+export async function hostDesktopChats(named, { arm = false, onArm } = {}) {
   for (const x of named) {
     if (x.made?.app !== "claude" || !x.hostId) continue;
-    if (!(await call("host", { endpoint: x.made, hostId: x.hostId, arm: false })).ok) return { refused: "No matching local Claude Desktop chat." };
-  }
-  return {};
-}
-
-export async function armDesktopChats(named, newlyArmed = []) {
-  for (const x of named) {
-    if (x.made?.app !== "claude" || !x.hostId) continue;
-    const r = await call("host", { endpoint: x.made, hostId: x.hostId, arm: true });
+    const r = await call("host", { endpoint: x.made, hostId: x.hostId, arm });
     if (!r.ok) return { refused: "No matching local Claude Desktop chat." };
-    if (r.newlyArmed && !newlyArmed.some((e) => sameEndpoint(e, x.made))) newlyArmed.push(x.made);
+    if (r.newlyArmed) onArm?.(x.made);
   }
   return {};
 }
 
-export async function disarmDesktopChats(endpoints) {
-  for (const endpoint of endpoints) await call("host", { endpoint, disarm: true }).catch(() => {});
+// The chats a call armed for itself, disarmed again unless it goes through
+export function newArms() {
+  const armed = [];
+  return {
+    add: (endpoint) => {
+      if (!armed.some((e) => sameEndpoint(e, endpoint))) armed.push(endpoint);
+    },
+    async release() {
+      for (const endpoint of armed) await call("host", { endpoint, disarm: true }).catch(() => {});
+    },
+  };
 }
 
 async function provisionClaude(options, owner, slot) {

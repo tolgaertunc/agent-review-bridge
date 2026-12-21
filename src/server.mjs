@@ -17,7 +17,7 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { call, keepOwner, HOST_ID, chatName, CLAUDE_WHERE, claudeDirectories, claudeProjectDir } from "./broker.mjs";
 import { activeTurn, checkCreation, activateClaude, canCreateClaude, desktopProcess, seedDirectory, SESSION } from "./claude-desktop.mjs";
-import { armDesktopChats, claudeCreationRefusal, disarmDesktopChats, makeNamed, newAppChat, newThread, NO_PLUGIN, REVIEWERS, THREAD_PREFIX, verifyDesktopHosts } from "./reviewers.mjs";
+import { claudeCreationRefusal, hostDesktopChats, makeNamed, newAppChat, newArms, newThread, NO_PLUGIN, REVIEWERS, THREAD_PREFIX } from "./reviewers.mjs";
 import { nextStep, NO_GROUP_EVERY_TURN } from "./review-messages.mjs";
 import { chatHost, hostNames, namedEndpoint } from "./client-capabilities.mjs";
 import { DECISIONS } from "./review-policy.mjs";
@@ -614,10 +614,7 @@ server.registerTool(
       if (r?.stale) handed = false; // refused: no link has them
       return r;
     };
-    const newlyArmed = [];
-    const onArm = (ep) => {
-      if (!newlyArmed.some((e) => sameEndpoint(e, ep))) newlyArmed.push(ep);
-    };
+    const arms = newArms();
     let committed = false;
     try {
       const req = reviewRequest({ side: SIDE, request, plan, paths, folder, includeDiff: include_diff, auto, scope: scoped ? claudeTurnPaths(folder, auto) : undefined, previous: round?.previous, each: round?.group?.map((g) => g.previous), patchDir: patch && patchDir(patch) });
@@ -636,12 +633,12 @@ server.registerTool(
         }
       }
       const namedChats = [main, ...(also ?? [])];
-      const verified = await verifyDesktopHosts(namedChats);
+      const verified = await hostDesktopChats(namedChats);
       if (verified.refused) return text(`Nothing was sent: ${verified.refused}`);
       const gate = {};
       for (const t of targets) {
         const isNamed = namedChats.some((x) => x.hostId && sameEndpoint(x.made, t));
-        const stop = await reach(t, { open, remember, gate, onArm: isNamed ? onArm : undefined });
+        const stop = await reach(t, { open, remember, gate, onArm: isNamed ? arms.add : undefined });
         if (stop) return stop;
       }
       if (targets.some((t) => t.app === "openai")) {
@@ -691,7 +688,7 @@ server.registerTool(
         if (x.autoExtra != null && (await call("auto_extra", { endpoint: primary, slot: x.autoExtra, reviewer: x.endpoint, model: t.model ?? x.model })).stale)
           return text(STALE_REVIEWERS);
       }
-      const armed = await armDesktopChats(namedChats, newlyArmed);
+      const armed = await hostDesktopChats(namedChats, { arm: true, onArm: arms.add });
       if (armed.refused) return text(`Nothing was sent: ${armed.refused}`);
       const alsoArg = extras.map((x) => ({ advisor: x.endpoint ?? null, ...(x.autoExtra != null && { autoExtra: x.autoExtra }) }));
       // how the user opens the extra reviewers' Codex chats, if nothing wakes them
@@ -762,7 +759,7 @@ server.registerTool(
       );
     } finally {
       if (patch && !handed) removePatches(patchDir(patch));
-      if (!committed && newlyArmed.length) await disarmDesktopChats(newlyArmed);
+      if (!committed) await arms.release();
     }
   },
 );
@@ -925,17 +922,14 @@ server.registerTool(
       }
     }
     const namedChats = [main, ...(also ?? [])];
-    const newlyArmed = [];
-    const onArm = (ep) => {
-      if (!newlyArmed.some((e) => sameEndpoint(e, ep))) newlyArmed.push(ep);
-    };
+    const arms = newArms();
     let committed = false;
     try {
-      const verified = await verifyDesktopHosts(namedChats);
+      const verified = await hostDesktopChats(namedChats);
       if (verified.refused) return text(`Nothing changed: ${verified.refused}`);
       for (const x of namedChats) {
         if (x.made?.app !== "claude") continue;
-        const stop = await reach(x.made, { open, remember, onArm: x.hostId ? onArm : undefined });
+        const stop = await reach(x.made, { open, remember, onArm: x.hostId ? arms.add : undefined });
         if (stop) return stop;
       }
       if (make.some((x) => x.reviewer === "claude")) {
@@ -974,7 +968,7 @@ server.registerTool(
         }
         if (made.refused) return text(`${made.refused} Nothing changed.`);
       }
-      const armed = await armDesktopChats(namedChats, newlyArmed);
+      const armed = await hostDesktopChats(namedChats, { arm: true, onArm: arms.add });
       if (armed.refused) return text(`Nothing changed: ${armed.refused}`);
       const entry = await call("auto_set", {
         endpoint,
@@ -1023,7 +1017,7 @@ server.registerTool(
         { ...entry, reviewer: kept ?? null, ...(joinCode && { joinCode }) },
       );
     } finally {
-      if (!committed && newlyArmed.length) await disarmDesktopChats(newlyArmed);
+      if (!committed) await arms.release();
     }
   },
 );
