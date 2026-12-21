@@ -1918,9 +1918,7 @@ class BrokerState {
           if (m.linkId === l.id && m.kind === "review-request") this.dropUndelivered(m, "auto mode turned off");
         this.retireLinkWaits(l.id, "auto mode turned off");
       }
-      for (const m of this.s.messages)
-        if (m.kind === "message" && (sameEndpoint(m.fromEndpoint, endpoint) || sameEndpoint(m.toEndpoint, endpoint)) && !this.openFor(m))
-          this.retireWaiting(m.id, "auto mode turned off");
+      this.retireChatWaits(endpoint, "auto mode turned off");
       return { on: false };
     }
     const prev = this.s.auto?.[key];
@@ -1967,9 +1965,7 @@ class BrokerState {
     // paths named when turning it on start from their state at that moment
     for (const p of paths ?? []) entry.paths[p.path] ??= { approved: p.fp, base: p.head ?? null };
     this.s.auto = { ...(this.s.auto ?? {}), [key]: entry };
-    for (const m of this.s.messages)
-      if (m.kind === "message" && (sameEndpoint(m.fromEndpoint, endpoint) || sameEndpoint(m.toEndpoint, endpoint)) && !this.openFor(m))
-        this.retireWaiting(m.id, "reviewer changed");
+    this.retireChatWaits(endpoint, "reviewer changed");
     return autoView(entry);
   }
 
@@ -3073,9 +3069,7 @@ class BrokerState {
           }
       }
     if (!linkId && endpoint)
-      for (const m of this.s.messages)
-        if (m.kind === "message" && (sameEndpoint(m.fromEndpoint, endpoint) || sameEndpoint(m.toEndpoint, endpoint)) && !this.openFor(m))
-          this.retireWaiting(m.id, "the review was closed");
+      this.retireChatWaits(endpoint, "the review was closed");
     for (const g of stopped) if (this.s.links[g]) Object.assign(this.s.links[g], { groupDone: true, groupDecision: "closed" });
     for (const g of groups) if (!stopped.has(g)) this.settleGroup(g);
     // the chats left without a reviewer are told how to get one at once
@@ -3378,6 +3372,12 @@ class BrokerState {
         }
       })
       .finally(() => { this.withdrawing.delete(m); });
+  }
+
+  // the waits of a chat's messages, sent or received, that can no longer be answered
+  retireChatWaits(endpoint, why) {
+    for (const m of this.s.messages)
+      if (m.kind === "message" && (sameEndpoint(m.fromEndpoint, endpoint) || sameEndpoint(m.toEndpoint, endpoint)) && !this.openFor(m)) this.retireWaiting(m.id, why);
   }
 
   retireLinkWaits(linkId, why) {
