@@ -83,7 +83,7 @@ assert.match(broken.get("Settings", "config.json").fix, /Fix the file's JSON/);
 assert.ok(Object.values(settings(broken)).every((row) => !row), "no setting listed");
 // valid values: each said, with nothing to fix (false is geminiWebSearch's off)
 const put = (cfg) => (fs.writeFileSync(cfgFile, JSON.stringify(cfg)), doctor());
-const good = { openClosedApps: "always", autoReviews: "every-turn", geminiWebSearch: false, codexWake: "never", codexSandbox: "danger-full-access", codexApprovals: "auto", readChatsInReviewers: "allow", claudeDesktopAutomation: "on" };
+const good = { openClosedApps: "always", autoReviews: "every-turn", geminiWebSearch: false, codexWake: "never", codexSandbox: "danger-full-access", codexApprovals: "auto", antigravityApprovals: "user", readChatsInReviewers: "allow", claudeDesktopAutomation: "on" };
 assert.deepEqual(Object.keys(good), Object.keys(SETTINGS), "all of them");
 const fine = put(good);
 assert.equal(fine.get("Settings", "config.json").detail, cfgFile);

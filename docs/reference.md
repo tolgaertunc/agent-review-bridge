@@ -164,6 +164,6 @@ Repository layout:
 - `src/readchat.mjs`, `src/chats.mjs`: reading chats (shared paging and texts; Claude Code sessions). ChatGPT threads are read in `src/codex.mjs`.
 - `src/rules.mjs`, `src/config.mjs`: your rules and settings. `src/platform.mjs`: OS paths and app launching.
 - `src/headless.mjs`: reviewers the bridge runs itself, one entry per command (Gemini, Codex and Claude); `src/headlessrun.mjs` runs one request apart from the bridge's own processes.
-- `src/antigravity.mjs`: the names and transcripts of the Antigravity App; `src/sidecar.mjs` hands messages to its chats; `src/appchats.mjs` makes chats there and keeps them read-only.
+- `src/antigravity.mjs`: the names and transcripts of the Antigravity App; `src/sidecar.mjs` hands messages to its chats; `src/appchats.mjs` makes chats there, with the App's file-writing tools refused.
 - `src/claude-desktop.mjs`, `src/claude-wake.swift`: opt-in macOS Claude Desktop automation (CLI seeding, session-record lookup, activation locking, and Accessibility composer verification/submission).
 - `scripts/`: installer, `doctor`, tests, and debugging helpers (`send.mjs`, `codex-thread.mjs`, `fake-claude-desktop.mjs`).

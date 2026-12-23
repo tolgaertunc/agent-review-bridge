@@ -24,7 +24,7 @@ export const threadName = (name) => (name.startsWith(THREAD_PREFIX) ? name : THR
 
 // A new ChatGPT thread: it reviews, it doesn't touch the project. Its sandbox
 // and approvals are the user's codexSandbox and codexApprovals (read-only and
-// the user by default), set again before each message (see dispatch).
+// auto by default), set again before each message (see dispatch).
 // It works in `cwd` (the calling chat's folder, else this server's), which
 // the result gives back as the folder the Codex CLI resumes it in.
 export async function newThread({ model, effort, name, seed, cwd = process.cwd(), project }) {

@@ -72,14 +72,14 @@ try {
   assert.equal(c.error, undefined);
   console.log("2c a byte order mark is fine; a user's own \"error\" key isn't taken for a read error");
 
-  // 2d the ChatGPT chats the bridge makes: read-only and the user approving by
+  // 2d the ChatGPT chats the bridge makes: read-only and auto approvals by
   // default and for anything else; each value as ChatGPT's app-server takes it,
   // with the approval policy always given
   for (const [file, sandbox, approvals] of [
-    [{}, "read-only", "user"],
+    [{}, "read-only", "auto"],
     [{ codexSandbox: "workspace-write", codexApprovals: "auto" }, "workspace-write", "auto"],
     [{ codexSandbox: "danger-full-access", codexApprovals: "user" }, "danger-full-access", "user"],
-    [{ codexSandbox: "write", codexApprovals: true }, "read-only", "user"],
+    [{ codexSandbox: "write", codexApprovals: true }, "read-only", "auto"],
   ]) {
     put(JSON.stringify(file));
     c = readConfig();
@@ -89,7 +89,7 @@ try {
   for (const sandbox of ["read-only", "workspace-write", "danger-full-access"])
     for (const approvals of ["user", "auto"])
       assert.deepEqual(codexPermissions({ codexSandbox: sandbox, codexApprovals: approvals }), { sandbox, approvalPolicy: "on-request", approvalsReviewer: reviewer[approvals] });
-  console.log("2d codexSandbox and codexApprovals: read-only and the user unless set to a known value; each as the app-server takes it");
+  console.log("2d codexSandbox and codexApprovals: read-only and auto unless set to a known value; each as the app-server takes it");
 
   // 2e values the settings don't take are named, next to the default used
   // instead (codexWake's is in the error); valid ones, and a file's own
@@ -329,7 +329,7 @@ try {
       assert.equal(st7().notes.filter((n) => n.to?.id === link.primary.id && /waits:/.test(n.text)).length, 1, "not told again");
       fs.writeFileSync(path.join(data7, "fake-codex.json"), JSON.stringify({}));
       await waitFor(() => deliveredTo("gm", "Narrowed."), "the held one to go once its settings can be set");
-      assert.deepEqual(events7().filter((e) => e.op === "fake-codex-settings").at(-1), { ...events7().filter((e) => e.op === "fake-codex-settings").at(-1), ok: true, permissions: { sandbox: "read-only", approvalPolicy: "on-request", approvalsReviewer: "user" } });
+      assert.deepEqual(events7().filter((e) => e.op === "fake-codex-settings").at(-1), { ...events7().filter((e) => e.op === "fake-codex-settings").at(-1), ok: true, permissions: { sandbox: "read-only", approvalPolicy: "on-request", approvalsReviewer: "auto_review" } });
       await waitFor(() => narrowed()?.dispatch?.state === "sent", "it to count as sent");
       assert.ok(st7().links[held.linkId].active, "and its review is still open for the answer");
 
@@ -345,7 +345,7 @@ try {
       const sentOpen = st7().messages.filter((m) => m.toEndpoint?.id === "gm" && /Open (one\.|two!)/.test(m.text ?? ""));
       assert.deepEqual(sentOpen.map((m) => [m.dispatch.state, m.dispatch.permissions]), [["sent", "not applied"], ["sent", "not applied"]], "both sent, neither with its settings applied");
       assert.equal(notApplied().length, 1, "told once");
-      assert.match(notApplied()[0].text, /config\.json asks for sandbox "read-only" with the user answering its requests; what that chat actually runs with isn't known/);
+      assert.match(notApplied()[0].text, /config\.json asks for sandbox "read-only" with ChatGPT's own reviewer answering its requests; what that chat actually runs with isn't known/);
       assert.ok(st7().permsUnapplied?.gm, "kept, for bridge_status");
       // bridge_status says it to the chats it concerns (the reviewer itself,
       // one it reviewed for), not to another chat; asked for no chat, to all
