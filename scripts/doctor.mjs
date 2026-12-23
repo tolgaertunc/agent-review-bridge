@@ -37,6 +37,7 @@ import {
   antigravityConfigDir,
   antigravityPlugin,
   desktopHostOf,
+  stableNode,
 } from "../src/platform.mjs";
 import { PLUGIN, SIDECAR } from "../src/antigravity.mjs";
 import { HEADLESS, commandOf } from "../src/headless.mjs";
@@ -322,7 +323,9 @@ function runs(cmd, shell) {
   else if (!block.includes(SERVER)) fail(A, "MCP server", "registered for another checkout", REINSTALL);
   else {
     const command = block.match(/command = '([^']+)'/)?.[1];
-    command && fs.existsSync(command) ? ok(A, "MCP server", "registered") : fail(A, "MCP server", `node not found at ${command}`, REINSTALL);
+    if (!command || !fs.existsSync(command)) fail(A, "MCP server", `node not found at ${command}`, REINSTALL);
+    else if (stableNode(command) !== command) warn(A, "MCP server", `registered with ${command}, a version of Node that a brew upgrade can delete; the bridge's hooks may be too`, REINSTALL);
+    else ok(A, "MCP server", "registered");
     /default_tools_approval_mode = "approve"/.test(block)
       ? ok(A, "tool approval", "approve")
       : warn(A, "tool approval", "bridge tools will ask for approval", "A woken thread can't wait for a click. " + REINSTALL);

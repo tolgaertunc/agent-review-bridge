@@ -358,8 +358,16 @@ function startableOnPath(name) {
   return null;
 }
 
+// process.execPath has links resolved: for Homebrew's node a version's folder
+// in the Cellar, which `brew upgrade` deletes, also under a running server.
+// Its opt link stays. (The Cellar can be in <prefix>/Homebrew.)
+export function stableNode(bin = process.execPath) {
+  const [, prefix, own = "", formula] = /^(.*?)(\/Homebrew)?\/Cellar\/([^/]+)\/[^/]+\/bin\/node$/.exec(bin) ?? [];
+  return (formula && [prefix + own, prefix].map((d) => `${d}/opt/${formula}/bin/node`).find((p) => runnable(p))) || bin;
+}
+
 // How to start a CLI: a script with this node, anything else as it is
-export const commandOf = (bin, args) => (SCRIPT.test(bin) ? [process.execPath, [bin, ...args]] : [bin, args]);
+export const commandOf = (bin, args) => (SCRIPT.test(bin) ? [stableNode(), [bin, ...args]] : [bin, args]);
 
 export const findCodexCli = () => locateCodexCli()?.path ?? null;
 

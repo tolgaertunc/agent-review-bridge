@@ -9,7 +9,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { shellArg } from "../src/git.mjs";
 import { DEFAULTS } from "../src/config.mjs";
-import { SERVER_ENV, locateCodexCli, commandOf } from "../src/platform.mjs";
+import { SERVER_ENV, locateCodexCli, commandOf, stableNode } from "../src/platform.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-install-"));
 const claudeDir = path.join(root, "claude");
@@ -222,7 +222,7 @@ console.log("old unmarked Codex registration replaced without a duplicate table"
   assert.equal(now().match(/^env_vars = /gm).length, 1);
   const entry = codexSees("get", "agent_review_bridge");
   if (entry) {
-    assert.equal(entry.transport.command, process.execPath);
+    assert.equal(entry.transport.command, stableNode());
     assert.deepEqual(entry.transport.env_vars, SERVER_ENV);
     assert.deepEqual(entry.transport.env, { AGENT_REVIEW_BRIDGE_PORT: "7458", NOTE: "[not_a_table]\n\n# not a comment" }, "Codex reads the user's env table with the block");
   }

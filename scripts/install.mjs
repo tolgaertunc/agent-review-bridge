@@ -30,13 +30,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { IS_WIN, SERVER_ENV, LISTEN_MAX_S, APP_HOOKS, dataDir, claudeConfigDir, codexHome, findClaudeCli, commandOf, antigravityConfigDir, antigravityPlugin } from "../src/platform.mjs";
+import { IS_WIN, SERVER_ENV, LISTEN_MAX_S, APP_HOOKS, dataDir, claudeConfigDir, codexHome, findClaudeCli, commandOf, antigravityConfigDir, antigravityPlugin, stableNode } from "../src/platform.mjs";
 import { PLUGIN, MCP_SERVER, SIDECAR } from "../src/antigravity.mjs";
 import { createConfig, configFile } from "../src/config.mjs";
 import { CLEANUP_COMMAND as CLEANUP } from "../src/made.mjs";
 
 const uninstall = process.argv.includes("--uninstall");
 const server = path.resolve(import.meta.dirname, "../src/server.mjs");
+const nodeBin = stableNode();
 const stamp = new Date().toISOString().replace(/[:.]/g, "-");
 const NAME = "agent-review-bridge";
 
@@ -47,7 +48,7 @@ function backup(file) {
 // Hooks (same JSON shape in Claude Code settings.json and Codex hooks.json).
 // Ours are recognised by the hook script path; other hooks are left alone.
 const hookScript = path.resolve(import.meta.dirname, "../src/hook.mjs");
-const hookCmd = (app, event) => `"${process.execPath}" "${hookScript}" --app ${app} --event ${event}`;
+const hookCmd = (app, event) => `"${nodeBin}" "${hookScript}" --app ${app} --event ${event}`;
 // any of this bridge's hooks, wherever its checkout was when they were
 // installed: a moved folder or a second checkout replaces them, never adds to
 // them (each hook would run twice)
@@ -71,12 +72,12 @@ function setHooks(cfg, wanted) {
 // Use node's space-free 8.3 path there (valid in PowerShell and cmd), or the
 // PowerShell call operator when short names are disabled on the volume.
 function codexWindowsCmd(event) {
-  let node = process.execPath;
+  let node = nodeBin;
   // AGENT_REVIEW_BRIDGE_NO_SHORT_NAMES: act as on a volume without 8.3 names (tests)
   if (!process.env.AGENT_REVIEW_BRIDGE_NO_SHORT_NAMES)
     try {
       // verbatim: Node's own quoting would mangle the quotes cmd needs here
-      const short = execFileSync("cmd.exe", [`/d /c for %I in ("${process.execPath}") do @echo %~sI`], { encoding: "utf8", windowsVerbatimArguments: true }).trim();
+      const short = execFileSync("cmd.exe", [`/d /c for %I in ("${nodeBin}") do @echo %~sI`], { encoding: "utf8", windowsVerbatimArguments: true }).trim();
       if (short && fs.existsSync(short)) node = short;
     } catch {
       // keep the long path
@@ -218,7 +219,7 @@ const serverOnly = "reach only the bridge's server, not its hooks. Set them in C
   const claude = findClaudeCli();
   const spec = {
     type: "stdio",
-    command: process.execPath,
+    command: nodeBin,
     // the session's own environment (CLAUDE_CODE_SESSION_ID) is inherited;
     // `${VAR}` in user-scope env is not expanded, so nothing to pass here
     args: [server, "--side", "claude"],
@@ -307,7 +308,7 @@ console.log(`${uninstall ? "removed" : "set"} the /${CLEANUP} command (Claude Co
   if (!uninstall) {
     text =
       text.trimEnd() +
-      `\n\n${begin}\n[${table.join(".")}]\ncommand = ${toml(process.execPath)}\nargs = [${toml(server)}, "--side", "openai"]\n` +
+      `\n\n${begin}\n[${table.join(".")}]\ncommand = ${toml(nodeBin)}\nargs = [${toml(server)}, "--side", "openai"]\n` +
       // passed by name, from ChatGPT Desktop's own environment: no value is
       // written here, and a changed one needs no reinstall
       `env_vars = ${JSON.stringify(SERVER_ENV)}\n` +
@@ -371,7 +372,7 @@ console.log(`${uninstall ? "removed" : "set"} the /${CLEANUP} command (Claude Co
     };
     const hook = (event) => ({ type: "command", command: hookCmd("antigravity", event), timeout: 20 });
     put("plugin.json", { name: PLUGIN, displayName: "Agent Review Bridge", version: "0.1.0", description: "Lets Gemini chats here review the work of Claude Code and ChatGPT chats." });
-    put("mcp_config.json", { mcpServers: { [MCP_SERVER]: { command: process.execPath, args: [server, "--side", "antigravity"] } } });
+    put("mcp_config.json", { mcpServers: { [MCP_SERVER]: { command: nodeBin, args: [server, "--side", "antigravity"] } } });
     put("hooks.json", { [PLUGIN]: { PreToolUse: [{ matcher: "call_mcp_tool|mcp_.*", hooks: [hook("approve")] }], Stop: [hook("stop")] } });
     // the cleanup command: a skill run as /agent-review-bridge-cleanup, never by the model
     const skill = path.join(plugin, "skills", CLEANUP, "SKILL.md");
@@ -380,7 +381,7 @@ console.log(`${uninstall ? "removed" : "set"} the /${CLEANUP} command (Claude Co
     put(path.join("sidecars", path.basename(SIDECAR), "sidecar.json"), {
       display_name: "Agent Review Bridge",
       description: "Hands review requests to the chats here that review.",
-      command: process.execPath,
+      command: nodeBin,
       args: [path.resolve(import.meta.dirname, "../src/sidecar.mjs")],
       restart_policy: "on-failure",
     });
