@@ -95,7 +95,7 @@ const REINSTALL = "Run `node scripts/install.mjs` from this checkout, then resta
   const MEANS = {
     openClosedApps: { ask: "you are asked before a closed app or session is opened", always: "closed apps and sessions are opened without asking" },
     autoReviews: { "key-moments": "auto mode: the agent asks for reviews when it matters", "every-turn": "auto mode: every turn is reviewed" },
-    geminiWebSearch: { on: "Gemini reviewers can search the web", off: "Gemini reviewers can't search the web" },
+    geminiWebSearch: { on: "Gemini reviewers can search the web", off: "Gemini reviewers the bridge runs can't search the web; its chats in the Antigravity App are told not to" },
     codexWake: {
       auto:
         wakeHere(config.codexWake) === "never"

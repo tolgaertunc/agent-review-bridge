@@ -14,7 +14,9 @@ import { configDir, chatgptDesktopInstalled } from "./platform.mjs";
 // user, or ChatGPT's own approval reviewer ("approve for me")
 const APPROVALS = { user: "user", auto: "auto_review" };
 
-// Every setting: the values it takes, and its default (none: not set)
+// Every setting: the values it takes, and its default (none: not set).
+// `unclear`: what holds instead of the default when the user's choice can't be
+// told (a value it doesn't take, a file that can't be used)
 export const SETTINGS = {
   openClosedApps: { values: ["ask", "always"], standard: "ask" },
   // auto mode: the agent asks at the moments that matter, or every turn is
@@ -30,7 +32,7 @@ export const SETTINGS = {
   codexApprovals: { values: Object.keys(APPROVALS), standard: "user" },
   // the same for a Gemini chat it makes in the Antigravity App, as the App's
   // presets: Request Review, Auto or Turbo
-  antigravityApprovals: { values: ["user", "auto", "turbo"], standard: "user" },
+  antigravityApprovals: { values: ["user", "auto", "turbo"], standard: "turbo", unclear: "user" },
   // may chats that review for another chat read the user's chats
   readChatsInReviewers: { values: ["allow"] },
   // may the bridge automate Claude Desktop on macOS (creating chats, UI probes,
@@ -44,7 +46,8 @@ export const valuesOf = (name) => SETTINGS[name].values.map((v) => JSON.stringif
 // turn it on)
 const meant = (name, value) => (name === "geminiWebSearch" && value === false ? "off" : value);
 const takes = (name, value) => value === undefined || SETTINGS[name].values.includes(meant(name, value));
-const inForce = (name, value) => (value !== undefined && takes(name, value) ? meant(name, value) : SETTINGS[name].standard);
+const unclear = (name) => SETTINGS[name].unclear ?? SETTINGS[name].standard;
+const inForce = (name, value) => (value === undefined ? SETTINGS[name].standard : takes(name, value) ? meant(name, value) : unclear(name));
 
 export const configFile = () => path.join(configDir(), "config.json");
 const asText = (settings) => JSON.stringify(settings, null, 2) + "\n";
@@ -57,6 +60,8 @@ function readRaw() {
   try {
     text = fs.readFileSync(configFile(), "utf8");
   } catch (e) {
+    // (a link whose target is gone isn't "no file": the user had settings there)
+    if (e.code === "ENOENT" && fs.lstatSync(configFile(), { throwIfNoEntry: false })) return { raw: {}, error: "is a link whose target isn't there", kind: "unreadable" };
     return e.code === "ENOENT" ? { raw: {}, found: false } : { raw: {}, error: `can't be read (${e.code ?? e.message})`, kind: "unreadable" };
   }
   try {
@@ -90,6 +95,7 @@ export function readConfig() {
   if (found) lastGood = read;
   else if (!error) lastGood = null;
   const raw = error ? (lastGood ?? {}) : read;
+  const lost = !!error && !lastGood;
   // codexWake decides whether ChatGPT Desktop is opened, so it is never
   // guessed: unset is "auto"; an unknown value or a file that can't be used
   // keeps the value last read, and with none it is null (unknown): messages
@@ -98,18 +104,18 @@ export function readConfig() {
   if (!error && !wakeBad) lastWake = raw.codexWake ?? DEFAULTS.codexWake;
   const problem = error ?? (wakeBad ? `has codexWake ${JSON.stringify(raw.codexWake)} (only ${valuesOf("codexWake")})` : null);
   const kept = [
-    error && (lastGood ? "the settings last read from it are kept" : "the defaults are used"),
+    error && (lastGood ? "the settings last read from it are kept" : 'the defaults are used, but antigravityApprovals is "user"'),
     lastWake === null ? "messages for ChatGPT chats wait" : wakeBad && !error && `codexWake stays ${JSON.stringify(lastWake)}, as last read`,
   ].filter(Boolean);
   // (an "error" the user put in the file isn't a problem reading it, nor are
   // the other names used for one below)
   const { error: _, errorKind: _kind, invalid: _invalid, ...settings } = raw;
-  // values a setting doesn't take, for doctor: its default is used instead
+  // values a setting doesn't take, for doctor: its default is used instead, or `unclear`
   // (codexWake's is in `error`)
   const invalid = Object.fromEntries(Object.keys(SETTINGS).flatMap((name) => (name === "codexWake" || takes(name, raw[name]) ? [] : [[name, raw[name]]])));
   return {
     ...settings,
-    ...Object.fromEntries(Object.keys(SETTINGS).map((name) => [name, inForce(name, raw[name])])),
+    ...Object.fromEntries(Object.keys(SETTINGS).map((name) => [name, lost ? unclear(name) : inForce(name, raw[name])])),
     codexWake: lastWake,
     ...(Object.keys(invalid).length && { invalid }),
     // and what's wrong, for what to fix: "unreadable", "json", or (the file

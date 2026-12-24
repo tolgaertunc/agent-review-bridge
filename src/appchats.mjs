@@ -55,8 +55,9 @@ export const madeIn = (id) => (CHAT_ID.test(id ?? "") ? (readJson(path.join(MADE
 // ------------------------------------------------------------- read-only
 // A chat made here can't change files with the App's file tools, nor with
 // commands inside the App's terminal sandbox (measured); the rest is told to
-// it. What leaves the sandbox without asking is antigravityApprovals, as the
-// App's own preset (a wait for the user there isn't seen by the bridge). The
+// it. Whether commands run in that sandbox at all (not with turbo, the
+// default), and what leaves it without asking, is antigravityApprovals, as
+// the App's own preset (a wait for the user there isn't seen by the bridge). The
 // App gives a sidecar a project of its own, which the chats it makes belong
 // to, and these rules go there: nothing else of the user's is touched.
 const PRESETS = { user: "AGENT_PERMISSION_PRESET_DEFAULT", auto: "AGENT_PERMISSION_PRESET_AUTO", turbo: "AGENT_PERMISSION_PRESET_TURBO" };

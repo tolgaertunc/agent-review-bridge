@@ -5,7 +5,7 @@ import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { brokerScript, eventsOf, ports, sleep, stateOf, waitFor } from "./testkit.mjs";
 
 const port = ports(import.meta.filename);
@@ -37,10 +37,10 @@ try {
   put("{ not json");
   c = readConfig();
   assert.equal(c.openClosedApps, "ask");
-  assert.match(c.error, /isn't valid JSON.*; the defaults are used until it's fixed$/);
+  assert.match(c.error, /isn't valid JSON.*; the defaults are used, but antigravityApprovals is "user" until it's fixed$/);
   assert.equal(c.codexWake, "auto", "no file was read before: its default stays");
   c = (await import("../src/config.mjs?start")).readConfig();
-  assert.match(c.error, /the defaults are used, and messages for ChatGPT chats wait until it's fixed$/);
+  assert.match(c.error, /the defaults are used, but antigravityApprovals is "user", and messages for ChatGPT chats wait until it's fixed$/);
   assert.equal(c.codexWake, null, "a process that never read the file doesn't guess whether to wake ChatGPT Desktop");
   put("[1, 2]");
   assert.match(readConfig().error, /isn't a JSON object/);
@@ -104,6 +104,30 @@ try {
   put(JSON.stringify({ openClosedApps: "always", invalid: { codexSandbox: 1 }, errorKind: "json" }));
   assert.deepEqual([readConfig().invalid, readConfig().errorKind], [undefined, undefined]);
   console.log("2e values the settings don't take are named");
+
+  // 2f antigravityApprovals: turbo when unset, asking whenever the user's
+  // choice can't be told
+  for (const [file, want] of [["{}", "turbo"], ['{"antigravityApprovals":"auto"}', "auto"], ['{"antigravityApprovals":"user"}', "user"], ['{"antigravityApprovals":"trubo"}', "user"], ['{"antigravityApprovals":null}', "user"]]) {
+    put(file);
+    assert.equal(readConfig().antigravityApprovals, want, file);
+  }
+  put('{"antigravityApprovals":"auto"}');
+  readConfig();
+  put("{broken");
+  assert.equal(readConfig().antigravityApprovals, "auto", "broken: the one last read");
+  const unread = execFileSync(process.execPath, ["--input-type=module", "-e", `const c = await import(${JSON.stringify(new URL("../src/config.mjs", import.meta.url).href)}); console.log(c.readConfig().antigravityApprovals)`], { encoding: "utf8" });
+  assert.equal(unread.trim(), "user", "broken, with none read before");
+  // a linked file whose target is gone isn't "no file"
+  if (process.platform !== "win32") {
+    const file = path.join(process.env.AGENT_REVIEW_BRIDGE_CONFIG_DIR, "config.json");
+    fs.rmSync(file);
+    assert.equal(readConfig().antigravityApprovals, "turbo", "no file: the default");
+    fs.symlinkSync(path.join(path.dirname(file), "gone.json"), file);
+    const c = readConfig();
+    assert.deepEqual([c.antigravityApprovals, c.errorKind], ["user", "unreadable"]);
+    fs.rmSync(file);
+  }
+  console.log("2f antigravityApprovals: turbo unless set; the user is asked when the setting is wrong or can't be read");
 
   // 3 broken after a good read: the settings last read stay, not the defaults
   put(JSON.stringify({ openClosedApps: "always" }));
