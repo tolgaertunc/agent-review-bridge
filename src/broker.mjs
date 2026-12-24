@@ -20,7 +20,7 @@ import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { activateClaude, canCreateClaude, desktopProcess, idleChat, SESSION } from "./claude-desktop.mjs";
-import { openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf, pidAlive, bridgePort } from "./platform.mjs";
+import { openUrl, openAntigravity, claudeSessionUrl, chatgptRunningAsync, HOST_ID, desktopHostOf, pidAlive, bridgePort, stableNode } from "./platform.mjs";
 import { claudeTurnPaths, autoKey, reviewerOf, reviewersOf, standingReviewer, pairedIn } from "./auto.mjs";
 import { chatHost, namedEndpoint, CLAUDE_WHERE } from "./client-capabilities.mjs";
 import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET, openElsewhere } from "./config.mjs";
@@ -450,7 +450,7 @@ function buildTurn(input) {
   return new Promise((resolve) => {
     let p;
     try {
-      p = spawn(process.execPath, [TURN_JOB], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
+      p = spawn(stableNode(), [TURN_JOB], { stdio: ["pipe", "pipe", "ignore"], windowsHide: true });
     } catch (e) {
       return resolve({ error: errText(e) });
     }
@@ -1203,7 +1203,7 @@ class BrokerState {
         const { args, env } = h.prepare(dir, { bin, cwd, setup, prompt, answerId: `${m.id}/${attempt}`, model: m.toEndpoint.model, effort: m.toEndpoint.effort, conversation: kept?.setup === setup ? kept.conversation : null });
         fs.writeFileSync(path.join(dir, "run.json"), JSON.stringify({ bin, args, cwd, limit: RUN_LIMIT(), env }), { mode: 0o600 });
         runFault("before");
-        const child = spawn(process.execPath, [HEADLESS_RUN, dir], { detached: true, stdio: "ignore", windowsHide: true });
+        const child = spawn(stableNode(), [HEADLESS_RUN, dir], { detached: true, stdio: "ignore", windowsHide: true });
         runFault("after");
         child.on("error", (e) => logEvent({ op: "run", id: m.id, attempt, error: errText(e) })); // found as never started
         child.on("exit", () => !this.retired && this.collectRuns());
