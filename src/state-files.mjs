@@ -17,7 +17,7 @@ export const PENDING_FILE = `${STATE_FILE}.pending`;
 const waitBuffer = new Int32Array(new SharedArrayBuffer(4));
 const waitSync = (ms) => Atomics.wait(waitBuffer, 0, 0, ms);
 const saveRetryMs = () => testNumber("SAVE_RETRY_MS", 50);
-export function renameRetry(from, to, tries = 20) {
+function renameRetry(from, to, tries = 20) {
   for (let i = 0; ; i++) {
     try {
       renameFault(to);

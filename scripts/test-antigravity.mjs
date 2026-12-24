@@ -40,13 +40,12 @@ const request = (linkId) => state().messages.find((m) => m.linkId === linkId && 
 const calls = () => (fs.existsSync(path.join(dir, "agentapi.log")) ? jsonLines(path.join(dir, "agentapi.log")) : []);
 const sentTimes = (id) => calls().filter((c) => c.text.includes(`request ${id} `)).length;
 const mode = (m, seed = null) => fs.writeFileSync(path.join(dir, "agentapi.json"), JSON.stringify({ mode: m, seed }));
-// the App's settings, and the project it has for the sidecar
-const settings = (user) => fs.writeFileSync(path.join(dir, "gemini", "config.json"), JSON.stringify({ userSettings: { enableTerminalSandbox: true, globalPermissionGrants: { allow: [] }, ...user } }));
+// the project the App has for the sidecar
 const projectFile = path.join(dir, "gemini", "projects", "p-ours.json");
 const project = () => JSON.parse(fs.readFileSync(projectFile, "utf8"));
 const freshProject = () => fs.writeFileSync(projectFile, JSON.stringify({ id: "p-ours", name: SIDECAR, projectResources: {}, permissionGrants: { permissionGrants: {}, v2Migrated: true }, sidecar: { sidecarId: SIDECAR } }));
 fs.mkdirSync(path.dirname(projectFile), { recursive: true });
-settings({});
+fs.writeFileSync(path.join(dir, "gemini", "config.json"), JSON.stringify({ userSettings: { globalPermissionGrants: { allow: [] } } }));
 freshProject();
 
 // a chat in the App, and what its transcript gets
@@ -425,11 +424,11 @@ console.log("6 only the bridge's own tools are approved by its hook");
   assert.ok(!chatMade.text.includes("Look at"), "nothing of the request in the first turn");
   const R = { app: "antigravity", id: chatMade.id };
   assert.match(one.text, new RegExp(`sent to the Gemini chat ${R.id} \\(gemini-4-neon-high\\) in Antigravity\\.[\\s\\S]*thread_id ${R.id}`));
-  assert.match(chatMade.text, /Run what the review needs without asking/);
-  const AUTO = "AGENT_PERMISSION_PRESET_AUTO";
-  const isReadOnly = (preset = AUTO) => {
+  assert.match(chatMade.text, /use no tools now/);
+  const PRESET = { user: "AGENT_PERMISSION_PRESET_DEFAULT", auto: "AGENT_PERMISSION_PRESET_AUTO", turbo: "AGENT_PERMISSION_PRESET_TURBO" };
+  const isReadOnly = (approvals = "user") => {
     const { permissionGrants: g, settings: t } = project();
-    return ["write_file(*)", `write_file(${fs.realpathSync.native(os.tmpdir())})`].every((r) => g.permissionGrants.deny?.includes(r)) && t?.permissionPreset === preset;
+    return ["write_file(*)", `write_file(${fs.realpathSync.native(os.tmpdir())})`].every((r) => g.permissionGrants.deny?.includes(r)) && t?.permissionPreset === PRESET[approvals];
   };
   assert.ok(isReadOnly());
   assert.equal(project().name, SIDECAR);
@@ -445,47 +444,46 @@ console.log("6 only the bridge's own tools are approved by its hook");
   const again = { reviewer: "antigravity", thread_id: R.id, request: "More.", paths: [repo] };
   await answer((await tool("bridge_review", again)).is.id, R);
   assert.equal(fs.statSync(projectFile).mtimeMs, written);
-  // antigravityApprovals "user": leaving the sandbox asks; with the sandbox off
-  // the user's own preset holds
+  // antigravityApprovals: the App's preset, looser and back again
   const config = path.join(dir, "config", "config.json");
-  fs.writeFileSync(config, '{ "antigravityApprovals": "user" }');
-  await answer((await tool("bridge_review", again)).is.id, R);
-  assert.ok(isReadOnly("AGENT_PERMISSION_PRESET_DEFAULT"));
-  // it can't be set (a folder that takes no files; Windows has no such mode, and root writes anyway):
-  // sent all the same, and the chat is told to stay in the sandbox
-  const toldToStay = (linkId) => /couldn't be set to ask/.test(calls().findLast((x) => x.text.includes(`request ${request(linkId).id} `)).text);
+  const approve = (value) => fs.writeFileSync(config, JSON.stringify({ antigravityApprovals: value }));
+  for (const value of ["auto", "turbo", "user"]) {
+    approve(value);
+    await answer((await tool("bridge_review", again)).is.id, R);
+    assert.ok(isReadOnly(value), value);
+  }
+  // it can't be set, so a looser one may still hold: nothing is sent, and the
+  // requester hears why. Turbo has none above it: sent all the same
+  const refused = async (value) => {
+    approve(value);
+    const id = (await tool("bridge_review", again)).is.id;
+    const told = await answerTo(id);
+    assert.equal(told.kind, "failed");
+    assert.match(told.text, new RegExp(`couldn't be set to antigravityApprovals "${value}"`));
+    assert.equal(sentTimes(request(id).id), 0);
+  };
+  // (a folder that takes no files; Windows has no such mode, and root writes anyway)
   if (process.platform !== "win32" && process.getuid() !== 0) {
-    fs.writeFileSync(projectFile, JSON.stringify({ ...project(), settings: { permissionPreset: AUTO } }));
+    fs.writeFileSync(projectFile, JSON.stringify({ ...project(), settings: { permissionPreset: PRESET.turbo } }));
     fs.chmodSync(path.dirname(projectFile), 0o500);
-    let stuck;
     try {
-      stuck = await tool("bridge_review", again);
-      await answer(stuck.is.id, R);
+      await refused("user");
+      await refused("auto");
     } finally {
       fs.chmodSync(path.dirname(projectFile), 0o700);
     }
-    assert.ok(isReadOnly(AUTO) && toldToStay(stuck.is.id));
     assert.deepEqual(fs.readdirSync(path.dirname(projectFile)), [path.basename(projectFile)], "nothing left beside it");
   }
-  const set = await tool("bridge_review", again);
-  await answer(set.is.id, R);
-  assert.ok(isReadOnly("AGENT_PERMISSION_PRESET_DEFAULT") && !toldToStay(set.is.id));
-  settings({ enableTerminalSandbox: false });
-  await answer((await tool("bridge_review", again)).is.id, R);
-  assert.deepEqual([project().settings.permissionPreset, project().permissionGrants.permissionGrants.deny.includes("write_file(*)")], [undefined, true]);
-  // back to auto, whatever the sandbox
-  fs.rmSync(config);
-  await answer((await tool("bridge_review", again)).is.id, R);
-  assert.ok(isReadOnly());
-  settings({});
-  // the project another's, or gone: it goes on all the same, and another's is
-  // never touched
+  // the project another's (never touched), or gone
   const foreign = JSON.stringify({ id: "p-ours", name: "mine", sidecar: { sidecarId: "other/x" } });
   for (const change of [() => fs.writeFileSync(projectFile, foreign), () => fs.rmSync(projectFile)]) {
     change();
+    await refused("user");
+    approve("turbo");
     await answer((await tool("bridge_review", again)).is.id, R);
     if (fs.existsSync(projectFile)) assert.equal(fs.readFileSync(projectFile, "utf8"), foreign);
   }
+  fs.rmSync(config);
   freshProject();
   // closed while the rules are being put back: not sent
   await kill(side);
@@ -582,7 +580,7 @@ console.log("6 only the bridge's own tools are approved by its hook");
   await kill(side);
   await c.close();
   fs.rmSync(repo, { recursive: true, force: true });
-  console.log("8 the bridge makes the chat in the App, with the model asked for, its rules first and then the review; nothing is held back when they can't be set; as auto mode's reviewer, kept, replaced, one of several, and not used once auto mode changed");
+  console.log("8 the bridge makes the chat in the App, with the model asked for, its rules first and then the review; nothing sent when they can't be set; as auto mode's reviewer, kept, replaced, one of several, and not used once auto mode changed");
 }
 
 // 9. the other way round: a Gemini chat in the App works and asks ChatGPT for

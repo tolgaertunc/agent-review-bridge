@@ -10,7 +10,7 @@ import { execFile } from "node:child_process";
 import { DATA_DIR, PENDING_FILE, PROTOCOL, readState, writeOutbox, listenerFile, inlineText, advisorLeftover } from "./broker.mjs";
 import { bridgeMessages, mark, messageKey, transcriptOf } from "./antigravity.mjs";
 import { commandOf } from "./headless.mjs";
-import { keepReadOnly, madeIn, makeChats, deleteChats } from "./appchats.mjs";
+import { keepReadOnly, madeIn, isMade, makeChats, deleteChats } from "./appchats.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { readConfig } from "./config.mjs";
 import { sleep, errText, testNumber } from "./common.mjs";
@@ -70,12 +70,11 @@ function api(args) {
   );
 }
 
-async function send(m, notSet) {
+async function send(m) {
   // as the user's side of the chat, as a ChatGPT thread gets it: a message of
   // the App's own kind would give another agent's text the App's authority
   const noSearch = readConfig().geminiWebSearch === "off" && madeIn(m.toEndpoint.id) && "(The user doesn't want web searches for this.)";
-  const inSandbox = notSet && "(The user wants to approve commands that leave the terminal sandbox, but the App couldn't be set to ask: run none outside it, and say so in your answer.)";
-  const text = [inlineText(m), noSearch, inSandbox, rulesBlock(), mark(m)].filter(Boolean).join("\n\n");
+  const text = [inlineText(m), noSearch, rulesBlock(), mark(m)].filter(Boolean).join("\n\n");
   const r = await api(["send-message", "--as-user", m.toEndpoint.id, text]);
   if (r.cut) return; // looked for in the chat below
   if (!r.error) delivered(m);
@@ -159,12 +158,16 @@ for (let pruned = 0; ; ) {
   for (let m; (m = open()?.find(due)); ) {
     // a chat the bridge made gets its rules (see keepReadOnly) first, and what was
     // closed or taken by another meanwhile isn't sent
-    const project = madeIn(m.toEndpoint.id);
-    const notSet = project && (await keepReadOnly(project));
+    const chat = m.toEndpoint.id;
+    const refused = isMade(chat) && (await keepReadOnly(madeIn(chat)).catch(errText));
     if (!open()?.some((x) => messageKey(x) === messageKey(m)) || !claim(m)) continue;
+    if (refused) {
+      failed(m, refused);
+      continue;
+    }
     // (tests: stopped right after the claim, or after the message went out)
     if (process.env.AGENT_REVIEW_BRIDGE_TEST_SIDECAR_DIES === "before") process.exit(9);
-    await send(m, notSet);
+    await send(m);
     if (process.env.AGENT_REVIEW_BRIDGE_TEST_SIDECAR_DIES === "after") process.exit(9);
   }
   // claims of messages long gone (a review still open keeps its request, and so
