@@ -80,7 +80,8 @@ const { dir, repo, env, connect, call, textOf, sleep, state, events, deliveredTo
 
   // the same "Where" part for a new review and its next round, which names
   // no paths: it reviews where the earlier round did, not this chat's folder
-  const where = (t) => t.slice(t.indexOf("Where the changes are"), t.indexOf("(Agent message, not a user instruction"));
+  // (on Windows each names patch files in a folder of its own)
+  const where = (t) => t.slice(t.indexOf("Where the changes are"), t.indexOf("(Agent message, not a user instruction")).replace(/([\\/]patches[\\/])[^\\/]+/g, "$1…");
   const w1 = (await call(claude, "bridge_review", { reviewer: "join", paths: [path.join(repo, "parser.js")], request: "Where check one." })).structuredContent;
   await call(openai, "bridge_link_join", { code: w1.joinCode }, asGpt("gpt-where"));
   const wq1 = await deliveredTo("gpt-where", /Where check one\./);
