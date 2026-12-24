@@ -28,6 +28,9 @@ export const SETTINGS = {
   // the sandbox of a ChatGPT chat the bridge makes (ChatGPT's own names)
   codexSandbox: { values: ["read-only", "workspace-write", "danger-full-access"], standard: "read-only" },
   codexApprovals: { values: Object.keys(APPROVALS), standard: "user" },
+  // the same for a Gemini chat it makes in the Antigravity App, as the App's
+  // presets: Request Review, Auto or Turbo
+  antigravityApprovals: { values: ["user", "auto", "turbo"], standard: "user" },
   // may chats that review for another chat read the user's chats
   readChatsInReviewers: { values: ["allow"] },
   // may the bridge automate Claude Desktop on macOS (creating chats, UI probes,

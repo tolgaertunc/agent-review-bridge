@@ -10,7 +10,7 @@ import { execFile } from "node:child_process";
 import { DATA_DIR, PENDING_FILE, PROTOCOL, readState, writeOutbox, listenerFile, inlineText, advisorLeftover } from "./broker.mjs";
 import { bridgeMessages, mark, messageKey, transcriptOf } from "./antigravity.mjs";
 import { commandOf } from "./headless.mjs";
-import { keepReadOnly, madeIn, makeChats, deleteChats } from "./appchats.mjs";
+import { keepReadOnly, madeIn, isMade, makeChats, deleteChats } from "./appchats.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { readConfig } from "./config.mjs";
 import { sleep, errText, testNumber } from "./common.mjs";
@@ -156,11 +156,15 @@ for (let pruned = 0; ; ) {
   await sleep(500);
   const due = (x) => !told.has(claimOf(x)) && (!fs.existsSync(claimOf(x)) || look(x));
   for (let m; (m = open()?.find(due)); ) {
-    // a chat the bridge made is kept from changing files: first, and what was
+    // a chat the bridge made gets its rules (see keepReadOnly) first, and what was
     // closed or taken by another meanwhile isn't sent
-    const project = madeIn(m.toEndpoint.id);
-    if (project) await keepReadOnly(project);
+    const chat = m.toEndpoint.id;
+    const refused = isMade(chat) && (await keepReadOnly(madeIn(chat)).catch(errText));
     if (!open()?.some((x) => messageKey(x) === messageKey(m)) || !claim(m)) continue;
+    if (refused) {
+      failed(m, refused);
+      continue;
+    }
     // (tests: stopped right after the claim, or after the message went out)
     if (process.env.AGENT_REVIEW_BRIDGE_TEST_SIDECAR_DIES === "before") process.exit(9);
     await send(m);

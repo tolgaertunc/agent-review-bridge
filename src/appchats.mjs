@@ -9,6 +9,7 @@ import crypto from "node:crypto";
 import { dataDir, antigravityConfigDir } from "./platform.mjs";
 import { tempFolders } from "./headless.mjs";
 import { SIDECAR, CHAT_ID } from "./antigravity.mjs";
+import { readConfig } from "./config.mjs";
 import { REVIEWER_BRIEF, EVERY_TURN_BRIEF, sleep, errText, testNumber } from "./common.mjs";
 import { absent, readJson } from "./files.mjs";
 
@@ -23,7 +24,12 @@ const put = (f, value) => {
   fs.mkdirSync(path.dirname(f), { recursive: true, mode: 0o700 });
   const tmp = `${f}.${crypto.randomUUID()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: 0o600 });
-  fs.renameSync(tmp, f);
+  try {
+    fs.renameSync(tmp, f);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
 };
 
 async function answered(at, waitMs, notTaken, notFinished, notWithdrawn) {
@@ -47,38 +53,45 @@ async function answered(at, waitMs, notTaken, notFinished, notWithdrawn) {
 export const madeIn = (id) => (CHAT_ID.test(id ?? "") ? (readJson(path.join(MADE, id.toLowerCase()))?.project ?? null) : null);
 
 // ------------------------------------------------------------- read-only
-// A chat made here can't change files with the App's file tools, and, while
-// the user keeps the App's terminal sandbox on, not with commands either
-// (measured); the rest is told to it. The App gives a sidecar a project of its
-// own, which the chats it makes belong to, and these rules go there: nothing
-// else of the user's is touched, and nothing is refused or held back if they
-// can't be set.
-const PRESET = "AGENT_PERMISSION_PRESET_DEFAULT";
+// A chat made here can't change files with the App's file tools, nor with
+// commands inside the App's terminal sandbox (measured); the rest is told to
+// it. What leaves the sandbox without asking is antigravityApprovals, as the
+// App's own preset (a wait for the user there isn't seen by the bridge). The
+// App gives a sidecar a project of its own, which the chats it makes belong
+// to, and these rules go there: nothing else of the user's is touched.
+const PRESETS = { user: "AGENT_PERMISSION_PRESET_DEFAULT", auto: "AGENT_PERMISSION_PRESET_AUTO", turbo: "AGENT_PERMISSION_PRESET_TURBO" };
 const DENY = ["write_file(*)", ...tempFolders().map((p) => `write_file(${p})`)];
 
 // Puts the rules into that project if they aren't there, and leaves what else
 // is (say, something the user allowed in such a chat). Before a chat is made,
-// and before every message to one.
+// and before every message to one. Throws when that fails and the chat may
+// still run under a looser preset than the user's: nothing goes to it then.
 let settled = 0; // when the App has surely seen what was last written (it watches the file)
 export async function keepReadOnly(project) {
-  try {
-    const file = path.join(antigravityConfigDir(), "projects", `${path.basename(String(project))}.json`);
+  const file = path.join(antigravityConfigDir(), "projects", `${path.basename(String(project))}.json`);
+  for (let tries = 20; ; tries--) {
+    // both read again each time: the App or the user may just have changed one
+    const asked = readConfig().antigravityApprovals;
     const p = readJson(file);
-    if (p?.sidecar?.sidecarId !== SIDECAR) return; // no other project is touched
-    const rules = p.permissionGrants?.permissionGrants ?? {};
-    const had = Array.isArray(rules.deny) ? rules.deny : [];
-    const deny = [...had, ...DENY.filter((r) => !had.includes(r))];
-    // the preset only makes leaving the sandbox ask; without a sandbox it would
-    // make every command ask, so then the user's own holds
-    const { permissionPreset: preset, ...settings } = p.settings ?? {};
-    const sandbox = readJson(path.join(antigravityConfigDir(), "config.json"))?.userSettings?.enableTerminalSandbox === true;
-    const want = sandbox ? PRESET : preset === PRESET ? undefined : preset;
-    if (deny.length !== had.length || want !== preset) {
-      put(file, { ...p, permissionGrants: { ...p.permissionGrants, permissionGrants: { ...rules, deny }, v2Migrated: true }, settings: { ...settings, ...(want && { permissionPreset: want }) } });
-      settled = Date.now() + testNumber("RULES_MS", 1000);
+    const ours = p?.sidecar?.sidecarId === SIDECAR; // no other project is touched
+    const preset = ours ? p.settings?.permissionPreset : undefined;
+    let why = "its project for the bridge's plugin wasn't found";
+    if (ours) {
+      const rules = p.permissionGrants?.permissionGrants ?? {};
+      const had = Array.isArray(rules.deny) ? rules.deny : [];
+      const deny = [...had, ...DENY.filter((r) => !had.includes(r))];
+      if (deny.length === had.length && preset === PRESETS[asked]) break;
+      try {
+        put(file, { ...p, permissionGrants: { ...p.permissionGrants, permissionGrants: { ...rules, deny }, v2Migrated: true }, settings: { ...p.settings, permissionPreset: PRESETS[asked] } });
+        settled = Date.now() + testNumber("RULES_MS", 1000);
+        break;
+      } catch (e) {
+        why = errText(e);
+      }
     }
-  } catch {
-    // the chat is told to be read-only all the same
+    if (tries > 0) await sleep(50);
+    else if (asked === "turbo" || [PRESETS.user, PRESETS[asked]].includes(preset)) break;
+    else throw new Error(`the Antigravity App couldn't be set to antigravityApprovals ${JSON.stringify(asked)} (${why})`);
   }
   // (also while another chat or message waits for what it wrote)
   if (Date.now() < settled) await sleep(settled - Date.now());
@@ -90,8 +103,9 @@ export async function keepReadOnly(project) {
 // before any review goes there.
 const seedText = (uuid, everyTurn) =>
   `(bridge chat ${uuid}) ${everyTurn ? EVERY_TURN_BRIEF : REVIEWER_BRIEF} ` +
-  "Review read-only: don't change files. Reading and git work without asking. If a review really needs more, ask for it: the user may be there to approve; if they aren't, go on without it and say in your answer what you couldn't check. " +
-  "There is nothing to review yet: reply with one line, ready.";
+  "Review read-only: don't change the user's files. Run what the review really needs (git, tests, other repositories), outside the sandbox only if it has to be. " +
+  "If something isn't allowed or doesn't work, go on without it and say in your answer what you couldn't check. " +
+  "There is nothing to review yet: use no tools now and reply with one line, ready.";
 const SEED = /\(bridge chat ([0-9a-f-]{36})\)/;
 
 // From the MCP server: { id, model } or { refused }. (Not longer than the

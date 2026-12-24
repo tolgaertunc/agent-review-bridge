@@ -107,6 +107,11 @@ const REINSTALL = "Run `node scripts/install.mjs` from this checkout, then resta
       "danger-full-access": `${ASKED} no sandbox, so writing anywhere and the network`,
     },
     codexApprovals: { user: "you approve those chats' requests", auto: "ChatGPT's own reviewer approves those chats' requests for you" },
+    antigravityApprovals: {
+      user: "Gemini chats the bridge makes in the Antigravity App ask you before a command leaves the App's sandbox (without one, before every command)",
+      auto: "Gemini chats the bridge makes in the Antigravity App leave its sandbox without asking for what the App finds safe",
+      turbo: "Gemini chats the bridge makes in the Antigravity App run commands with no sandbox and hardly ever ask",
+    },
     readChatsInReviewers: { allow: "chats that review for another chat can read your chats", "not set": "chats that review for another chat can't read your chats" },
     claudeDesktopAutomation: {
       off: "macOS Claude Desktop UI automation is off (use reviewer='join', or set to 'on' to create/wake Desktop chats automatically)",

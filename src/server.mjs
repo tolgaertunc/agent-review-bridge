@@ -403,7 +403,7 @@ const OTHER_REVIEWERS =
   'For visible Claude Code on macOS use reviewer=\'claude\'. Creating a new Desktop chat is opt-in ("claudeDesktopAutomation": "on" in config.json; model e.g. haiku, effort for the seed only); thread_id takes an existing Claude Code session UUID. Desktop controls permissions. ' +
   "reviewer='gemini' has Gemini review it: the bridge runs Google's Antigravity CLI for it, read-only, with no chat in an app, and the answer comes back the same way " +
   "(model such as 'gemini-4-neon' with effort 'high'; one it doesn't offer is refused with the list). Gemini only answers reviews: it can't be messaged with bridge_send. " +
-  "reviewer='antigravity' has a Gemini chat in the Antigravity App review it, where the user can follow it: a new one the bridge makes, read-only (model and effort as for Gemini), " +
+  "reviewer='antigravity' has a Gemini chat in the Antigravity App review it, where the user can follow it: a new one the bridge makes, told to review read-only (model and effort as for Gemini), " +
   "or an open one (thread_id, the id the user copies from that chat), which keeps its own model and permissions. Use it when the user wants Gemini in the app; else 'gemini'. " +
   "reviewer='codex' has Codex review it the same way, run by the bridge with the Codex CLI (codex exec), read-only, with no chat in an app (model as Codex names it; effort low to ultra); " +
   "reviewer='openai' is a chat in ChatGPT Desktop instead. reviewer='claude-code' has Claude review it, run by the bridge with the Claude Code CLI (claude -p), with file reading tools only: " +
@@ -484,7 +484,7 @@ server.registerTool(
       "To have it reviewed by more than one chat (the user wants two approvals, say), name the others in `also`: it is approved only once all approve, and all their answers arrive together; " +
       "the next round (round_of) goes to all of them, each told what the others said. In auto mode, a review going to auto mode's reviewer goes to auto mode's extra reviewers too, unless `also` is given.",
     inputSchema: {
-      request: z.string().describe("What to review and what you want to know"),
+      request: z.string().describe("What to review and what you want to know. Don't forbid the reviewer tests, builds or the network unless the user wants that"),
       reviewer: z.enum(REVIEWERS).optional().describe("Where the reviewer runs (not needed with round_of, or in auto mode)"),
       round_of: z.string().optional().describe("Link id of the previous round (e.g. L7) to ask the same reviewer for the next round, or again after it got no answer; without paths it reviews the previous round's paths"),
       model: z.string().optional().describe("Claude model alias for a new Desktop chat, model for a new ChatGPT reviewer thread, as ChatGPT lists it (id or name), or for a reviewer the bridge runs itself"),
