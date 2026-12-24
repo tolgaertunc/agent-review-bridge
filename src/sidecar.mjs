@@ -9,7 +9,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { DATA_DIR, PENDING_FILE, PROTOCOL, readState, writeOutbox, listenerFile, inlineText, advisorLeftover } from "./broker.mjs";
 import { bridgeMessages, mark, messageKey, transcriptOf } from "./antigravity.mjs";
-import { agentapiCommand } from "./platform.mjs";
+import { agentapiCommand, IS_WIN } from "./platform.mjs";
 import { keepReadOnly, madeIn, isMade, makeChats, deleteChats } from "./appchats.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { readConfig } from "./config.mjs";
@@ -50,6 +50,13 @@ const failed = (m, why, maybe = false) => {
   writeOutbox("wake_failed", { key: messageKey(m), why, maybe });
 };
 
+// Windows starts no program with a command line over 32,767 characters, its
+// quoting included; agentapi takes a message no other way. A longer one stays
+// with the bridge, and the chat is told to read it there.
+const ROOM = testNumber("ARGV_ROOM", IS_WIN ? 30_000 : Infinity);
+const tooLong = (text) => text.length + (text.match(/["\\]/g)?.length ?? 0) > ROOM;
+const readItThere = (m) => ({ ...m, text: `(This message is too long to be handed over here. Before anything else, call bridge_receive with id "${m.id}": it returns all of it.)` });
+
 // agentapi: { out }, { error } in the App's words, or { cut } when it was
 // stopped in the middle
 function api(args) {
@@ -73,8 +80,9 @@ async function send(m) {
   // as the user's side of the chat, as a ChatGPT thread gets it: a message of
   // the App's own kind would give another agent's text the App's authority
   const noSearch = readConfig().geminiWebSearch === "off" && madeIn(m.toEndpoint.id) && "(The user doesn't want web searches for this.)";
-  const text = [inlineText(m), noSearch, rulesBlock(), mark(m)].filter(Boolean).join("\n\n");
-  const r = await api(["send-message", "--as-user", m.toEndpoint.id, text]);
+  const textOf = (x) => [inlineText(x), noSearch, rulesBlock(), mark(m)].filter(Boolean).join("\n\n");
+  const whole = textOf(m);
+  const r = await api(["send-message", "--as-user", m.toEndpoint.id, tooLong(whole) ? textOf(readItThere(m)) : whole]);
   if (r.cut) return; // looked for in the chat below
   if (!r.error) delivered(m);
   else if (/not.?found/i.test(r.error)) failed(m, "Antigravity has no chat with this id (it may have been deleted)");

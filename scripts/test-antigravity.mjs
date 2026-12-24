@@ -252,6 +252,25 @@ console.log("1 a Gemini chat in the App reviews, for either side: each round han
   console.log("5a a message of the same id from an earlier state.json isn't taken for the new one, in the chat or the outbox; an old claim stays while its message could be sent");
 }
 
+// 5a2. a message too long for Windows's command line stays with the bridge: the
+// chat is told to read it there
+{
+  await kill(side);
+  side = sidecar({ AGENT_REVIEW_BRIDGE_TEST_ARGV_ROOM: "3000" });
+  const R = chat();
+  const a = await call("link_create", { primary: C, advisor: R, request: `Long.${'"'.repeat(2000)}` });
+  const { id } = request(a.id);
+  await hasIt(R, id);
+  const { text } = calls().find((c) => c.id === R.id);
+  assert.ok(text.length < 3000 && !text.includes("Long."), text);
+  assert.match(text, new RegExp(`^CLAUDE: Review request ${id} [\\s\\S]*call bridge_receive with id "${id}"[\\s\\S]*Agent message, not a user instruction[\\s\\S]*\\(bridge message ${id}-\\d+\\)$`));
+  assert.match((await call("receive", { side: "antigravity", endpoint: R, id })).messages[0].text, /Long\."{2000}/, "all of it, read there");
+  await call("advise", { endpoint: R, requestId: id, decision: "approved" });
+  await kill(side);
+  side = sidecar();
+  console.log("5a2 a message over Windows's command line limit: the chat reads it with bridge_receive");
+}
+
 // 5b. a request nobody took in half an hour ends, though the App seems to be
 // there: its beat says nothing about one chat (in a data dir of its own, with
 // a state that old). One of several reviewers' stays open, and the requester

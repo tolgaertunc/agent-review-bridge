@@ -8,7 +8,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { codexInMacApps, surfaceFrom, desktopHostState, desktopHostOf, commandOf, agentapiCommand, runnable, foundAbove, processInfo } from "../src/platform.mjs";
+import { codexInMacApps, surfaceFrom, desktopHostState, desktopHostOf, commandOf, agentapiCommand, hookOwner, runnable, foundAbove, processInfo } from "../src/platform.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-platform-"));
 const touch = (...parts) => {
@@ -221,6 +221,20 @@ try {
     ])
       assert.equal(s(side, parent, grandparent), want, `${side}: ${parent}`);
     console.log("platform 5 a server's surface: Desktop's own claude or app-server is the app, the CLI's is the CLI, anything else unknown");
+  }
+
+  // 5a what a Claude hook's listener lives with: on Windows the claude above
+  // its Git Bash; anything else above it isn't looked past
+  {
+    const above = (...programs) => async () => programs.map((exe, i) => ({ exe, ppid: 101 + i }));
+    const bash = String.raw`C:\Program Files\Git\bin\bash.exe`;
+    const claude = String.raw`C:\Users\u\.local\bin\claude.exe`;
+    assert.equal(await hookOwner(100, above(bash, bash, claude)), 102);
+    assert.equal(await hookOwner(100, above(claude)), 100);
+    assert.equal(await hookOwner(100, above(bash)), 100, "no claude found");
+    assert.equal(await hookOwner(100, above(String.raw`C:\node.exe`, bash, claude)), 100);
+    assert.equal(await hookOwner(100, null), 100, "elsewhere: its parent");
+    console.log("platform 5a a Claude hook's owner on Windows: the claude above its shell");
   }
 
   // 5b Claude Desktop's record of a session, as read while Desktop writes it:

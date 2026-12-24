@@ -541,6 +541,19 @@ export function surfaceFrom(side, parent, grandparent) {
   return "unknown";
 }
 
+// The process a Claude hook lives and dies with. On Windows Claude Code runs
+// hooks in Git Bash, which goes on after a claude that was killed (measured):
+// there it is the claude above the hook's shells, if one is found.
+export async function hookOwner(ppid, chainOf = IS_WIN ? processChain : null) {
+  let pid = ppid;
+  for (const p of (await chainOf?.(ppid, 6)) ?? []) {
+    if (/\/claude(\.exe)?$/i.test(programOf(p))) return pid;
+    if (!/\/(ba)?sh(\.exe)?$/i.test(programOf(p))) break;
+    pid = p.ppid;
+  }
+  return ppid;
+}
+
 // This server's surface (see surfaceFrom) and its own start (see
 // processInfo), { surface, start }, looked up once: a parent doesn't change
 // for as long as its child runs

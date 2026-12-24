@@ -366,8 +366,8 @@ console.log("1c the cleanup: the headless reviewer's conversations are on record
 // unless given), refused with the list otherwise
 {
   const list = await HEADLESS.gemini.models(process.env.AGENT_REVIEW_BRIDGE_AGY_BIN);
-  assert.equal(list.length, 4, "only Gemini's own");
-  for (const [model, effort, slug] of [["gemini-4-neon-high", undefined, "gemini-4-neon-high"], ["Gemini 4 Neon (Medium)", undefined, "gemini-4-neon-medium"], ["gemini-4-neon", "medium", "gemini-4-neon-medium"], ["neon", undefined, "gemini-4-neon-high"], ["Hydrogen", "Medium", "gemini-4-hydrogen-medium"], ["gemini-4-neon-high", "high", "gemini-4-neon-high"]])
+  assert.equal(list.length, 5, "only Gemini's own, without its orchestrators");
+  for (const [model, effort, slug] of [["gemini-4-neon-high", undefined, "gemini-4-neon-high"], ["Gemini 4 Neon (Medium)", undefined, "gemini-4-neon-medium"], ["gemini-4-neon", "medium", "gemini-4-neon-medium"], ["neon", undefined, "gemini-4-neon-high"], ["Hydrogen", "Medium", "gemini-4-hydrogen-medium"], ["gemini-4-neon-high", "high", "gemini-4-neon-high"], ["gemini-helium", "high", "gemini-helium-high"]])
     assert.equal(pickModel(list, model, effort).slug, slug, `${model} ${effort}`);
   for (const [model, effort] of [["gemini-5", undefined], ["neon", "xhigh"], ["gemini-4-neon-high", "medium"], [undefined, "high"], ["4", undefined]]) assert.match(pickModel(list, model, effort).refused, /isn't one it offers\. Available: gemini-4-neon-high/, `${model} ${effort}`);
   console.log("8 models: slug, name, or model and effort apart; others refused with the list");

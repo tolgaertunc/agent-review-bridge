@@ -32,7 +32,7 @@ import { absent } from "./files.mjs";
 import fs from "node:fs";
 import path from "node:path";
 import { desktopProcess, probeHook } from "./claude-desktop.mjs";
-import { desktopHostOf, HOST_ID, IS_MAC, LISTEN_MAX_S, pidAlive } from "./platform.mjs";
+import { desktopHostOf, hookOwner, HOST_ID, IS_MAC, LISTEN_MAX_S, pidAlive } from "./platform.mjs";
 import { STATE_FILE, notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, claudeProjectDir, DATA_DIR, PENDING_FILE, HOST_NOTICE, REVIEWER_ROLE, bridgePrompt, advisorNote, awaitsRound } from "./broker.mjs";
 import { baseline, fingerprint, withinBudget, checkoutFolders } from "./git.mjs";
 import { stampPrompt } from "./made.mjs";
@@ -556,6 +556,8 @@ if (event === "listen") {
   const writeMe = () => fs.writeFileSync(file, JSON.stringify(me));
   writeMe();
   hookLog({ armed: process.pid });
+  // (looked up while it already listens: it takes a while on Windows)
+  if (app === "claude") hookOwner(parent).then((pid) => (me.parent = pid));
   const stillMine = () => {
     try {
       return JSON.parse(fs.readFileSync(file, "utf8")).pid === process.pid;
@@ -567,7 +569,7 @@ if (event === "listen") {
   // (looked at again after a while even unchanged: a reviewer's wait for a
   // next round runs out with time alone)
   let recheckAt = 0;
-  const parentGone = () => parent <= 1 || process.ppid !== parent || !pidAlive(parent);
+  const parentGone = () => parent <= 1 || process.ppid !== parent || !pidAlive(parent) || !pidAlive(me.parent);
   const retire = () => {
     if (stillMine()) fs.rmSync(file, { force: true });
     process.exit(0);

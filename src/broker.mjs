@@ -162,7 +162,7 @@ const CANT_READ =
 for (const d of [DATA_DIR, OUTBOX_DIR, LISTENERS_DIR, TURNS_DIR]) fs.mkdirSync(d, { recursive: true });
 
 // an auto mode entry as tools show it: without the turns' own texts
-const autoView = ({ jobs, turn, facts, parked, told, closedLooks, ...e }) => ({ ...e, ...(e.everyTurn && { waiting: (jobs ?? []).length, ...(parked?.length && { setAside: parked.length }) }) });
+const autoView = ({ jobs, turn, facts, parked, told, closedLooks, startUnseen, ...e }) => ({ ...e, ...(e.everyTurn && { waiting: (jobs ?? []).length, ...(parked?.length && { setAside: parked.length }) }) });
 
 // a chat as the bridge names it to agents
 // (a reviewer the bridge runs itself has no chat in an app: its model names it)
@@ -2025,6 +2025,9 @@ class BrokerState {
     // was approved stays when it switches
     if (everyTurn !== undefined && !!everyTurn !== !!entry.everyTurn) {
       entry.everyTurn = !!everyTurn;
+      // the turn it is switched on in, with what each path holds (see queueTurn)
+      if (everyTurn) entry.startUnseen = Object.fromEntries((paths ?? []).map((p) => [p.path, p.fp ?? null]));
+      else delete entry.startUnseen;
       Object.assign(entry, { jobs: [], parked: [], turn: null, rounds: 0, stopped: false, chain: null });
     }
     if (model !== undefined) entry.model = model;
@@ -2157,6 +2160,7 @@ class BrokerState {
       if (!own) t.text = [t.text, `${MID_TURN}\n${prompt}`].filter(Boolean).join("\n\n").slice(0, MAX_PROMPT);
       return true;
     }
+    delete entry.startUnseen;
     // when the turn started is the hook's time, not when this ran
     entry.turn = { turnId: turnId ?? null, text: own ? null : prompt.slice(0, MAX_PROMPT), at: at ?? Date.now() };
     if (!own) Object.assign(entry, { generation: (entry.generation ?? 0) + 1, rounds: 0, stopped: false, chain: null, lastRejected: null });
@@ -2169,6 +2173,10 @@ class BrokerState {
   queueTurn(entry, endpoint, { turnId, lastMessage, cwd, scope, visited, scopeUncertain, base, snap, ends, at, more }) {
     const t = entry.turn && (!entry.turn.turnId || !turnId || entry.turn.turnId === turnId) ? entry.turn : null;
     entry.turn = null;
+    // its prompt came before every turn was reviewed: who started it, and what
+    // it changed until then, isn't known
+    const startUnseen = t ? null : entry.startUnseen;
+    delete entry.startUnseen;
     const since = t?.at ?? entry.lastEnd ?? entry.since ?? 0;
     entry.lastEnd = Date.now();
     if (entry.stopped) {
@@ -2190,6 +2198,7 @@ class BrokerState {
       turnId: turnId ?? null,
       generation: entry.generation ?? 0,
       startedAt: t?.at ?? null,
+      ...(startUnseen && { startUnseen }),
       at: Date.now(),
       prompt: t?.text ?? null,
       lastMessage: String(lastMessage ?? "").slice(0, MAX_ANSWER),
@@ -2328,6 +2337,13 @@ class BrokerState {
       logEvent({ op: "turn_not_reviewed", job: job.id, why: "stopped" });
       return true;
     }
+    // (as the Stop hook found each path, whatever happened since: one it had
+    // no time for isn't known to be unchanged)
+    const could = [...(job.scope ?? job.tracked ?? []), ...Object.keys(job.visited ?? {})];
+    if (job.startUnseen && !job.scopeUncertain && could.length && could.every((p) => job.ends?.[p] && job.ends[p] === job.startUnseen[p])) {
+      logEvent({ op: "turn_not_reviewed", job: job.id, why: "nothing changed since it was turned on" });
+      return true;
+    }
     const reviewer = reviewerOf(entry);
     if (!reviewer) {
       // how to get one: the code still waiting for it, else a new one
@@ -2461,6 +2477,7 @@ class BrokerState {
       turnId: job.turnId,
       prompt: job.prompt,
       fixTurn: !!(prev || failed?.roundOf),
+      startUnseen: !!job.startUnseen,
       heading: failed
         ? this.retryHeading(failed, round)
         : prev

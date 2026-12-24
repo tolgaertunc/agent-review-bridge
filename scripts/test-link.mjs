@@ -696,6 +696,54 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
   console.log("30 mid-turn: messages typed during a turn join its task, notices are ignored, the baseline holds; new or missing ids start a turn");
 }
 
+// 30b. the turn auto mode was turned on in, whose start nobody saw: not sent
+// when nothing changed since, whatever happens before a reviewer is there;
+// sent when something did, not as "not the user's"
+{
+  const { fingerprint } = await import("../src/git.mjs");
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-first-"));
+  gitFor(work)("init", "-q");
+  const write = (text) => fs.writeFileSync(path.join(work, "d.js"), text);
+  for (const app of ["claude", "openai"]) {
+    const G = { app: "openai", id: `gpt-first-turn-${app}` };
+    const asked = () => state().messages.filter((m) => m.kind === "review-request" && sameTo(m.toEndpoint, G));
+    const [quiet, busy] = ["quiet", "busy"].map((x) => ({ app, id: `${app}-first-turn-${x}` }));
+    const on = (endpoint) => call("auto_set", { endpoint, on: true, everyTurn: true, paths: [{ path: work, fp: fingerprint(work).hash, head: null }] });
+    const stop = async (endpoint, answer) => {
+      await runHook(app, "stop", { session_id: endpoint.id, cwd: work, last_assistant_message: answer });
+      await until(() => state().auto[`${app}:${endpoint.id}`].jobs?.every((j) => j.ends), 15000);
+    };
+    write("1\n");
+    for (const endpoint of [quiet, busy]) await on(endpoint);
+    await stop(quiet, "It's on.");
+    write("2\n"); // after its end
+    await stop(busy, "Changed it.");
+    write("1\n"); // taken back after its end
+    for (const endpoint of [quiet, busy]) await call("auto_set", { endpoint, on: true, reviewer: G });
+    const m = await until(() => asked()[0], 15000);
+    assert.match(m.text, /User's message:\n\(Not known: this way of reviewing was turned on during this turn\.\)\n\nAgent's final message:\nChanged it\./);
+    await call("advise", { endpoint: G, requestId: m.id, decision: "approved" });
+    await until(() => !state().auto[`${app}:${quiet.id}`].jobs?.length);
+    assert.equal(asked().length, 1, `${app}: the unchanged one isn't sent`);
+    for (const endpoint of [quiet, busy]) await call("auto_set", { endpoint, on: false });
+    // the Stop hook ran out of time for one of two paths: not taken as unchanged
+    const [a, b] = ["a", "b"].map((x) => path.join(work, x));
+    for (const [n, ends, sent] of [[1, { [a]: "A", [b]: "B" }, false], [2, { [a]: "A" }, true], [3, { [a]: "A", [b]: null }, true]]) {
+      const P = { app, id: `${app}-first-turn-cut-${n}` };
+      const R = { app: "openai", id: `gpt-first-turn-cut-${app}-${n}` };
+      await call("auto_set", { endpoint: P, on: true, everyTurn: true, paths: [{ path: a, fp: "A" }, { path: b, fp: "B" }] });
+      await call("turn_end", { endpoint: P, lastMessage: "Done.", cwd: work, scope: app === "claude" ? [a, b] : undefined, at: n, more: true });
+      await call("turn_facts", { endpoint: P, at: n, ends });
+      await call("auto_set", { endpoint: P, on: true, reviewer: R });
+      await until(() => !state().auto[`${app}:${P.id}`].jobs?.length, 15000);
+      assert.equal(state().messages.some((m) => m.kind === "review-request" && sameTo(m.toEndpoint, R)), sent, `${app}: ${JSON.stringify(ends)}`);
+      await call("auto_set", { endpoint: P, on: false });
+    }
+  }
+  fs.rmSync(work, { recursive: true, force: true });
+  console.log("30b the turn auto mode was turned on in, for either side: nothing sent without changes; with changes, its start is said to be unknown");
+}
+
 // 31. auto mode in the broker and the hooks: approvals cover the request's
 // content; plan approvals don't approve code; the end-of-turn check stops
 // unreviewed changes once, not while a review waits; the reminder counts
