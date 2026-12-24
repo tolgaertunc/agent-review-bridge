@@ -556,14 +556,15 @@ export async function hookOwner(ppid, chainOf = IS_WIN ? processChain : null) {
 
 // Is the Claude Code above this hook a one-off `claude -p`? It waits for its
 // background hooks before it answers (measured with 2.1.357), so a listener
-// would hold it for as long as it listens. (The variable, set for each
-// session, spares the others the look at the process.)
+// would hold it for as long as it listens. (The variable is 1 in Desktop's and
+// terminal sessions, measured on macOS: they listen whatever their prompt says.)
 export async function printMode(ppid) {
   if (process.env.CLAUDE_CODE_SESSION_ATTENDED !== "0") return false;
   const claude = await processInfo(Number(process.env.CLAUDE_PID) || (await hookOwner(ppid)));
   return hasPrintFlag(claude?.command ?? "");
 }
-// (Windows gives the arguments quoted: a prompt that mentions -p isn't the flag)
+// (Windows gives the arguments quoted: a prompt that mentions -p isn't the
+// flag. ps doesn't, so there such a prompt counts as it)
 export const hasPrintFlag = (command) =>
   /\s(-p|--print)(\s|$)/.test(command.replace(/"(-p|--print)"/g, "$1").replace(/"(?:\\[\s\S]|[^"\\])*"/g, '""'));
 
