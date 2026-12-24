@@ -41,9 +41,9 @@ Use the same `reviewer` value in `bridge_review`, `bridge_auto` and their `also`
 | `claude` | Visible Claude Code chat on macOS | Create a chat (opt-in via `"claudeDesktopAutomation": "on"` in `config.json`) or supply its local Claude Code session UUID in `thread_id`. Creating or waking via UI requires macOS 15+, Claude Desktop, Claude Code, Swift and Accessibility. |
 | `join` | An existing chat that joins by code | Paste the code into the reviewer chat once. |
 | `antigravity` | Gemini chat in the Antigravity App | Create a chat or select one with `thread_id`. Requires the bridge plugin installed with `--antigravity`. |
-| `gemini` | Antigravity CLI (`agy`) | The bridge starts the reviewer and resumes its conversation in later rounds. |
+| `gemini` | Antigravity CLI (`agy`) | The bridge starts the reviewer and resumes its conversation in later rounds. On Windows its sandbox refuses git, so the request also names a patch file with the changes (for `openai` and `antigravity` too). |
 | `codex` | Codex CLI (`codex exec`) | The bridge starts a background review without opening a desktop chat. |
-| `claude-code` | Claude Code CLI (`claude -p`) | The reviewer reads files and a patch supplied by the bridge. It cannot review every turn because those requests carry a diff command instead of a patch. |
+| `claude-code` | Claude Code CLI (`claude -p`) | The reviewer reads files and a patch supplied by the bridge. It cannot review every turn because those requests rely on a diff command. |
 
 The three background runners accept review requests only. Interactive Claude Code and Codex CLI sessions can also request reviews. The `codexWake` setting controls whether Desktop is woken for delivery. The Antigravity App can request reviews at key moments or review another host's turns. Its own turns cannot be reviewed automatically, and interactive `agy` terminals cannot request reviews.
 

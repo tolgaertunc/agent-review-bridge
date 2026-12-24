@@ -464,7 +464,19 @@ export const HEADLESS = {
   },
 };
 
-// Every-turn requests contain a command for the diff rather than a patch file.
+// Reviewers whose sandbox refuses git every repository on Windows though it
+// lets them read files (measured, December 2026, with agy and ChatGPT
+// Desktop's read-only chats; not measured with the Antigravity App's).
+// "join": whoever joins with a code can be one of them
+const NO_GIT_ON_WINDOWS = ["gemini", "openai", "antigravity", "join"];
+// Whether a review by these apps carries its complete changes as patch files
+// too: "must" (one has no shell: refused if they can't be written), "try", or null
+// (tests: AGENT_REVIEW_BRIDGE_TEST_WIN_PATCH=1 as on Windows)
+export const patchNeed = (apps, win = testNumber("WIN_PATCH", Number(IS_WIN)) === 1) =>
+  apps.some((a) => HEADLESS[a]?.patchFile) ? "must" : win && apps.some((a) => NO_GIT_ON_WINDOWS.includes(a)) ? "try" : null;
+
+// Every-turn requests carry a patch file only as an extra, when it can be
+// written: not enough for a reviewer that has nothing else.
 export function everyTurnRefusal(endpoint) {
   const runner = HEADLESS[endpoint?.app];
   return runner?.patchFile ? `${runner.name}, run by the bridge, has no shell to see a turn's changes with, so it can't review every turn` : null;

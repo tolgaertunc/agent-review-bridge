@@ -100,7 +100,7 @@ Restart the apps after changing one.
 | `AGENT_REVIEW_BRIDGE_CODEX_BIN` | Path of `codex` | found by itself |
 | `AGENT_REVIEW_BRIDGE_CLAUDE_BIN` | Path of `claude` | found by itself |
 | `AGENT_REVIEW_BRIDGE_AGY_BIN` | Path of `agy`, the Antigravity CLI | found by itself |
-| `AGENT_REVIEW_BRIDGE_AGENTAPI_BIN` | Path of the Antigravity App's `agentapi` | `agentapi` |
+| `AGENT_REVIEW_BRIDGE_AGENTAPI_BIN` | Path of the Antigravity App's `agentapi` | `agentapi`; on Windows the program its `.bat` runs |
 | `AGENT_REVIEW_BRIDGE_ANTIGRAVITY_DIR` | The Antigravity App's settings folder | `~/.gemini/config` |
 | `AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR` | Claude Desktop's session records | its standard folder |
 

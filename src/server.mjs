@@ -25,7 +25,7 @@ import { reviewRequest, removePatches } from "./request.mjs";
 import { identify, endpointOf } from "./caller.mjs";
 import { pathInfo, fingerprint } from "./git.mjs";
 import { AUTO_RULES, AUTO_RULES_EVERY, claudeTurnPaths, reviewerOf } from "./auto.mjs";
-import { HEADLESS, everyTurnRefusal, headlessBin, patchDir } from "./headless.mjs";
+import { HEADLESS, everyTurnRefusal, headlessBin, patchDir, patchNeed } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { readConfig, writeConfig, wakeUnknown, wakeHere } from "./config.mjs";
 import { transcriptOf } from "./antigravity.mjs";
@@ -614,14 +614,16 @@ server.registerTool(
     // (a next round of several reviewers: one text each, with its own earlier
     // answers, from one read of the paths)
     if (!host.reportsFolder && !plan && !paths?.length) return text(`Nothing was sent: ${NO_FOLDER}`);
-    const targets = [...(round?.group ? round.group.map((g) => g.advisor) : [target]), ...extras.map((x) => x.endpoint ?? (x.joinReviewer ? null : { app: x.slug !== undefined ? x.reviewer : "openai", id: null }))].filter(Boolean);
+    const slots = [...(round?.group ? round.group.map((g) => g.advisor) : [target]), ...extras.map((x) => x.endpoint ?? (x.joinReviewer ? null : { app: x.slug !== undefined ? x.reviewer : "openai", id: null }))];
+    const targets = slots.filter(Boolean);
     if (targets.some((t) => sameEndpoint(primary, t) || sameEndpoint(ownChat, t)))
       return text("Nothing was sent: a chat can't review its own work.");
     if (hasRepeat(targets.filter((t) => t.id)))
       return text("Nothing was sent: the same chat is named for two reviewers.");
-    // a reviewer among them with no shell gets the complete changes as patch
-    // files, kept while the review is open (see the broker's dropRuns)
-    const patch = targets.some((t) => HEADLESS[t.app]?.patchFile) ? crypto.randomUUID() : null;
+    // a reviewer among them that can't run git gets the complete changes as
+    // patch files, kept while the review is open (see the broker's dropRuns)
+    const need = patchNeed(slots.map((t) => t?.app ?? "join"));
+    const patch = need && crypto.randomUUID();
     // until a broker call takes them for a link, they are this request's
     // alone: gone with it when it stops early or fails (a call that failed
     // may have made its link: the broker drops them once no open review has them)
@@ -635,7 +637,7 @@ server.registerTool(
     const arms = newArms();
     let committed = false;
     try {
-      const req = reviewRequest({ side: SIDE, request, plan, paths, folder, includeDiff: include_diff, auto, scope: scoped ? claudeTurnPaths(folder, auto) : undefined, previous: round?.previous, each: round?.group?.map((g) => g.previous), patchDir: patch && patchDir(patch) });
+      const req = reviewRequest({ side: SIDE, request, plan, paths, folder, includeDiff: include_diff, auto, scope: scoped ? claudeTurnPaths(folder, auto) : undefined, previous: round?.previous, each: round?.group?.map((g) => g.previous), patchDir: patch && patchDir(patch), patchOptional: need === "try" });
       if (req.error) return text(req.error);
       const reqs = Object.fromEntries((round?.group ?? []).map((g, i) => [g.roundOf, req.texts[i]]));
       // what an approval covers, and the patch files that go with the request

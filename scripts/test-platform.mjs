@@ -8,7 +8,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { codexInMacApps, surfaceFrom, desktopHostState, desktopHostOf, commandOf, runnable, foundAbove, processInfo } from "../src/platform.mjs";
+import { codexInMacApps, surfaceFrom, desktopHostState, desktopHostOf, commandOf, agentapiCommand, runnable, foundAbove, processInfo } from "../src/platform.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-platform-"));
 const touch = (...parts) => {
@@ -58,10 +58,10 @@ try {
   {
     const home = path.join(root, "home");
     // Windows env names are case-insensitive (Path vs PATH): drop them all first
-    const drop = /^(path|home|userprofile|appdata|agent_review_bridge_codex_bin|agent_review_bridge_claude_bin|claude_code_execpath)$/i;
+    const drop = /^(path|home|userprofile|appdata|localappdata|agent_review_bridge_codex_bin|agent_review_bridge_claude_bin|claude_code_execpath)$/i;
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !drop.test(k)));
     // (no Store package either: this machine's own would be found)
-    Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: path.join(home, "AppData", "Roaming"), PATH: "", AGENT_REVIEW_BRIDGE_FAKE_STORE: "" });
+    Object.assign(env, { HOME: home, USERPROFILE: home, APPDATA: path.join(home, "AppData", "Roaming"), LOCALAPPDATA: path.join(home, "AppData", "Local"), PATH: "", AGENT_REVIEW_BRIDGE_FAKE_STORE: "" });
     const versionDir = process.platform === "win32" ? path.join(env.APPDATA, "Claude", "claude-code", "2.1.0", "abc") : path.join(home, "Library", "Application Support", "Claude", "claude-code", "2.1.0", "abc");
     const claude = process.platform === "win32" ? path.join(versionDir, "claude.exe") : path.join(versionDir, "claude.app", "Contents", "MacOS", "claude");
     fs.mkdirSync(path.dirname(claude), { recursive: true });
@@ -134,6 +134,11 @@ try {
     }
     if (process.platform === "win32" || process.platform === "darwin") {
       assert.equal(probe({}).claude, claude);
+      // Claude Desktop's newer Windows folder: before the old one
+      if (process.platform === "win32") {
+        const moved = touch("moved", "Claude-Data", "some.package_1", "claude-code", "2.2.0", "abc", "claude.exe");
+        assert.equal(probe({ LOCALAPPDATA: path.join(root, "moved") }).claude, moved);
+      }
       console.log("platform 4 override labelled; Claude Desktop's bundled Claude Code found");
     } else console.log("platform 4 override labelled (no bundled Claude Code on this OS)");
     // the standalone install's ~/.local/bin, off PATH: before Desktop's copy
@@ -156,6 +161,25 @@ try {
     console.log("platform 4c Claude Code: ~/.local/bin off PATH, before Desktop's copy; npm's script, not its shim");
   }
 
+  // 4d the Antigravity App's agentapi: on Windows the program its .bat runs,
+  // never the .bat (cmd.exe cuts a message at its first line end)
+  {
+    const program = touch("antigravity app", "bin", "language_server.exe");
+    const bat = touch("gemini", "agentapi.bat");
+    fs.chmodSync(program, 0o755);
+    fs.writeFileSync(bat, `@echo off\r\n"${program}" agentapi %*\r\n`);
+    const text = 'two\nlines, %PATH% and "quotes"';
+    process.env.AGENT_REVIEW_BRIDGE_AGENTAPI_BIN = bat;
+    assert.deepEqual(agentapiCommand(["send-message", "id", text], true), [program, ["agentapi", "send-message", "id", text]]);
+    fs.writeFileSync(bat, "@echo off\r\nrem something else\r\n");
+    const [fallback, args] = agentapiCommand(["x"], true);
+    assert.ok(fallback.endsWith(path.join("antigravity", "resources", "bin", "language_server.exe")), fallback);
+    assert.deepEqual(args, ["agentapi", "x"]);
+    delete process.env.AGENT_REVIEW_BRIDGE_AGENTAPI_BIN;
+    assert.deepEqual(agentapiCommand(["x"], false), ["agentapi", ["x"]]);
+    console.log("platform 4d agentapi: on Windows the App's own program, not its .bat");
+  }
+
   // 5 where a server's chat runs, from the processes above it (command lines
   // as measured on Windows, and their macOS forms)
   {
@@ -165,6 +189,7 @@ try {
     const desktopApp = String.raw`"C:\Program Files\WindowsApps\OpenAI.Codex_26.1123_x64__x\app\ChatGPT.exe"`;
     for (const [side, parent, grandparent, want] of [
       ["claude", String.raw`C:\Users\u\AppData\Roaming\Claude\claude-code\2.1.335\b4d8\claude.exe --output-format stream-json --verbose`, "", "app"],
+      ["claude", String.raw`C:\Users\u\AppData\Local\Claude-Data\anthropicpbc.claude_fnn82j28hfe8t\claude-code\2.1.340\b4d8\claude.exe --verbose`, "", "app"],
       // (macOS: ps leaves the path's space unquoted; its comm is argv[0], here
       // the whole path, but a bare name when started from PATH: too weak)
       ["claude", ["/Users/u/Library/Application Support/Claude/claude-code/2.1.309/claude.app/Contents/MacOS/claude", "/Users/u/Library/Application Support/Claude/claude-code/2.1.309/claude.app/Contents/MacOS/claude --output-format stream-json"], "", "app"],
@@ -215,6 +240,15 @@ try {
     assert.equal(desktopHostOf("s", "local_s-1"), true);
     assert.equal(desktopHostOf("another", "local_s-1"), false);
     delete process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR;
+    // its folder on Windows, as it is now and as it was
+    if (process.platform === "win32") {
+      const was = { LOCALAPPDATA: process.env.LOCALAPPDATA, APPDATA: process.env.APPDATA };
+      Object.assign(process.env, { LOCALAPPDATA: path.join(root, "local"), APPDATA: path.join(root, "roaming") });
+      for (const [id, ...at] of [["new", "local", "Claude-Data", "some.package_1"], ["old", "roaming", "Claude"]])
+        fs.writeFileSync(touch(...at, "claude-code-sessions", "account", "org", `local_${id}.json`), JSON.stringify({ sessionId: `local_${id}`, cliSessionId: id }));
+      assert.deepEqual(["new", "old"].map((id) => desktopHostState(id, `local_${id}`)), ["match", "match"]);
+      Object.assign(process.env, was);
+    }
     console.log("platform 5b Desktop session record: none, then partial, then match once complete");
   }
 

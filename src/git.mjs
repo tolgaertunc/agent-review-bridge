@@ -305,6 +305,9 @@ export function snapshotCommand(cwd, base, snap, shell = "posix") {
   return shellCommand(["git", "-C", { q: cwd }, ...DIFF, base.ref, snap.ref, "--", ".", ...excludes.map((q) => ({ q }))], shell);
 }
 
+// The same changes as a patch, whole
+export const snapshotChanges = (cwd, base, snap) => git(cwd, [...DIFF, base.ref, snap.ref, "--", ".", ...snapshotPathspec(cwd).slice(1)]);
+
 // ------------------------------------------------------- paths for review
 // A path named for review: a folder or a single file, in a git work tree or
 // not. `root` is what is read: the path itself, or for a link to a folder,

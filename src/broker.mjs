@@ -27,7 +27,7 @@ import { readConfig, wakeUnknown, wakeHere, codexPermissions, NOT_SET, openElsew
 import { sameEndpoint, onLink, hasRepeat, MAX_TEXT, REVIEWER_ROLE, sleep, errText, testNumber, CLAUDE_RESERVATION_MS } from "./common.mjs";
 import { listed, readJson } from "./files.mjs";
 import { minimalTurnRequest } from "./request.mjs";
-import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, everyTurnRefusal, headlessBin } from "./headless.mjs";
+import { HEADLESS, RUN_LIMIT, RUNS_DIR as runsDir, RUN_CWD, PATCHES_DIR, everyTurnRefusal, headlessBin, patchDir, patchNeed } from "./headless.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { messageKey } from "./antigravity.mjs";
 import { remember, isRecorded } from "./made.mjs";
@@ -2455,6 +2455,7 @@ class BrokerState {
         return [p, tracked[p] ?? (head ? { approved: null, base: head } : null)];
       }));
     }
+    const patch = patchNeed([reviewer.app]) && crypto.randomUUID();
     const turn = {
       chat: chatName(to),
       turnId: job.turnId,
@@ -2476,6 +2477,7 @@ class BrokerState {
       snapshots: job.snapshots,
       tracked,
       omitApproved: scope !== null,
+      ...(patch && { patchDir: patchDir(patch) }),
     };
     let built = await buildTurn(turn);
     if (stoppedHere()) return true;
@@ -2524,6 +2526,7 @@ class BrokerState {
       ...((prev || failed?.roundOf) && { roundOf: prev?.id ?? failed.roundOf }),
       ...(failed && { retry: true }),
       ...(noWake && { noWake: true }),
+      ...(patch && { patch }),
       ...(built.reqPaths?.length && { reqPaths: built.reqPaths }),
       request: built.text,
       // what it was put together from, to send it again if it gets no answer
@@ -2742,7 +2745,7 @@ class BrokerState {
     if (plan && noGate) link.noGate = true; // an auto-mode consult the agent started
     if (reqPaths?.length) link.reqPaths = reqPaths; // what an approval covers
     if (askedPaths?.length) link.askedPaths = askedPaths; // what the requester named, for its next round
-    if (patch) link.patch = patch; // the complete changes, for a reviewer with no shell (see dropPatches)
+    if (patch) link.patch = patch; // the complete changes, for a reviewer that can't run git (see dropPatches)
     link.autoSince = this.autoSession(primary);
     // auto mode's first review where the bridge can't make the reviewer
     // chat: the chat that joins becomes auto mode's reviewer
