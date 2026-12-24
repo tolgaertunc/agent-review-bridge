@@ -554,6 +554,19 @@ export async function hookOwner(ppid, chainOf = IS_WIN ? processChain : null) {
   return ppid;
 }
 
+// Is the Claude Code above this hook a one-off `claude -p`? It waits for its
+// background hooks before it answers (measured with 2.1.357), so a listener
+// would hold it for as long as it listens. (The variable, set for each
+// session, spares the others the look at the process.)
+export async function printMode(ppid) {
+  if (process.env.CLAUDE_CODE_SESSION_ATTENDED !== "0") return false;
+  const claude = await processInfo(Number(process.env.CLAUDE_PID) || (await hookOwner(ppid)));
+  return hasPrintFlag(claude?.command ?? "");
+}
+// (Windows gives the arguments quoted: a prompt that mentions -p isn't the flag)
+export const hasPrintFlag = (command) =>
+  /\s(-p|--print)(\s|$)/.test(command.replace(/"(-p|--print)"/g, "$1").replace(/"(?:\\[\s\S]|[^"\\])*"/g, '""'));
+
 // This server's surface (see surfaceFrom) and its own start (see
 // processInfo), { surface, start }, looked up once: a parent doesn't change
 // for as long as its child runs

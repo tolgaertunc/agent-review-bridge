@@ -466,8 +466,9 @@ export const HEADLESS = {
 };
 
 // Reviewers whose sandbox refuses git every repository on Windows though it
-// lets them read files (measured, December 2026, with agy and ChatGPT
-// Desktop's read-only chats; not measured with the Antigravity App's).
+// lets them read files (measured, December 2026, with agy, ChatGPT Desktop's
+// read-only chats and the Antigravity App's with antigravityApprovals "auto";
+// its "user" refuses the patch file too, and its "turbo" runs git).
 // "join": whoever joins with a code can be one of them
 const NO_GIT_ON_WINDOWS = ["gemini", "openai", "antigravity", "join"];
 // Whether a review by these apps carries its complete changes as patch files

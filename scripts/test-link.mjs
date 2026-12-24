@@ -696,6 +696,32 @@ console.log(`8 after unlink the listener exits at once (${r.ms} ms)`);
   console.log("30 mid-turn: messages typed during a turn join its task, notices are ignored, the baseline holds; new or missing ids start a turn");
 }
 
+// 30a. a one-off `claude -p` waits for its background hooks: nothing listens
+// in it, though an unattended session of any other kind does
+{
+  const P = { app: "claude", id: "claude-print-mode" };
+  await call("auto_set", { endpoint: P, on: true });
+  const listener = path.join(dir, "listeners", `claude-${P.id}.json`);
+  for (const [flag, heard] of [["-p", false], ["--verbose", true]]) {
+    const owner = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)", "--", flag, "x"], { stdio: "ignore" });
+    try {
+      const env = { ...process.env, CLAUDE_CODE_SESSION_ATTENDED: "0", CLAUDE_PID: String(owner.pid) };
+      const r = runHook("claude", "listen", { session_id: P.id }, { env, killAfter: 8000 });
+      if (heard) {
+        await until(() => fs.existsSync(listener), 7000);
+        await call("auto_set", { endpoint: P, on: false });
+      } else {
+        assert.equal((await r).code, 0, "it ends by itself");
+        assert.ok(!fs.existsSync(listener));
+      }
+      await r;
+    } finally {
+      owner.kill();
+    }
+  }
+  console.log("30a nothing listens in a claude -p; in another unattended session it does");
+}
+
 // 30b. the turn auto mode was turned on in, whose start nobody saw: not sent
 // when nothing changed since, whatever happens before a reviewer is there;
 // sent when something did, not as "not the user's"

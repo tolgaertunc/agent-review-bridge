@@ -8,7 +8,7 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
-import { codexInMacApps, surfaceFrom, desktopHostState, desktopHostOf, commandOf, agentapiCommand, hookOwner, runnable, foundAbove, processInfo } from "../src/platform.mjs";
+import { codexInMacApps, surfaceFrom, desktopHostState, desktopHostOf, commandOf, agentapiCommand, hookOwner, hasPrintFlag, runnable, foundAbove, processInfo } from "../src/platform.mjs";
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-platform-"));
 const touch = (...parts) => {
@@ -234,6 +234,17 @@ try {
     assert.equal(await hookOwner(100, above(bash)), 100, "no claude found");
     assert.equal(await hookOwner(100, above(String.raw`C:\node.exe`, bash, claude)), 100);
     assert.equal(await hookOwner(100, null), 100, "elsewhere: its parent");
+    for (const [command, want] of [
+      ["claude -p --model haiku say ok", true],
+      ["claude --resume abc --print", true],
+      [String.raw`"C:\Users\u\.local\bin\claude.exe" "--print" --resume abc`, true],
+      [String.raw`"C:\Users\u\.local\bin\claude.exe" -p "say \"ok\""`, true],
+      ['claude.exe --add-dir "C:\\work files\\\\" -p "hello world"', true],
+      [String.raw`C:\x\claude.exe "explain git add -p please"`, false],
+      [String.raw`C:\x\claude.exe "explain \"git add\" -p please"`, false],
+      ["claude --permission-mode plan --output-format stream-json", false],
+    ])
+      assert.equal(hasPrintFlag(command), want, command);
     console.log("platform 5a a Claude hook's owner on Windows: the claude above its shell");
   }
 

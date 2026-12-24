@@ -46,6 +46,9 @@ export const eventsOf = (dir) => jsonLines(path.join(dir, "events.jsonl"));
 
 export const gitFor = (dir, options = { stdio: "ignore" }) => (...args) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], options);
 
+// (tests run from a `claude -p` session: their listeners would take it for theirs, see printMode)
+delete process.env.CLAUDE_CODE_SESSION_ATTENDED;
+
 const brokerUrl = new URL("../src/broker.mjs", import.meta.url).href;
 export const brokerScript = (body) => ["--input-type=module", "-e", `const b = await import(${JSON.stringify(brokerUrl)}); ${body}`];
 
