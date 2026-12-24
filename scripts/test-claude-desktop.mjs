@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, spawnSync, execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { brokerScript, hook, ports, sleep, spawnHook, stateOf, until } from "./testkit.mjs";
 import { server } from "./mcp-kit.mjs";
@@ -29,9 +29,10 @@ Object.assign(process.env, {
   CLAUDE_CONFIG_DIR: path.dirname(registry),
   CLAUDE_CODE_HOST_SESSION_ID: hostId,
 });
-const { activeTurn, beginProbe, canCreateClaude, hasMacOs15Lockf, hasSwift, probeHook, safeExecutable, seedDirectory, wakeBinary, withActivationLock, desktopChat, desktopProcess } = await import("../src/claude-desktop.mjs");
+const { activeTurn, automationMissing, beginProbe, canCreateClaude, checkDesktop, hasMacOs15Lockf, hasSwift, probeHook, safeExecutable, seedDirectory, wakeBinary, withActivationLock, desktopChat, desktopProcess } = await import("../src/claude-desktop.mjs");
 const { awaitsRound, bridgePrompt, listenerFile, STATE_FILE } = await import("../src/broker.mjs");
 const { claudeCreationRefusal, makeNamed } = await import("../src/reviewers.mjs");
+const { POWERSHELL } = await import("../src/platform.mjs");
 const file = listenerFile(endpoint);
 let child;
 function listen(event) {
@@ -74,18 +75,37 @@ try {
   beginProbe(id);
   assert.equal(probeHook(id, "prompt", "real user"), false);
   assert.equal(probeHook(id, "stop"), false);
+  if (!automationMissing()) {
+    let running = 0;
+    await Promise.all([1, 2, 3].map(() => withActivationLock(async () => {
+      assert.equal(++running, 1);
+      await sleep(50);
+      running--;
+    })));
+  }
+  if (process.platform === "win32") {
+    // a holder that is killed lets go of the lock
+    const holder = spawn(process.execPath, ["--input-type=module", "-e", `const c = await import(${JSON.stringify(new URL("../src/claude-desktop.mjs", import.meta.url).href)}); await c.withActivationLock(() => { console.log("held"); return new Promise((r) => setTimeout(r, 60000)); });`], { stdio: ["ignore", "pipe", "inherit"] });
+    await once(holder.stdout, "data");
+    const gone = once(holder, "close");
+    holder.kill();
+    await gone;
+    await withActivationLock(async () => {});
+    // the real helper, as far as it goes without Claude Desktop
+    fs.writeFileSync(path.join(dir, "config.json"), JSON.stringify({ claudeDesktopAutomation: "on" }));
+    assert.match(await checkDesktop(), /^(running|closed)$/);
+    const wake = (...args) => spawnSync(POWERSHELL, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path.resolve(import.meta.dirname, "../src/claude-wake.ps1"), ...args], { encoding: "utf8", timeout: 60_000 });
+    const invalid = wake(hostId, "not the bridge's", "foreground");
+    assert.deepEqual([invalid.status, invalid.stderr], [1, "Invalid probe."]);
+    const absent = wake("local_" + crypto.randomUUID(), beginProbe(id), "foreground");
+    assert.deepEqual([absent.status, absent.stderr], [1, "Could not verify the Claude Code chat and its composer."]);
+    fs.rmSync(path.join(dir, "turns", `claude-${id}.probe`));
+    fs.rmSync(path.join(dir, "config.json"));
+  }
   if (process.platform === "darwin" && hasSwift()) {
     // Verify Swift bounded AX traversal refuses truncated and unreadable trees.
     const selfTest = execFileSync("/usr/bin/swift", ["-module-cache-path", path.join(dir, "swift-modcache"), path.resolve(import.meta.dirname, "../src/claude-wake.swift"), "--self-test"], { encoding: "utf8", timeout: 120_000 });
     assert.match(selfTest, /self-test ok/);
-    if (hasMacOs15Lockf()) {
-      let running = 0;
-      await Promise.all([1, 2, 3].map(() => withActivationLock(async () => {
-        assert.equal(++running, 1);
-        await sleep(50);
-        running--;
-      })));
-    }
     // Read-only wakeBinary({ compile: false }) must not create bin/ on disk,
     // and safeExecutable rejects writable files/dirs and symlinks.
     const helperPath = path.resolve(import.meta.dirname, "../src/claude-wake.swift");
@@ -160,11 +180,41 @@ try {
     assert.match(ctrlErr, /spare-check/);
     assert.ok(!fs.existsSync(file));
   }
+  // Both records come late, the process's or Desktop's first: an armed chat listens
+  for (const late of [[() => register(false), record], [record, () => register(false)]]) {
+    fs.writeFileSync(STATE_FILE, JSON.stringify({ messages: [], hosts: { [id]: hostId }, desktopListeners: { [id]: hostId }, links: {} }));
+    fs.rmSync(path.join(registry, process.pid + ".json"));
+    fs.rmSync(desktopRecordPath);
+    const armed = listen("SessionStart");
+    await sleep(500);
+    late[0]();
+    await sleep(600);
+    late[1]();
+    await until(() => fs.existsSync(file), 5000, "for the armed listener", 60);
+    assert.equal(JSON.parse(fs.readFileSync(file)).hostId, hostId);
+    child.kill();
+    await armed;
+    fs.rmSync(file, { force: true });
+  }
+  // A CLI session inside a Desktop chat has that chat's host id: it listens. A
+  // Desktop record without its session yet proves nothing.
+  {
+    fs.writeFileSync(STATE_FILE, JSON.stringify({ links: { L0: { active: true, advisor: endpoint } }, messages: [{ id: "m0", kind: "message", text: "cli-check", from: "openai", toEndpoint: endpoint }] }));
+    fs.writeFileSync(path.join(registry, process.pid + ".json"), JSON.stringify({ pid: process.pid, entrypoint: "claude-desktop", sessionId: id }));
+    for (const unclear of [{ cliSessionId: undefined }, { isArchived: true }, { enteredWorktree: { cliSessionId: crypto.randomUUID() } }]) {
+      record(unclear);
+      assert.equal((await listen("SessionStart"))[0], 0, `not taken for another session's: ${JSON.stringify(unclear)}`);
+    }
+    record({ cliSessionId: crypto.randomUUID() });
+    assert.equal((await listen("SessionStart"))[0], 2, "a CLI in a Desktop chat takes its message");
+    record();
+    register(false);
+  }
   fs.writeFileSync(STATE_FILE, JSON.stringify({ messages: [] }));
   assert.equal((await listen("Stop"))[0], 0, "unpaired Desktop chats do not keep a listener");
   fs.writeFileSync(STATE_FILE, JSON.stringify({ messages: [], hosts: { [id]: hostId } }));
   assert.equal((await listen("Stop"))[0], 0, "plain hosts entry without armed listener does not keep a listener alive");
-  fs.writeFileSync(STATE_FILE, JSON.stringify({ messages: [], hosts: { [id]: hostId }, desktopListeners: { [id]: hostId }, links: process.platform === "darwin" ? {} : { L1: { active: true, advisor: endpoint } } }));
+  fs.writeFileSync(STATE_FILE, JSON.stringify({ messages: [], hosts: { [id]: hostId }, desktopListeners: { [id]: hostId }, links: {} }));
   const closed = listen("Stop");
   let output = "";
   child.stderr.on("data", (chunk) => { output += chunk; });
@@ -476,7 +526,7 @@ try {
     delete process.env.AGENT_REVIEW_BRIDGE_TEST_RESERVATION_MS;
   }
   await testNoticeWithdrawals();
-  if (process.platform === "darwin" && hasMacOs15Lockf()) await testCreation();
+  if (!automationMissing()) await testCreation();
   console.log("Claude Desktop: record matching, spare, idle listener, scoped delivery passed");
 } finally {
   if (child && child.exitCode === null && !child.signalCode) {

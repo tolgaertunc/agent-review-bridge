@@ -33,7 +33,7 @@ export const SETTINGS = {
   antigravityApprovals: { values: ["user", "auto", "turbo"], standard: "user" },
   // may chats that review for another chat read the user's chats
   readChatsInReviewers: { values: ["allow"] },
-  // may the bridge automate Claude Desktop on macOS (creating chats, UI probes,
+  // may the bridge automate Claude Desktop on macOS and Windows (creating chats, UI probes,
   // and background listener recovery)
   claudeDesktopAutomation: { values: ["off", "on"], standard: "off" },
 };

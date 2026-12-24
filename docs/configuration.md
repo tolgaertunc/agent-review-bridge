@@ -46,8 +46,8 @@ The installer writes it with the defaults if there is none, and never changes on
 | | `"turbo"` | No sandbox, and hardly any questions: their commands can change your files and use the network (its Turbo preset) |
 | `readChatsInReviewers` | not set (default) | Chats that review for another chat can't read your other chats |
 | | `"allow"` | They can |
-| `claudeDesktopAutomation` | `"off"` (default) | macOS Claude Desktop UI automation is off; visible Claude chats pair manually with `reviewer: "join"` (existing Desktop sessions can still be named by `thread_id`) |
-| | `"on"` | Enables macOS Claude Desktop automation: creating visible Claude Desktop chats, sending Accessibility connection checks, and background listener recovery |
+| `claudeDesktopAutomation` | `"off"` (default) | Claude Desktop UI automation is off; visible Claude chats pair manually with `reviewer: "join"` (existing Desktop sessions can still be named by `thread_id`) |
+| | `"on"` | Enables Claude Desktop automation on macOS and Windows: creating visible Claude Desktop chats, sending connection checks through the app's window, and background listener recovery |
 
 - **Any other value** counts as the default. For `codexWake`, the last valid value stays; with none, messages for ChatGPT chats wait.
 - **A file that can't be read** (broken JSON, say): the settings last read stay, or the defaults for a process started since, and the bridge doesn't write over it. `npm run doctor` says what's wrong.
@@ -70,12 +70,13 @@ The installer writes it with the defaults if there is none, and never changes on
 - Auto and Turbo may need an administrator's permission on business accounts.
 - If the App can't be set to your choice and could ask less than you want, the review isn't sent and the agent is told why.
 
-### macOS Claude Desktop automation
+### Claude Desktop automation
 
-`claudeDesktopAutomation` is `"off"` by default because it relies on undocumented Claude Desktop internals (local session records, `claude://resume`, and macOS Accessibility UI actions) that an app update or vendor policy change can affect.
+`claudeDesktopAutomation` is `"off"` by default because it relies on undocumented Claude Desktop internals (local session records, `claude://resume`, and UI actions through macOS Accessibility or Windows UI Automation) that an app update or vendor policy change can affect.
 
-- Set `"claudeDesktopAutomation": "on"` in `config.json` (no restart needed) on macOS to let the bridge create visible Claude Desktop reviewer chats automatically, send connection-check probes, and recover missing listeners in the background.
-- Requires macOS 15 or newer (`/usr/bin/lockf` fd locking), Claude Desktop, Claude Code CLI, Swift (Xcode Command Line Tools), and macOS Accessibility permission for the host app running the bridge (for example ChatGPT Desktop).
+- Set `"claudeDesktopAutomation": "on"` in `config.json` (no restart needed) on macOS or Windows to let the bridge create visible Claude Desktop reviewer chats automatically, send connection-check probes, and recover missing listeners in the background.
+- On macOS it requires macOS 15 or newer (`/usr/bin/lockf` fd locking), Claude Desktop, Claude Code CLI, Swift (Xcode Command Line Tools), and macOS Accessibility permission for the host app running the bridge (for example ChatGPT Desktop).
+- On Windows it requires Claude Desktop and the Claude Code CLI; Windows PowerShell runs the bridge's script. A connection check brings Claude to the front, and the window you had there doesn't come back by itself. In the background the bridge starts one only after 10 seconds without keyboard or mouse input.
 - Even with `"openClosedApps": "always"`, running an automated UI connection check on one of your own pre-existing Claude Desktop chats still requires your explicit approval (`open: true`) so the bridge never submits UI input into a personal chat unasked.
 - Leave it `"off"` to keep manual pairing (`reviewer: "join"`) everywhere and avoid any UI automation.
 

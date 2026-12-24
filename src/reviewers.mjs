@@ -2,7 +2,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { withActivationLock, activateClaude, canCreateClaude, claudeAutomationEnabled, claudeSessionExists, desktopChat, hasMacOs15Lockf, seedDirectory, seedClaude, SESSION } from "./claude-desktop.mjs";
+import { withActivationLock, activateClaude, automationMissing, canCreateClaude, claudeAutomationEnabled, claudeSessionExists, desktopChat, seedDirectory, seedClaude, SESSION } from "./claude-desktop.mjs";
 import { call } from "./broker.mjs";
 import { HEADLESS, headlessBin, pickModel } from "./headless.mjs";
 import { chatReviewers, namedEndpoint } from "./client-capabilities.mjs";
@@ -10,7 +10,7 @@ import { CHAT_ID } from "./antigravity.mjs";
 import { askForChat } from "./appchats.mjs";
 import { remember } from "./made.mjs";
 import { codexPermissions } from "./config.mjs";
-import { IS_MAC, antigravityPlugin, dataDir } from "./platform.mjs";
+import { IS_MAC, IS_WIN, antigravityPlugin, dataDir } from "./platform.mjs";
 import { CLAUDE_RESERVATION_MS, sameEndpoint, sleep, testNumber } from "./common.mjs";
 import { absent, listed, readJson } from "./files.mjs";
 
@@ -126,11 +126,9 @@ function prunePendingClaude() {
 
 export function claudeCreationRefusal() {
   if (canCreateClaude()) return null;
-  if (!IS_MAC) return "Creating a visible Claude reviewer requires Claude Desktop, Claude Code and Swift on macOS. Use reviewer='join' elsewhere.";
-  if (!claudeAutomationEnabled())
-    return 'Creating a visible Claude Desktop reviewer is off by default. Set "claudeDesktopAutomation": "on" in config.json to enable macOS automation, or use reviewer=\'join\' to pair manually.';
-  if (!hasMacOs15Lockf()) return "Creating a visible Claude reviewer requires macOS 15 or newer (lockf fd support). Use reviewer='join' on older macOS.";
-  return "Creating a visible Claude reviewer requires Claude Desktop, Claude Code and Swift on macOS. Use reviewer='join' elsewhere.";
+  if ((IS_MAC || IS_WIN) && !claudeAutomationEnabled())
+    return 'Creating a visible Claude Desktop reviewer is off by default. Set "claudeDesktopAutomation": "on" in config.json to enable it, or use reviewer=\'join\' to pair manually.';
+  return automationMissing() ?? "Creating a visible Claude reviewer requires Claude Desktop, with its Code tab used once, and the Claude Code CLI. Use reviewer='join' to pair manually.";
 }
 
 // The Claude Desktop chats a call names, checked against Desktop's record

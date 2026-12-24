@@ -627,11 +627,10 @@ export const HOST_ID = /^local_[A-Za-z0-9-]{1,64}$/;
 // has enteredWorktree.cliSessionId, the same id in every record measured).
 // Undocumented; measured on Windows with Claude Desktop 18.35 (December 2026),
 // and the same layout seen in a review on macOS, under Application Support.
-function claudeDesktopSessionsDirs() {
+export function claudeDesktopSessionsDirs() {
   const named = process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR;
   return named ? [named] : claudeDesktopDirs().map((d) => path.join(d, "claude-code-sessions"));
 }
-export const claudeDesktopSessionsDir = () => claudeDesktopSessionsDirs()[0] ?? null;
 
 // Is hostId Claude Desktop's own id for Claude Code session sessionId? Only
 // Desktop's record says so: CLAUDE_CODE_HOST_SESSION_ID is inherited by
@@ -639,13 +638,13 @@ export const claudeDesktopSessionsDir = () => claudeDesktopSessionsDirs()[0] ?? 
 // claude binary run by hand), so it alone proves nothing. A record naming two
 // different sessions is ambiguous (which one Desktop opens wasn't measured),
 // so it confirms neither.
-// "match"; "other": Desktop's record is there and isn't this session's (an
-// inherited id, or a record Desktop hasn't finished writing); "none": no
-// record (yet: Desktop writes it as the session starts), or none that can be
-// read. Neither is for good: a record seen early can match later.
+// "match"; "other": Desktop's record names only another session (an inherited
+// id); "unclear": it names none yet, or this one among two or as archived;
+// "none": no record (yet: Desktop writes it as the session starts), or none
+// that can be read. The last two can match later.
 export function desktopHostState(sessionId, hostId) {
   if (!sessionId || !HOST_ID.test(hostId ?? "")) return "none";
-  let found = false;
+  let found = null;
   for (const org of claudeDesktopSessionsDirs().flatMap(subdirs).flatMap(subdirs)) {
     let rec;
     try {
@@ -656,9 +655,9 @@ export function desktopHostState(sessionId, hostId) {
     if (rec?.sessionId !== hostId) continue; // not a record of that id
     const moved = rec.enteredWorktree?.cliSessionId;
     if (!rec.isArchived && rec.cliSessionId === sessionId && (!moved || moved === sessionId)) return "match";
-    found = true;
+    found = rec.cliSessionId && ![rec.cliSessionId, moved].includes(sessionId) ? (found ?? "other") : "unclear";
   }
-  return found ? "other" : "none";
+  return found ?? "none";
 }
 export const desktopHostOf = (sessionId, hostId) => desktopHostState(sessionId, hostId) === "match";
 
