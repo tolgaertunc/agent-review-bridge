@@ -34,8 +34,10 @@ import {
   findClaudeCli,
   locateCodexCli,
   onPath,
+  runnable,
   antigravityConfigDir,
   antigravityPlugin,
+  agentapiCommand,
   desktopHostOf,
   stableNode,
 } from "../src/platform.mjs";
@@ -538,6 +540,10 @@ for (const h of Object.values(HEADLESS)) {
     }
     const on = cfg.plugins?.[PLUGIN]?.enabled && cfg.sidecars?.[SIDECAR]?.enabled;
     on ? ok(A, "turned on", "plugin and sidecar") : fail(A, "turned on", "the plugin or its sidecar is off in the App's settings", `Turn it on there, or: ${again}`);
+    if (IS_WIN) {
+      const [agentapi] = agentapiCommand([]);
+      runnable(agentapi) ? ok(A, "agentapi", agentapi) : warn(A, "agentapi", `${agentapi} isn't there, so no message can reach a chat`, "Install the Antigravity App, or set AGENT_REVIEW_BRIDGE_AGENTAPI_BIN to its agentapi.");
+    }
     const beat = on ? listenerAlive({ app: "antigravity" }) : null;
     if (beat && (beat.protocol ?? 0) < PROTOCOL) warn(A, "sidecar", "runs an older version of the bridge", "Quit the Antigravity App and open it again.");
     else if (on) beat ? ok(A, "sidecar", "running") : warn(A, "sidecar", "not running", "Normal while the Antigravity App is closed; otherwise turn the plugin off and on in the App's settings.");

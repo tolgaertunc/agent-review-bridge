@@ -11,10 +11,10 @@ import { execFileSync } from "node:child_process";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-review-bridge-reviewers-"));
 Object.assign(process.env, { AGENT_REVIEW_BRIDGE_DIR: path.join(dir, "data"), CODEX_HOME: path.join(dir, "codex") });
-const { HEADLESS, runEnv, headlessBin, RUN_CWD } = await import("../src/headless.mjs");
-const { reviewRequest, REQUEST_ROOM } = await import("../src/request.mjs");
+const { HEADLESS, runEnv, headlessBin, RUN_CWD, patchNeed } = await import("../src/headless.mjs");
+const { reviewRequest, turnRequest, REQUEST_ROOM } = await import("../src/request.mjs");
 const { resumeCommand } = await import("../src/shell.mjs");
-const { withinBudget } = await import("../src/git.mjs");
+const { withinBudget, baseline, REVIEW_SHELLS } = await import("../src/git.mjs");
 const IS_WIN = process.platform === "win32";
 const codex = HEADLESS.codex;
 const claude = HEADLESS["claude-code"];
@@ -375,6 +375,39 @@ try {
     // and without a reviewer with no shell, git failing stays what it was
     assert.equal(withinBudget(Date.now() - 1, () => reviewRequest({ side: "claude", request: "Check.", plan: false, paths: [repo], folder: repo })).error, undefined);
     console.log("6 a reviewer with no shell: the whole patch in a file the request names, even when the pasted diff is cut or left out; none written, git failing or a missing path: nothing sent");
+
+    // 7 a reviewer whose sandbox refuses git on Windows: the file when it can
+    // be written, the request without it when it can't
+    const need = (apps, win) => patchNeed(apps, win);
+    assert.deepEqual([need(["gemini"], true), need(["openai"], true), need(["codex"], true), need(["gemini"], false), need(["openai", "claude-code"], false), need(["join"], true)], ["try", "try", null, null, "must", "try"]);
+    const optional = (name, more = {}) => reviewRequest({ side: "claude", request: "Check.", plan: false, paths: [repo], folder: repo, patchDir: path.join(dir, "patches", name), patchOptional: true, ...more });
+    assert.ok(optional("p5").text.includes(path.join(dir, "patches", "p5")), "named");
+    fs.writeFileSync(path.join(dir, "patches", "blocked"), "a file where its folder would go");
+    const without = optional("blocked");
+    assert.equal(without.error, undefined);
+    assert.ok(!without.text.includes(path.join(dir, "patches", "blocked")) && without.text.includes("git"), "sent with the command alone");
+    assert.equal(withinBudget(Date.now() - 1, () => optional("p6")).error, undefined, "git failing: sent as before");
+    // a request that only fits without the file's name goes without it; one
+    // whose reviewer has nothing else is refused
+    const spare = REQUEST_ROOM - reviewRequest({ side: "claude", request: "Check.", plan: false, paths: [repo], folder: repo }).text.length;
+    const full = { request: "R".repeat(spare - 100) };
+    const tight = optional("p8", full);
+    assert.ok(tight.text && !tight.text.includes(".patch"), tight.error);
+    assert.ok(optional("p9", { ...full, patchOptional: false }).error);
+    // every turn: the turn's own changes too
+    const base = baseline(repo);
+    fs.writeFileSync(path.join(repo, "big.txt"), "THIS-TURN\n");
+    const job = { chat: "a chat", prompt: "Go.", lastMessage: "Done.", cwd: repo, base, snap: baseline(repo), tracked: {}, patchDir: path.join(dir, "patches", "p7") };
+    const turnOf = (j) => JSON.parse(execFileSync(process.execPath, [path.resolve(import.meta.dirname, "../src/turnjob.mjs")], { input: JSON.stringify(j), encoding: "utf8" }));
+    const turnFile = path.join(job.patchDir, "turn-1.patch");
+    assert.ok(turnOf(job).text.includes(turnFile), "the turn's patch named");
+    assert.match(fs.readFileSync(turnFile, "utf8"), /^\+THIS-TURN$/m);
+    assert.equal(fs.readdirSync(job.patchDir).length, 2, "and the tracked path's");
+    let made = 0;
+    turnRequest({ ...job, summary: "big.txt | 1 +", command: () => `git ${++made}`, folder: repo });
+    assert.equal(made, REVIEW_SHELLS.length, "its command made once per shell, not per layout");
+    assert.ok(!turnOf({ ...job, patchDir: undefined }).text.includes(".patch"), "none unless asked for");
+    console.log("7 a reviewer kept from git on Windows: the patch files as an extra, for every turn too");
   }
 } finally {
   fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });

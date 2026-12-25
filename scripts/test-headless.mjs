@@ -503,10 +503,19 @@ console.log("1c the cleanup: the headless reviewer's conversations are on record
   assert.equal(run.resumed, ran().at(-2).session, "the same session resumed");
   assert.ok(!(await call("cleanup_protected", { endpoint: { app: "openai", id: "gpt-cc" } })).geminiCli.includes(run.resumed), "claude-code session isn't listed as headless Gemini");
   assert.ok(!fs.existsSync(path.join(dir, "made", "claude-code")), "claude-code session isn't recorded in made/");
-  // a reviewer that has a shell alone: no patch file
+  // a reviewer that has a shell alone: no patch file, but on Windows, where
+  // its sandbox keeps git out
+  const onWindows = process.platform === "win32";
   const plain = await tool("bridge_review", { reviewer: "gemini", request: "Alone.", paths: [repo] });
-  assert.equal(state().links[plain.is.id].patch, undefined);
+  assert.equal(!!state().links[plain.is.id].patch, onWindows);
   await answerTo(plain.is.id);
+  const asWindows = await connectServer("headless-windows-patch", "openai", { ...process.env, AGENT_REVIEW_BRIDGE_TEST_WIN_PATCH: "1" });
+  const noGit = reply(await asWindows.callTool({ name: "bridge_review", arguments: { reviewer: "gemini", request: "No git.", paths: [repo] }, _meta }));
+  const patchName = state().links[noGit.is.id].patch;
+  assert.ok(patchName);
+  await answerTo(noGit.is.id);
+  assert.ok(runs().at(-1).prompt.includes(path.join(dir, "patches", patchName)), "Gemini is told where the changes are");
+  await asWindows.close();
   // every turn: refused, nothing changed
   const every = await tool("bridge_auto", { on: true, reviewer: "claude-code", every_turn: true, paths: [repo] });
   assert.match(every.text, /^Nothing changed: Claude Code, run by the bridge, has no shell/);

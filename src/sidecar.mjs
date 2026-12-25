@@ -9,13 +9,12 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { DATA_DIR, PENDING_FILE, PROTOCOL, readState, writeOutbox, listenerFile, inlineText, advisorLeftover } from "./broker.mjs";
 import { bridgeMessages, mark, messageKey, transcriptOf } from "./antigravity.mjs";
-import { commandOf } from "./headless.mjs";
+import { agentapiCommand } from "./platform.mjs";
 import { keepReadOnly, madeIn, isMade, makeChats, deleteChats } from "./appchats.mjs";
 import { rulesBlock } from "./rules.mjs";
 import { readConfig } from "./config.mjs";
 import { sleep, errText, testNumber } from "./common.mjs";
 
-const BIN = process.env.AGENT_REVIEW_BRIDGE_AGENTAPI_BIN || "agentapi";
 // how long a message whose handing over was cut off is looked for in the chat
 const LOOK_MS = testNumber("LOOK_MS", 60_000);
 const beatFile = listenerFile({ app: "antigravity" });
@@ -54,7 +53,7 @@ const failed = (m, why, maybe = false) => {
 // agentapi: { out }, { error } in the App's words, or { cut } when it was
 // stopped in the middle
 function api(args) {
-  const [cmd, argv] = commandOf(BIN, args);
+  const [cmd, argv] = agentapiCommand(args);
   return new Promise((resolve) =>
     execFile(cmd, argv, { encoding: "utf8", timeout: 60_000, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, errOut) => {
       let out = null;

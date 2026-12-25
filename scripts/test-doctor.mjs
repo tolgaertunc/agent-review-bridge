@@ -7,7 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { spawn, spawnSync, execFileSync } from "node:child_process";
-import { findCodexCli, findClaudeCli, commandOf, SERVER_ENV, samePath, processInfo } from "../src/platform.mjs";
+import { findCodexCli, findClaudeCli, commandOf, agentapiCommand, SERVER_ENV, samePath, processInfo } from "../src/platform.mjs";
 import { SETTINGS, DEFAULTS } from "../src/config.mjs";
 import { ports, sleep } from "./testkit.mjs";
 
@@ -509,6 +509,9 @@ fs.writeFileSync(path.join(appDir, "config.json"), "{}");
 execFileSync(process.execPath, [path.resolve(import.meta.dirname, "install.mjs"), "--antigravity"], { env, stdio: "ignore" });
 d = doctor();
 assert.deepEqual(["plugin", "turned on", "sidecar"].map((n) => d.get("Antigravity App", n).status), ["ok", "ok", "warn"], "the App isn't open here");
+if (process.platform === "win32") {
+  assert.equal(d.get("Antigravity App", "agentapi").status, fs.existsSync(agentapiCommand([])[0]) ? "ok" : "warn");
+}
 fs.writeFileSync(path.join(appDir, "config.json"), "{}");
 fs.writeFileSync(path.join(appDir, "plugins", "agent-review-bridge", "hooks.json"), "{}");
 d = doctor();

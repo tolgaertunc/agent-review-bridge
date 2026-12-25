@@ -279,6 +279,11 @@ function newestIn(root, depth, file) {
   );
 }
 
+// Claude Desktop's data folders, the current one first. On Windows that is one
+// per package under LOCALAPPDATA (measured with 19.56994); 18.35 used APPDATA.
+const claudeDesktopDirs = () =>
+  IS_WIN ? [...subdirs(path.join(winLocalAppData(), "Claude-Data")), path.join(winAppData(), "Claude")] : IS_MAC ? [path.join(macAppSupport, "Claude")] : [];
+
 const firstExisting = (paths) => paths.find((p) => p && fs.existsSync(p)) ?? null;
 
 // Claude Code CLI: one on PATH (npm's, as its script), the standalone
@@ -287,9 +292,8 @@ const firstExisting = (paths) => paths.find((p) => p && fs.existsSync(p)) ?? nul
 // on Windows, .../claude.app on macOS). Started with commandOf.
 export function findClaudeCli() {
   if (process.env.AGENT_REVIEW_BRIDGE_CLAUDE_BIN) return process.env.AGENT_REVIEW_BRIDGE_CLAUDE_BIN;
-  const bundled = IS_WIN ? path.join(winAppData(), "Claude", "claude-code") : IS_MAC ? path.join(macAppSupport, "Claude", "claude-code") : null;
   const file = IS_MAC ? path.join("claude.app", "Contents", "MacOS", "claude") : exe("claude");
-  return startableOnPath("claude") ?? firstExisting([path.join(home, ".local", "bin", exe("claude"))]) ?? (bundled && newestIn(bundled, 2, file)) ?? process.env.CLAUDE_CODE_EXECPATH ?? null;
+  return startableOnPath("claude") ?? firstExisting([path.join(home, ".local", "bin", exe("claude"))]) ?? claudeDesktopDirs().map((d) => newestIn(path.join(d, "claude-code"), 2, file)).find(Boolean) ?? process.env.CLAUDE_CODE_EXECPATH ?? null;
 }
 
 // Google's Antigravity CLI, for Gemini reviewers (see headless.mjs). An app
@@ -368,6 +372,27 @@ export function stableNode(bin = process.execPath) {
 
 // How to start a CLI: a script with this node, anything else as it is
 export const commandOf = (bin, args) => (SCRIPT.test(bin) ? [stableNode(), [bin, ...args]] : [bin, args]);
+
+// How to start the Antigravity App's agentapi. On Windows it is a .bat around
+// the App's own program, and cmd.exe cuts a message at its first line end and
+// expands the %NAME%s in it (measured): that program is started itself.
+export function agentapiCommand(args, win = IS_WIN) {
+  const named = process.env.AGENT_REVIEW_BRIDGE_AGENTAPI_BIN;
+  if (!win) return commandOf(named || "agentapi", args);
+  for (const bin of named ? [named] : [...allOnPath("agentapi"), path.join(home, ".gemini", "antigravity", "bin", "agentapi.bat")]) {
+    if (!/\.(bat|cmd)$/i.test(bin)) return commandOf(bin, args);
+    const [, program, first] = /^\s*@?"([^"]+\.exe)"\s+(\S+)\s+%\*/im.exec(readText(bin)) ?? [];
+    if (program && runnable(program)) return [program, [first, ...args]];
+  }
+  return [path.join(winLocalAppData(), "Programs", "antigravity", "resources", "bin", "language_server.exe"), ["agentapi", ...args]];
+}
+const readText = (p) => {
+  try {
+    return fs.readFileSync(p, "utf8");
+  } catch {
+    return "";
+  }
+};
 
 export const findCodexCli = () => locateCodexCli()?.path ?? null;
 
@@ -487,7 +512,8 @@ async function processChain(pid, n) {
 // (a CLI started from Claude Desktop's terminal has Desktop above it), and no
 // environment variable (inherited by whatever a Desktop session starts):
 // - Claude: the claude that started the server is Desktop's bundled copy
-//   (…/Claude/claude-code/…) or another one;
+//   (…/Claude/claude-code/…, or …/Claude-Data/<package>/claude-code/…) or
+//   another one;
 // - Codex: the app-server that started it is the CLI's managed daemon
 //   (--managed-daemon), or one ChatGPT Desktop started.
 // Measured on Windows (December 2026); the macOS forms follow the same paths.
@@ -505,7 +531,7 @@ export function surfaceFrom(side, parent, grandparent) {
   if (side === "claude") {
     const program = programOf(parent);
     if (!/\/claude(\.exe)?$/i.test(program)) return "unknown";
-    return /\/Claude\/claude-code\//i.test(program) ? "app" : "cli";
+    return /\/(Claude|Claude-Data\/[^/]+)\/claude-code\//i.test(program) ? "app" : "cli";
   }
   if (side === "openai") {
     if (!/\bapp-server\b/.test(cmd(parent))) return "unknown";
@@ -574,12 +600,11 @@ export const HOST_ID = /^local_[A-Za-z0-9-]{1,64}$/;
 // has enteredWorktree.cliSessionId, the same id in every record measured).
 // Undocumented; measured on Windows with Claude Desktop 18.35 (December 2026),
 // and the same layout seen in a review on macOS, under Application Support.
-export function claudeDesktopSessionsDir() {
-  if (process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR) return process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR;
-  if (IS_WIN) return path.join(winAppData(), "Claude", "claude-code-sessions");
-  if (IS_MAC) return path.join(macAppSupport, "Claude", "claude-code-sessions");
-  return null;
+function claudeDesktopSessionsDirs() {
+  const named = process.env.AGENT_REVIEW_BRIDGE_CLAUDE_SESSIONS_DIR;
+  return named ? [named] : claudeDesktopDirs().map((d) => path.join(d, "claude-code-sessions"));
 }
+export const claudeDesktopSessionsDir = () => claudeDesktopSessionsDirs()[0] ?? null;
 
 // Is hostId Claude Desktop's own id for Claude Code session sessionId? Only
 // Desktop's record says so: CLAUDE_CODE_HOST_SESSION_ID is inherited by
@@ -592,10 +617,9 @@ export function claudeDesktopSessionsDir() {
 // record (yet: Desktop writes it as the session starts), or none that can be
 // read. Neither is for good: a record seen early can match later.
 export function desktopHostState(sessionId, hostId) {
-  const root = claudeDesktopSessionsDir();
-  if (!root || !sessionId || !HOST_ID.test(hostId ?? "")) return "none";
+  if (!sessionId || !HOST_ID.test(hostId ?? "")) return "none";
   let found = false;
-  for (const org of subdirs(root).flatMap(subdirs)) {
+  for (const org of claudeDesktopSessionsDirs().flatMap(subdirs).flatMap(subdirs)) {
     let rec;
     try {
       rec = JSON.parse(fs.readFileSync(path.join(org, `${hostId}.json`), "utf8"));

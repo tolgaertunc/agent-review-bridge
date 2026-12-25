@@ -2,10 +2,12 @@
 // away from the broker's loop: the broker owner runs it as a child process,
 // with the job as JSON on stdin, and reads { text, reqPaths } or { error }
 // as JSON on stdout. It reads the work tree (git, and the files for the
-// fingerprints) and writes nothing but the fingerprints' cache.
+// fingerprints) and writes nothing but the fingerprints' cache and, in
+// job.patchDir, the patch files for a reviewer that can't run git.
 
-import { turnRequest } from "./request.mjs";
-import { snapshotSummary, snapshotCommand } from "./git.mjs";
+import path from "node:path";
+import { turnRequest, writePatch } from "./request.mjs";
+import { snapshotSummary, snapshotCommand, snapshotChanges } from "./git.mjs";
 import { sleep, errText } from "./common.mjs";
 
 let raw = "";
@@ -20,11 +22,21 @@ try {
   const job = JSON.parse(raw);
   // the turn's own changes, from its start to its end, however long ago that
   // was: what changed, and the command that shows it
+  let turns = 0;
+  const patchOf = (folder, base, snap) => {
+    const file = path.join(job.patchDir, `turn-${++turns}.patch`);
+    try {
+      writePatch(file, snapshotChanges(folder, base, snap));
+      return file;
+    } catch {
+      return null; // the command is still there
+    }
+  };
   const changesIn = (folder, base, snap) => {
     const snapshots = !!(folder && base?.ref && snap?.ref);
     const summary = snapshots ? snapshotSummary(folder, base, snap) : null;
     const command = summary ? (shell) => snapshotCommand(folder, base, snap, shell) : null;
-    return { folder, summary, command, gone: snapshots && summary == null };
+    return { folder, summary, command, patch: summary && job.patchDir ? patchOf(folder, base, snap) : null, gone: snapshots && summary == null };
   };
   const primary = changesIn(job.cwd, job.base, job.snap);
   const paths = new Set(job.scope);
