@@ -196,7 +196,7 @@ async function reach(target, { open, remember, gate, onArm, queue }) {
     return text(
       `Nothing was sent: ${what} is already open in Claude Desktop without an active bridge listener, and automatic UI activation isn't enabled. ` +
         (onArm ? "Use reviewer='join' to pair it by code" : "Ask the user to send a message in that chat (it listens again once that turn ends), then try again") +
-        " (or enable \"claudeDesktopAutomation\": \"on\" in config.json on macOS 15+).",
+        " (or enable \"claudeDesktopAutomation\": \"on\" in config.json on macOS 15+ or Windows).",
     );
   }
   if (desktop && !r.created && !open)
@@ -400,7 +400,7 @@ async function autoOf(endpoint) {
 const WAIT = "End this turn now after telling the user the review was sent. Do not poll or sleep: permission notices and results need a new turn. Leave the reviewed files unchanged until the answer arrives.";
 
 const OTHER_REVIEWERS =
-  'For visible Claude Code on macOS use reviewer=\'claude\'. Creating a new Desktop chat is opt-in ("claudeDesktopAutomation": "on" in config.json; model e.g. haiku, effort for the seed only); thread_id takes an existing Claude Code session UUID. Desktop controls permissions. ' +
+  'For visible Claude Code on macOS or Windows use reviewer=\'claude\'. Creating a new Desktop chat is opt-in ("claudeDesktopAutomation": "on" in config.json; model e.g. haiku, effort for the seed only); thread_id takes an existing Claude Code session UUID. Desktop controls permissions. ' +
   "reviewer='gemini' has Gemini review it: the bridge runs Google's Antigravity CLI for it, read-only, with no chat in an app, and the answer comes back the same way " +
   "(model such as 'gemini-4-neon' with effort 'high'; one it doesn't offer is refused with the list). Gemini only answers reviews: it can't be messaged with bridge_send. " +
   "reviewer='antigravity' has a Gemini chat in the Antigravity App review it, where the user can follow it: a new one the bridge makes, told to review read-only (model and effort as for Gemini), " +
