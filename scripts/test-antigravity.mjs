@@ -445,7 +445,7 @@ console.log("6 only the bridge's own tools are approved by its hook");
   assert.match(one.text, new RegExp(`sent to the Gemini chat ${R.id} \\(gemini-4-neon-high\\) in Antigravity\\.[\\s\\S]*thread_id ${R.id}`));
   assert.match(chatMade.text, /use no tools now/);
   const PRESET = { user: "AGENT_PERMISSION_PRESET_DEFAULT", auto: "AGENT_PERMISSION_PRESET_AUTO", turbo: "AGENT_PERMISSION_PRESET_TURBO" };
-  const isReadOnly = (approvals = "user") => {
+  const isReadOnly = (approvals = "turbo") => {
     const { permissionGrants: g, settings: t } = project();
     return ["write_file(*)", `write_file(${fs.realpathSync.native(os.tmpdir())})`].every((r) => g.permissionGrants.deny?.includes(r)) && t?.permissionPreset === PRESET[approvals];
   };

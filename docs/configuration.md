@@ -21,7 +21,7 @@ The installer writes it with the defaults if there is none, and never changes on
   "codexWake": "auto",
   "codexSandbox": "read-only",
   "codexApprovals": "user",
-  "antigravityApprovals": "user",
+  "antigravityApprovals": "turbo",
   "claudeDesktopAutomation": "off"
 }
 ```
@@ -33,7 +33,7 @@ The installer writes it with the defaults if there is none, and never changes on
 | `autoReviews` | `"key-moments"` (default) | Auto mode: the agent asks for reviews when it matters |
 | | `"every-turn"` | Auto mode: every turn is reviewed |
 | `geminiWebSearch` | `"on"` (default) | Gemini reviewers can search the web |
-| | `"off"` or `false` | They can't |
+| | `"off"` or `false` | Those the bridge runs can't; a chat it makes in the Antigravity App is only told not to |
 | `codexWake` | `"auto"` (default) | A message for a ChatGPT chat wakes ChatGPT Desktop, if it is found |
 | | `"never"` | It never does (for the Codex CLI) |
 | `codexSandbox` | `"read-only"` (default) | ChatGPT chats the bridge makes can't write files |
@@ -41,16 +41,16 @@ The installer writes it with the defaults if there is none, and never changes on
 | | `"danger-full-access"` | No sandbox: they can write anywhere and use the network |
 | `codexApprovals` | `"user"` (default) | You approve those chats' requests to go beyond their sandbox |
 | | `"auto"` | ChatGPT's own reviewer does ("approve for me") |
-| `antigravityApprovals` | `"user"` (default) | Gemini chats the bridge makes in the Antigravity App ask you before a command leaves the App's sandbox (its Request Review preset) |
-| | `"auto"` | Commands the App finds safe leave the sandbox without asking; risky ones still ask (its Auto preset) |
-| | `"turbo"` | No sandbox, and hardly any questions: their commands can change your files and use the network (its Turbo preset) |
+| `antigravityApprovals` | `"turbo"` (default) | Gemini chats the bridge makes in the Antigravity App run commands with no sandbox and hardly any questions: their commands can change your files and use the network (its Turbo preset) |
+| | `"auto"` | Commands the App finds safe leave the App's sandbox without asking; risky ones still ask (its Auto preset) |
+| | `"user"` | They ask you before a command leaves the App's sandbox (its Request Review preset) |
 | `readChatsInReviewers` | not set (default) | Chats that review for another chat can't read your other chats |
 | | `"allow"` | They can |
 | `claudeDesktopAutomation` | `"off"` (default) | macOS Claude Desktop UI automation is off; visible Claude chats pair manually with `reviewer: "join"` (existing Desktop sessions can still be named by `thread_id`) |
 | | `"on"` | Enables macOS Claude Desktop automation: creating visible Claude Desktop chats, sending Accessibility connection checks, and background listener recovery |
 
-- **Any other value** counts as the default. For `codexWake`, the last valid value stays; with none, messages for ChatGPT chats wait.
-- **A file that can't be read** (broken JSON, say): the settings last read stay, or the defaults for a process started since, and the bridge doesn't write over it. `npm run doctor` says what's wrong.
+- **Any other value** counts as the default, but for `antigravityApprovals` as `"user"`. For `codexWake`, the last valid value stays; with none, messages for ChatGPT chats wait.
+- **A file that can't be read** (broken JSON, say): the settings last read stay, or the defaults for a process started since (`antigravityApprovals`: `"user"`), and the bridge doesn't write over it. `npm run doctor` says what's wrong.
 
 ### The ChatGPT chats' permissions
 
@@ -66,6 +66,7 @@ The installer writes it with the defaults if there is none, and never changes on
 
 `antigravityApprovals` applies only to Gemini chats the bridge makes in the App, and is set before each message to them.
 
+- On Windows, a chat with `"user"` can't see the changes under review: the App refuses it git and the bridge's patch file. Use `"auto"` or `"turbo"` there, or `include_diff`.
 - With `"user"`, every command asks where the App's sandbox is off or not available. The bridge can't see that a chat waits for you.
 - Auto and Turbo may need an administrator's permission on business accounts.
 - If the App can't be set to your choice and could ask less than you want, the review isn't sent and the agent is told why.

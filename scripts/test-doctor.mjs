@@ -106,9 +106,9 @@ for (let i = 0; i < Math.max(...Object.values(SETTINGS).map((s) => s.values.leng
 // bridge doesn't know isn't looked at.
 const wrong = put({ ...Object.fromEntries(Object.keys(SETTINGS).map((n) => [n, "wrong"])), codexSandbx: "read-only" });
 for (const [n, row] of Object.entries(settings(wrong))) {
-  const { standard, values } = SETTINGS[n];
+  const { standard, unclear = standard, values } = SETTINGS[n];
   assert.equal(row.status, n === "codexWake" ? "fail" : "warn", n);
-  if (n !== "codexWake") assert.ok(row.detail.startsWith(`"wrong" isn't one of its values, so this is used: ${standard ?? "not set"} (`), row.detail);
+  if (n !== "codexWake") assert.ok(row.detail.startsWith(`"wrong" isn't one of its values, so this is used: ${unclear ?? "not set"} (`), row.detail);
   for (const v of values) assert.ok(row.fix.includes(JSON.stringify(v)), `${n}: ${row.fix}`);
 }
 assert.equal(wrong.get("Settings", "codexSandbox").fix, 'Set "codexSandbox" to "read-only", "workspace-write" or "danger-full-access".');
