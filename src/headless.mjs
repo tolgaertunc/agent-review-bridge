@@ -306,14 +306,15 @@ export const HEADLESS = {
     missing: "Gemini reviews need Google's Antigravity CLI (agy), which isn't installed or wasn't found (antigravity.google/download; AGENT_REVIEW_BRIDGE_AGY_BIN names it elsewhere). The user has to install it and sign in once by running agy.",
     // the command that shows the reviewer's whole conversation
     open: (conversation) => `agy --conversation ${conversation}`,
-    // [{ slug, name }], as `agy models` prints them (slug, tab, name)
+    // [{ slug, name }], as `agy models` prints them (slug, tab, name). Its
+    // gemini-pro-orchestrator ones have no effort, and are left out
     async models(bin) {
       const [cmd, args] = commandOf(bin, ["models"]);
       const { stdout } = await promisify(execFile)(cmd, args, { encoding: "utf8", timeout: 30_000, windowsHide: true });
       return stdout
         .split("\n")
         .map((l) => l.trim().split("\t"))
-        .filter(([slug, name]) => name && /^gemini-\d/.test(slug))
+        .filter(([slug, name]) => name && slug.startsWith("gemini-") && EFFORTS.some((e) => slug.endsWith(`-${e}`)))
         .map(([slug, name]) => ({ slug, name }));
     },
     // what a conversation is started with and keeps: it is resumed only while
@@ -465,8 +466,9 @@ export const HEADLESS = {
 };
 
 // Reviewers whose sandbox refuses git every repository on Windows though it
-// lets them read files (measured, December 2026, with agy and ChatGPT
-// Desktop's read-only chats; not measured with the Antigravity App's).
+// lets them read files (measured, December 2026, with agy, ChatGPT Desktop's
+// read-only chats and the Antigravity App's with antigravityApprovals "auto";
+// its "user" refuses the patch file too, and its "turbo" runs git).
 // "join": whoever joins with a code can be one of them
 const NO_GIT_ON_WINDOWS = ["gemini", "openai", "antigravity", "join"];
 // Whether a review by these apps carries its complete changes as patch files

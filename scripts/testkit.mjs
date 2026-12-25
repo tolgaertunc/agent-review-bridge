@@ -13,7 +13,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
 
-const FIRST = 7500;
+// (away from ports services use: Windows listens on 7680)
+const FIRST = 27400;
 const BLOCK = 20;
 // order fixes each block: add a script at the end, never in between
 const SCRIPTS = ["smoke", "test-link", "test-failure", "test-config", "test-headless", "test-antigravity", "test-doctor", "test-failure-2", "test-failure-3", "test-failure-4", "test-failure-5", "test-link-2", "test-link-3", "test-failure-6", "smoke-2", "smoke-3", "test-config-2", "test-claude-desktop"];
@@ -44,6 +45,9 @@ export const jsonLines = (file) => fs.readFileSync(file, "utf8").trim().split("\
 export const eventsOf = (dir) => jsonLines(path.join(dir, "events.jsonl"));
 
 export const gitFor = (dir, options = { stdio: "ignore" }) => (...args) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], options);
+
+// (tests run from a `claude -p` session: their listeners would take it for theirs, see printMode)
+delete process.env.CLAUDE_CODE_SESSION_ATTENDED;
 
 const brokerUrl = new URL("../src/broker.mjs", import.meta.url).href;
 export const brokerScript = (body) => ["--input-type=module", "-e", `const b = await import(${JSON.stringify(brokerUrl)}); ${body}`];

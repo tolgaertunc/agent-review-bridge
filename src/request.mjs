@@ -62,7 +62,7 @@ export function reviewRequest({ side, request, plan, paths, folder, includeDiff,
 // message), and the turn's own changes come as a summary and the command
 // that shows them, between the snapshots of its start and its end. With no
 // tracked path, the turn's own folder is used (and recorded).
-export function turnRequest({ chat, turnId, prompt, fixTurn, heading, previous, lastMessage, summary, command, patch, gone, tracked = {}, folder, omitApproved = false, otherChanges = [], scopeUncertain, patchDir }) {
+export function turnRequest({ chat, turnId, prompt, fixTurn, startUnseen, heading, previous, lastMessage, summary, command, patch, gone, tracked = {}, folder, omitApproved = false, otherChanges = [], scopeUncertain, patchDir }) {
   // (each command runs git to be made: once, whatever layouts are tried)
   const made = (change) => ({ ...change, commands: change.summary && commandBlocks(change.command) });
   const own = made({ folder, summary, command, patch, gone });
@@ -75,7 +75,7 @@ export function turnRequest({ chat, turnId, prompt, fixTurn, heading, previous, 
           .join("\n\n")
       : turnChanges({ ...own, summary: scopeUncertain && !summary ? null : summary }, patches);
   return buildRequest({
-    ...turnIntro({ chat, turnId, prompt, fixTurn, heading, lastMessage }),
+    ...turnIntro({ chat, turnId, prompt, fixTurn, startUnseen, heading, lastMessage }),
     previous,
     auto: { paths: tracked },
     roles: [EVERY_TURN_ROLE],
@@ -96,8 +96,8 @@ export function turnRequest({ chat, turnId, prompt, fixTurn, heading, previous, 
 // don't fit one message are counted, never dropped silently: the reviewer can
 // ask for them. (Refused only if what was asked and answered can't fit, which
 // their own caps rule out.)
-export function minimalTurnRequest({ chat, turnId, prompt, fixTurn, heading, previous, lastMessage, tracked = {}, folder, why }) {
-  const { title, request } = turnIntro({ chat, turnId, prompt, fixTurn, heading, lastMessage });
+export function minimalTurnRequest({ chat, turnId, prompt, fixTurn, startUnseen, heading, previous, lastMessage, tracked = {}, folder, why }) {
+  const { title, request } = turnIntro({ chat, turnId, prompt, fixTurn, startUnseen, heading, lastMessage });
   const list = turnPaths(tracked, folder);
   const base = [title, request, REVIEWER_ROLE, EVERY_TURN_ROLE, earlier(previous), AUTO_REVIEWER, `This turn's own changes: not available (the bridge couldn't put them together: ${why}).`]
     .filter(Boolean)
@@ -122,9 +122,14 @@ export function minimalTurnRequest({ chat, turnId, prompt, fixTurn, heading, pre
 
 // How a turn's review begins: whose turn, what the user asked (or who
 // started it), and the agent's final message
-function turnIntro({ chat, turnId, prompt, fixTurn, heading, lastMessage }) {
+function turnIntro({ chat, turnId, prompt, fixTurn, startUnseen, heading, lastMessage }) {
   const asked =
-    prompt?.trim() || (fixTurn ? "(None: this turn answers your previous review's changes requested.)" : "(None: the app or a bridge message started this turn, not the user.)");
+    prompt?.trim() ||
+    (fixTurn
+      ? "(None: this turn answers your previous review's changes requested.)"
+      : startUnseen
+        ? "(Not known: this way of reviewing was turned on during this turn.)"
+        : "(None: the app or a bridge message started this turn, not the user.)");
   return {
     title: `Automatic review of a turn of ${chat}${turnId ? ` (turn ${turnId})` : ""}, sent by the bridge: auto mode reviews every turn.`,
     request: [heading, `User's message:\n${asked}`, `Agent's final message:\n${lastMessage?.trim() || "(no text)"}`].filter(Boolean).join("\n\n"),
