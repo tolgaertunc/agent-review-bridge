@@ -543,15 +543,16 @@ export function surfaceFrom(side, parent, grandparent) {
 
 // The process a Claude hook lives and dies with. On Windows Claude Code runs
 // hooks in Git Bash, which goes on after a claude that was killed (measured):
-// there it is the claude above the hook's shells, if one is found.
+// there it is the claude above the hook's shells, also one that has already
+// ended: the shells stop at its pid.
 export async function hookOwner(ppid, chainOf = IS_WIN ? processChain : null) {
   let pid = ppid;
   for (const p of (await chainOf?.(ppid, 6)) ?? []) {
     if (/\/claude(\.exe)?$/i.test(programOf(p))) return pid;
-    if (!/\/(ba)?sh(\.exe)?$/i.test(programOf(p))) break;
+    if (!/\/(ba)?sh(\.exe)?$/i.test(programOf(p))) return ppid;
     pid = p.ppid;
   }
-  return ppid;
+  return pid;
 }
 
 // Is the Claude Code above this hook a one-off `claude -p`? It waits for its

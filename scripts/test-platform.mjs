@@ -231,7 +231,7 @@ try {
     const claude = String.raw`C:\Users\u\.local\bin\claude.exe`;
     assert.equal(await hookOwner(100, above(bash, bash, claude)), 102);
     assert.equal(await hookOwner(100, above(claude)), 100);
-    assert.equal(await hookOwner(100, above(bash)), 100, "no claude found");
+    assert.equal(await hookOwner(100, above(bash)), 101, "that claude has already ended");
     assert.equal(await hookOwner(100, above(String.raw`C:\node.exe`, bash, claude)), 100);
     assert.equal(await hookOwner(100, null), 100, "elsewhere: its parent");
     for (const [command, want] of [
