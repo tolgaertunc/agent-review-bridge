@@ -259,7 +259,7 @@ try {
     write(`{"sessionId":"local_s-1","cli`);
     assert.equal(desktopHostState("s", "local_s-1"), "none", "cut short: no record yet");
     write(JSON.stringify({ sessionId: "local_s-1" }));
-    assert.equal(desktopHostState("s", "local_s-1"), "other", "names no session yet");
+    assert.equal(desktopHostState("s", "local_s-1"), "unclear", "names no session yet");
     write(JSON.stringify({ sessionId: "local_s-1", cliSessionId: "s" }));
     assert.equal(desktopHostState("s", "local_s-1"), "match", "complete");
     assert.equal(desktopHostOf("s", "local_s-1"), true);

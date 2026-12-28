@@ -1,4 +1,4 @@
-// Preload only in the isolated test server. Keep real broker, hooks and lockf.
+// Preload only in the isolated test server. Keep real broker, hooks and lock.
 import assert from "node:assert/strict";
 import child from "node:child_process";
 import fs from "node:fs";
@@ -15,9 +15,8 @@ const record = file("claude", "sessions", process.pid + ".json");
 const sync = child.execFileSync;
 child.execFileSync = (bin, args, opts) => {
   if (bin === "/usr/bin/xcode-select") return dir;
-  if (bin !== "open") return sync(bin, args, opts);
+  if (!["open", "cmd.exe"].includes(bin) || !String(args.at(-1)).startsWith("claude:")) return sync(bin, args, opts);
   const url = new URL(args.at(-1));
-  assert.equal(url.protocol, "claude:");
   if (url.hostname === "resume") {
     if (fs.existsSync(file("fail-open"))) throw new Error("open failed (test)");
     const sessionId = url.searchParams.get("session");
@@ -61,8 +60,9 @@ child.execFile[promisify.custom] = async (bin, args, opts) => {
     const session_id = args[args.indexOf("--session-id") + 1];
     return { stdout: "warning\n" + JSON.stringify({ type: "result", session_id }) };
   }
-  if (bin !== "/usr/bin/swift") return run(bin, args, opts);
-  const [, action, prompt, mode] = args;
+  const helper = args.findIndex((a) => /claude-wake\.(swift|ps1)$/.test(a));
+  if (helper < 0) return run(bin, args, opts);
+  const [action, prompt, mode] = args.slice(helper + 1);
   if (action === "--check") return { stdout: fs.existsSync(file("closed")) ? "closed" : "running" };
   if (action === "--check-idle") {
     if (fs.existsSync(file("typing"))) {

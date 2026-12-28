@@ -31,8 +31,8 @@ import { sameEndpoint, onLink, sleep, testNumber } from "./common.mjs";
 import { absent } from "./files.mjs";
 import fs from "node:fs";
 import path from "node:path";
-import { desktopProcess, probeHook } from "./claude-desktop.mjs";
-import { desktopHostOf, hookOwner, printMode, HOST_ID, IS_MAC, LISTEN_MAX_S, pidAlive } from "./platform.mjs";
+import { cliInDesktop, desktopProcess, probeHook } from "./claude-desktop.mjs";
+import { desktopHostOf, hookOwner, printMode, HOST_ID, LISTEN_MAX_S, pidAlive } from "./platform.mjs";
 import { STATE_FILE, notQueuedYet, readState, activeLinks, writeOutbox, pendingFor, claudeWakeText, listenerFile, turnFile, claudeCwdFile, claudeDirectories, claudeProjectChanged, claudeProjectDir, DATA_DIR, PENDING_FILE, HOST_NOTICE, REVIEWER_ROLE, bridgePrompt, advisorNote, awaitsRound } from "./broker.mjs";
 import { baseline, fingerprint, withinBudget, checkoutFolders } from "./git.mjs";
 import { stampPrompt } from "./made.mjs";
@@ -528,16 +528,25 @@ if (event === "listen") {
   // A Desktop chat can be named before it has ever used a bridge tool.
   // Keep its host-owned wake hook available even between one-off reviews.
   const hostId = process.env.CLAUDE_CODE_HOST_SESSION_ID;
-  const desktop = app === "claude" && desktopHostOf(endpoint.id, hostId);
+  let desktop = app === "claude" && desktopHostOf(endpoint.id, hostId);
+  if (app === "claude" && (await printMode(process.ppid))) process.exit(0);
   // A warmed, unstarted session would acknowledge a message without
   // running it. Check the process record even if Desktop hasn't finished
   // writing its session file yet. Its first actual Stop starts the usable listener.
   if (app === "claude" && input.hook_event_name === "SessionStart") {
-    const rec = desktopProcess(endpoint.id, hostId || null, process.ppid);
-    if (rec?.spare || rec?.ambiguous || (IS_MAC && (desktop || HOST_ID.test(hostId ?? "")) && !rec)) process.exit(0);
+    const find = () => desktopProcess(endpoint.id, hostId || null, process.ppid);
+    const hosted = desktop || HOST_ID.test(hostId ?? "");
+    let rec = find();
+    // the process's record and Desktop's are each written as the session starts
+    for (let i = 0; hosted && !rec?.spare && !(rec && desktop) && i < 10; i++) {
+      await sleep(300);
+      rec = find();
+      desktop = desktopHostOf(endpoint.id, hostId);
+    }
+    if (rec?.spare || rec?.ambiguous || (hosted && !rec && !cliInDesktop(endpoint.id, hostId))) process.exit(0);
   }
   const linked = (s) =>
-    (desktop && IS_MAC && (s?.desktopListeners?.[endpoint.id] === true || s?.desktopListeners?.[endpoint.id] === hostId)) ||
+    (desktop && (s?.desktopListeners?.[endpoint.id] === true || s?.desktopListeners?.[endpoint.id] === hostId)) ||
     activeLinks(s).some((l) => onLink(l, endpoint)) ||
     pendingFor(s, endpoint).length > 0 ||
     standingReviewer(s, endpoint) ||
@@ -550,7 +559,6 @@ if (event === "listen") {
   // (while state.json may be behind, "not linked" isn't known: a chat turned
   // on meanwhile listens, and decides once it's current)
   if (!stateBehind() && !linked(readState())) process.exit(0);
-  if (app === "claude" && (await printMode(process.ppid))) process.exit(0);
   const file = listenerFile(endpoint);
   const parent = process.ppid;
   const me = { parent, ...(desktop && { hostId }), pid: process.pid, startedAt: Date.now(), beat: Date.now(), source: input.hook_event_name ?? null };
